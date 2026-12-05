@@ -1,0 +1,19 @@
+@echo off
+setlocal
+cd /d "%~dp0"
+set "VSROOT="
+for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSROOT=%%i"
+if not defined VSROOT (
+  echo Install Visual Studio C++ Desktop tools and a Windows 10 or 11 SDK.
+  exit /b 1
+)
+call "%VSROOT%\VC\Auxiliary\Build\vcvars64.bat" >nul || exit /b 1
+if not exist build mkdir build
+if not exist bin mkdir bin
+pushd build
+cl /nologo /std:c++20 /permissive- /utf-8 /O2 /MT /EHsc /W4 /DUNICODE /D_UNICODE /DNOMINMAX /D_WIN32_WINNT=0x0A00 /I..\src ..\src\*.cpp /Fe:..\bin\EdgeIsland.exe /link /SUBSYSTEM:WINDOWS /OPT:REF /OPT:ICF windowsapp.lib gdiplus.lib user32.lib gdi32.lib ole32.lib oleaut32.lib shell32.lib shlwapi.lib uuid.lib dwmapi.lib powrprof.lib dxva2.lib comctl32.lib advapi32.lib uiautomationcore.lib ws2_32.lib iphlpapi.lib bcrypt.lib pdh.lib winhttp.lib winmm.lib mfplat.lib mf.lib mfreadwrite.lib mfuuid.lib propsys.lib wbemuuid.lib
+if errorlevel 1 (popd & exit /b 1)
+cl /nologo /std:c++20 /permissive- /utf-8 /O2 /MT /EHsc /W4 /DUNICODE /D_UNICODE /DWINAPI_FAMILY=WINAPI_FAMILY_APP ..\package\NotificationAccess.cpp /Fe:..\bin\NotificationAccess.exe /link /APPCONTAINER /SUBSYSTEM:WINDOWS windowsapp.lib
+set "RESULT=%ERRORLEVEL%"
+popd
+exit /b %RESULT%

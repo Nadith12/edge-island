@@ -1,0 +1,11 @@
+/build/
+/bin/
+/work/
+/.cloud-attachments/
+/.freebuff/
+
+*.obj
+*.exe
+*.msix
+*.pdb
+*.user
