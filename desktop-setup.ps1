@@ -3,7 +3,6 @@ Set-Location -LiteralPath $PSScriptRoot
 if(!(Test-Path bin\EdgeIsland.exe)){& .\build.cmd;if($LASTEXITCODE){exit $LASTEXITCODE}}
 $kit=Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Directory | Where-Object {$_.Name -match '^10\.' -and (Test-Path "$($_.FullName)\x64\makeappx.exe")} | Sort-Object {[version]$_.Name} -Descending | Select-Object -First 1
 if(!$kit){throw 'Windows SDK tools required'}
-$tools=Join-Path $kit.FullName 'x64'
 $build=Join-Path $PSScriptRoot 'build\desktop-setup'
 $null=New-Item -ItemType Directory -Path $build -Force
 # PNG-compressed multi-size Windows icon from the app's own artwork.

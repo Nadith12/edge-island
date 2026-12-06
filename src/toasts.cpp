@@ -309,10 +309,11 @@ void start(HWND target) {
         }
         receiver = target;
         ending = false;
+        active = true;
     }
     if (previous.joinable()) previous.join();
+    try {
     worker = std::thread([] {
-        active = true;
         try { winrt::init_apartment(); }
         catch (...) {
             setState(L"Notification database unavailable");
@@ -438,6 +439,10 @@ void start(HWND target) {
         winrt::uninit_apartment();
         setState(L"Stopped");
     });
+    } catch (...) {
+        active = false;
+        throw;
+    }
 }
 
 void stop() {

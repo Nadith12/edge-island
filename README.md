@@ -45,7 +45,7 @@ Open **Island settings** from the island's gear button, the dock's right-click m
 | Start at sign-in | **Island settings → Start at sign-in** | Adds or removes the current user's startup entry. |
 | 24-hour clock | **Island settings → 24-hour clock** | Switches the dock clock and date. |
 | Dock magnification | **Island settings → Magnify dock icons** | Magnifies dock icons around the pointer. |
-| No Windows toast popups | **Island settings → Don't show Windows toasts** (off by default) | Edge Island reads the toast, asks Windows to hide the active banner with `ToastNotifier.Hide`, and removes it from Windows' history with `History.Remove`. The notification still appears in Edge Island's Notices card; use **Allowed apps → Choose** to let a chosen app keep its own banner. This is a post-hoc dismissal, not a pre-display filter. |
+| Windows toast cleanup (best effort) | **Island settings → Don't show Windows toasts** (off by default) | Edge Island reads the toast, attempts to hide the active banner with `ToastNotifier.Hide`, and removes it from Windows' history with `History.Remove`. The notification still appears in Edge Island's Notices card; use **Allowed apps → Choose** to let a chosen app keep its own banner. This is a post-hoc dismissal, not a pre-display filter, and cross-app hiding is not guaranteed. |
 
 ### Notifications, plainly
 
