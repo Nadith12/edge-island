@@ -434,7 +434,7 @@ void drawCard(Canvas& c){
         };
         folderRow(L"Screenshots",content::screenshotFolder(),ScreenshotFolder,290);
         folderRow(L"Videos",content::videoFolder(),VideoFolder,326);
-        c.text(L"Windows notifications",26,367,182,28,13);button(NoticeAccess,instruments::noticeStatus(),204,368,163,26);
+        c.text(L"Windows notifications",26,367,182,28,13);button(NoticeAccess,text::truncate(instruments::noticeStatus(),145,10,false),204,368,163,26);
         c.text(L"Allowed apps",26,404,182,28,13);button(AllowedAppsOption,L"Choose",204,405,163,26);break;}
     default:break;
     }
