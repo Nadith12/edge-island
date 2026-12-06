@@ -747,9 +747,13 @@ void render(View& v){
     if(v.kind==Surface::Panel){
         auto* ownerIsland=islandForDevice(panel.device);
         if(ownerIsland&&ownerIsland->device!=panel.device)ownerIsland=nullptr;
-        float ownerHeight=ownerIsland&&ownerIsland->height>0.f?ownerIsland->height:(isSettings?440.f:0.f);
+        float ownerHeight=ownerIsland&&ownerIsland->height>0.f?ownerIsland->height:(isSettings?460.f:0.f);
         dst.x=isSettings?cx-size.cx/2:std::clamp(int(cx+dock.width*s/2-size.cx),int(work.left),std::max(int(work.left),int(work.right-size.cx)));
-        dst.y=isSettings?work.top+int(ownerHeight*s)+5:bottom-int(49*s)-size.cy-6;
+        if(isSettings){
+            int wanted=work.top+int(ownerHeight*s)+5;
+            int highest=std::max(int(work.top)+5,int(work.bottom)-int(size.cy)-5);
+            dst.y=std::clamp(wanted,int(work.top)+5,highest);
+        }else dst.y=bottom-int(49*s)-size.cy-6;
     }
     if(v.kind==Surface::Dock) dst.y+=int((1.f-v.slide)*(screen.bottom-bottom+size.cy));
     HDC dc=CreateCompatibleDC(nullptr); BITMAPINFO bi{};

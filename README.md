@@ -45,7 +45,7 @@ Open **Island settings** from the island's gear button, the dock's right-click m
 | Start at sign-in | **Island settings → Start at sign-in** | Adds or removes the current user's startup entry. |
 | 24-hour clock | **Island settings → 24-hour clock** | Switches the dock clock and date. |
 | Dock magnification | **Island settings → Magnify dock icons** | Magnifies dock icons around the pointer. |
-| No Windows toast popups | **Island settings → Don't show Windows toasts** (off by default) | Edge Island reads the toast, then removes it from Windows' history with the documented `History.Remove` call. The notification still appears in Edge Island's Notices card; use **Allowed apps → Choose** to let a chosen app keep its own banner. This is a post-hoc dismissal, not a pre-display filter. |
+| No Windows toast popups | **Island settings → Don't show Windows toasts** (off by default) | Edge Island reads the toast, asks Windows to hide the active banner with `ToastNotifier.Hide`, and removes it from Windows' history with `History.Remove`. The notification still appears in Edge Island's Notices card; use **Allowed apps → Choose** to let a chosen app keep its own banner. This is a post-hoc dismissal, not a pre-display filter. |
 
 ### Notifications, plainly
 
@@ -57,13 +57,16 @@ Windows never exposes a notification's inline buttons or reply arguments through
 
 ### Suppressing Windows' own toast banners
 
-The setting **Don't show Windows toasts** is off by default. When it is on, Edge Island still reads every new toast first, so nothing is lost from the Notices card. For each new toast whose app is not in the allow list, it calls the documented WinRT method:
+The setting **Don't show Windows toasts** is off by default. When it is on, Edge Island still reads every new toast first, so nothing is lost from the Notices card. For each new toast whose app is not in the allow list, it uses the documented WinRT APIs:
 
 ```text
-Windows.UI.Notifications.ToastNotificationManager.History.Remove(tag, group, appId)
+ToastNotificationManager.CreateToastNotifier(appId).Hide(toast)
+ToastNotificationManager.History.Remove(tag, group, appId)
 ```
 
-This is a **post-hoc dismissal**, not a pre-display filter. Windows 10/11 does not expose a documented per-app "do not draw this toast but still deliver it" API to unpackaged apps. A toast can therefore be visible briefly before Edge Island's database poll notices it; polling is every 250 ms, and the removal call itself is measured and shown in the panel status as **On · dismissed N ms after arrival (M ms in the API)**. In testing, `History.Remove` deleted the matching `Notification` row from the toast database. The call removes the notification from Windows' history; it does not prevent the banner from having been drawn, so a short flash is possible. An app with no tag or group cannot be targeted by `History.Remove`; Edge Island reports **On · dismissal was refused** rather than claiming success.
+The first call asks Windows to hide the active banner; the second removes the notification from Windows' history. `Hide` only succeeds for a toast Windows has actually shown, so when the screen is locked or Windows is hiding banners it fails cleanly and the panel says **history removed, banner not active**. This is a **post-hoc dismissal**, not a pre-display filter. Windows 10/11 does not expose a documented per-app "do not draw this toast but still deliver it" API to unpackaged apps. A toast can therefore be visible briefly before Edge Island's database poll notices it; polling is every 250 ms. The age and API time are measured and shown in the panel status as **On · banner hidden and history removed N ms after arrival (M ms in the API)**. In testing, `History.Remove` deleted the matching `Notification` row from the toast database. An app with no tag or group cannot be targeted by either call; Edge Island reports **On · dismissal was refused** rather than claiming success.
+
+The poller starts with Edge Island. Notifications that arrive while the app is not running stay in Windows' history but are not backfilled into the Notices card on the next launch.
 
 The settings panel reads **`SHQueryUserNotificationState`** every poll and states when Windows itself is hiding banners: **Windows Do Not Disturb is on**, **the screen is locked**, **a full-screen app is hiding banners**, or **presentation mode is hiding banners**. In those states Edge Island does not claim to have suppressed anything and does not fight the OS.
 
@@ -124,7 +127,7 @@ The source archive includes `tests/`, including the harness. The full MSIX packa
 
 ### Tests
 
-The harness includes the production `main.cpp`, so its settings and layout checks run against the real code. It has **221 checks** (the 189 checks that existed in 1.3.3 plus 32 new notification/suppression assertions):
+The harness includes the production `main.cpp`, so its settings and layout checks run against the real code. It has **221 checks**. The 1.3.3 tree contained **189** checks. The previously mentioned **220** was not produced by any harness in this repository: the extra 31 assertions were never present in the source tree, and none were removed. This change adds **32** new notification/suppression assertions, giving **189 + 32 = 221**:
 
 ```bat
 tests\build_harness.cmd

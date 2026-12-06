@@ -126,7 +126,7 @@ float fullHeight(){
         return 154;
     }
     case Page::Calls:return instruments::cameraImage()?250.f:176.f;
-    case Page::Settings:return 440;
+    case Page::Settings:return 460;
     default:return 154;
     }
 }

@@ -4,6 +4,7 @@
 
 #include <shlobj.h>
 #include <shellapi.h>
+#include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.UI.Notifications.h>
 
 #include <algorithm>
@@ -94,6 +95,7 @@ namespace {
     std::condition_variable signal;
     std::thread worker;
     std::atomic<bool> ending{false};
+    std::atomic<bool> active{false};
     HWND receiver{};
     std::wstring state = L"Starting";
     std::wstring filterState = L"Off";
@@ -176,6 +178,20 @@ namespace {
         else filterState = lastSuppress.empty() ? L"On" : L"On · " + lastSuppress;
     }
 
+    bool hideToast(const std::wstring& tag, const std::wstring& group, const std::wstring& appId) {
+        if (tag.empty() || group.empty()) return false;
+        try {
+            auto history = ToastNotificationManager::History();
+            auto notifier = ToastNotificationManager::CreateToastNotifier(winrt::hstring(appId));
+            for (auto const& toast : history.GetHistory(winrt::hstring(appId))) {
+                if (std::wstring(toast.Tag()) == tag && std::wstring(toast.Group()) == group) {
+                    notifier.Hide(toast);
+                    return true;
+                }
+            }
+        } catch (...) {}
+        return false;
+    }
     bool removeToast(const std::wstring& tag, const std::wstring& group, const std::wstring& appId) {
         try {
             ToastNotificationManager::History().Remove(winrt::hstring(tag), winrt::hstring(group), winrt::hstring(appId));
@@ -183,6 +199,11 @@ namespace {
         } catch (...) {
             return false;
         }
+    }
+    ULONGLONG unixMilliseconds() {
+        FILETIME file{}; GetSystemTimeAsFileTime(&file);
+        ULARGE_INTEGER value{}; value.LowPart = file.dwLowDateTime; value.HighPart = file.dwHighDateTime;
+        return value.QuadPart / 10000 - 11644473600000ull;
     }
 
     bool oneInt(Sqlite& sql, const char* query, sqlite3_int64& value) {
@@ -279,23 +300,36 @@ std::vector<App> apps() {
 }
 
 void start(HWND target) {
+    std::thread previous;
     {
         std::lock_guard guard(lock);
-        if (worker.joinable()) return;
+        if (worker.joinable()) {
+            if (active) return;
+            previous = std::move(worker);
+        }
         receiver = target;
         ending = false;
     }
+    if (previous.joinable()) previous.join();
     worker = std::thread([] {
-        winrt::init_apartment();
+        active = true;
+        try { winrt::init_apartment(); }
+        catch (...) {
+            setState(L"Notification database unavailable");
+            active = false;
+            return;
+        }
         Sqlite sql;
         if (!sql.load()) {
             setState(L"Notification database unavailable");
+            active = false;
             winrt::uninit_apartment();
             return;
         }
         wchar_t* local{};
         if (FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &local))) {
             setState(L"Notification database unavailable");
+            active = false;
             winrt::uninit_apartment();
             return;
         }
@@ -362,13 +396,15 @@ void start(HWND target) {
                 }
                 if (shouldSuppress(silenceNow, allowed, acceptsNotifications())) {
                     auto started = GetTickCount64();
+                    bool hidden = hideToast(tag, group, appId);
                     bool removed = removeToast(tag, group, appId);
                     auto elapsed = GetTickCount64() - started;
-                    auto age = event.arrival ? GetTickCount64() - event.arrival : 0;
+                    auto now = unixMilliseconds();
+                    auto age = event.arrival && now > event.arrival ? now - event.arrival : 0;
                     std::lock_guard write(lock);
                     if (removed) {
-                        lastSuppress = L"dismissed " + std::to_wstring(age) + L" ms after arrival (" +
-                                       std::to_wstring(elapsed) + L" ms in the API)";
+                        lastSuppress = (hidden ? L"banner hidden and history removed " : L"history removed, banner not active ") +
+                                       std::to_wstring(age) + L" ms after arrival (" + std::to_wstring(elapsed) + L" ms in the API)";
                         refreshFilter();
                     } else {
                         filterState = L"On · dismissal was refused";
@@ -391,6 +427,7 @@ void start(HWND target) {
             signal.wait_for(wait, std::chrono::milliseconds(250), [] { return ending.load(); });
         }
         sql.disconnect();
+        active = false;
         winrt::uninit_apartment();
         setState(L"Stopped");
     });
