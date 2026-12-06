@@ -1,8 +1,10 @@
 #pragma once
 #include <windows.h>
-bool replaceTaskbars();
+bool replaceTaskbars(int recoveryAttempt=0);
+bool taskbarGuardRunning();
 void restoreTaskbars();
-int guardTaskbars(DWORD parent);
+int guardTaskbars(DWORD parent,int recoveryAttempt=0);
 void prepareTrayOverflow();
 void showTrayOverflow(HWND owner,POINT anchor,bool below);
+void hideTrayOverflow();
 void closeTrayOverflow();

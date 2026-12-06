@@ -1,42 +1,137 @@
 # Edge Island
 
-Open **Edge Island** from Start or double-click its desktop icon. To install on Windows 11 x64, double-click **EdgeIslandSetup.exe**. On a new PC, Windows asks **Edge Island Setup** for administrator approval once to register this local build. The everyday app opens as the current user. Setup keeps the executable under **%LOCALAPPDATA%\Programs\Edge Island**. Exit the original NotchPixel if it occupies the same screen edges.
+Edge Island is a Windows shell replacement that turns the taskbar into a rounded island at the top of the screen and a compact dock at the bottom. It brings media playback, notifications, network status, clipboard history, a file shelf, widgets, display and audio controls, and screen capture together in one place.
 
-Routine app updates use the same setup executable from the new release. Setup replaces the user-owned executable and reuses the existing registration. A release that changes the Windows registration or its permission helper can require a fresh approval. The application does not run at sign-in automatically.
+![Edge Island settings](docs/edge-island-settings.png)
 
-## Windows app notifications
+## Supported Windows
 
-When Windows asks for notification access, choose **Allow** to display incoming app banners. You can change this later in **Settings → Privacy & security → Notifications**. Apps must publish a Windows notification for the island to receive it. Notifications from before launch are skipped.
+- **Windows 10 version 2004 (build 19041) or later**, and **Windows 11**.
+- **x64 only.** There is no 32-bit or ARM64 build.
+- Windows **N** editions need the [Media Feature Pack](https://support.microsoft.com/windows/media-feature-pack-for-windows-10-n-editions) before starting Edge Island. The executable imports the Windows Media Foundation libraries (`MFPlat.dll`, `MFReadWrite.dll` and `MF.dll`), which the N editions omit.
 
-## Dock
+## Install
 
-The taskbar collapses into a rounded pill at the center and drops out of sight while an app window is in front; it rises and expands back when the pointer reaches the center button at the bottom edge (with the Windows taskbar kept, the dock's own bottom edge). It stays open on the desktop, hides at once over a full-screen app, and opens again when you return to the desktop. Start and the app icons magnify around the pointer. Start opens the pinned launcher and searchable app list. App icons switch, minimize or launch their app. The art opens Music and the adjacent transport button controls playback.
+1. Download **`EdgeIsland-1.3.0-win64.zip`** from the release.
+2. Extract **`EdgeIslandSetup.exe`** anywhere and run it.
+3. Edge Island opens on the taskbar. That is the whole install.
 
-The chevron opens Edge Island’s own hidden-icons drawer. Its buttons use Explorer's current accessibility entries. Edge Island recovers artwork from Windows’ notification-icon cache when the shell reports an empty icon rectangle. Click a button for the app's default action or right-click for its menu. Click outside or press Escape to close the drawer. Choose **Exit Edge Island** at the bottom to quit, including when Explorer has no tray icons to display. Icon availability follows the entries Explorer publishes on that Windows build.
+The zip contains only the setup executable. Setup carries the app, the notification helper and all artwork inside itself. It installs for the current Windows account under **`%LOCALAPPDATA%\Programs\Edge Island`**, creates an **Edge Island** shortcut on the desktop, and starts the app.
 
-**Replace Windows taskbar** is on by default. The helper restores the bars Edge Island hid if the app closes or terminates unexpectedly. Right-click the dock and select **Exit Edge Island** to quit.
+There is **no administrator prompt**, no Visual C++ redistributable to download, no PATH change and no manual DLL copy. The executable is linked against the static C++ runtime (`/MT`); its imports are Windows system DLLs only.
 
-## Top island
+Windows may show **“Windows protected your PC”** because this community build is not signed by a commercial certificate authority. Choose **More info → Run anyway**, or use the **Unblock** checkbox in the file's Properties before running it.
 
-Move the pointer to the top edge at the center of the primary display to open the island; the rest of the top edge is left alone. Moving away closes it. Ten tabs switch in place. Incoming notices briefly show their app icon, title and message at the top. An open card stays available underneath its tab row.
+### Upgrade
 
-| Tab | What you can do |
+Download the newer release, run its **`EdgeIslandSetup.exe`**, and let it replace the installed copy. Setup stops the running copy, stages the complete new installation next to it, swaps it into place, and starts the new version. Settings live in **`%LOCALAPPDATA%\EdgeIsland\settings.ini`** and survive upgrades.
+
+### Uninstall
+
+Run **`EdgeIslandSetup.exe --uninstall`** (the same setup executable). It stops Edge Island, removes the desktop shortcut, removes the per-user startup entry and deletes the installed folder. It does not need administrator rights.
+
+If the setup executable is already gone, turn off **Start at sign-in** in Island settings, delete the **Edge Island** desktop shortcut, and delete **`%LOCALAPPDATA%\Programs\Edge Island`**. Delete **`%LOCALAPPDATA%\EdgeIsland`** too if you also want to erase saved settings and clipboard/shelf history.
+
+## Optional features
+
+Open **Island settings** from the island's gear button, the dock's right-click menu, or the tray icon.
+
+| Feature | Where to turn it on | What it does |
+| --- | --- | --- |
+| Island opens on hover | **Island settings → Open island on hover** (on by default) | Opens the top island when the pointer reaches the top centre. Turn it off if you only want the click/touch gesture. |
+| Island on all displays | **Island settings → Top island on all displays** | Gives every display its own independently opening island. Off by default. |
+| Per-display brightness | **Controls** tab → brightness slider | Changes the display that owns the open island, the settings panel or the quick-controls panel. |
+| Replace the Windows taskbar | **Island settings → Replace Windows taskbar** (on by default) | Hides the Windows taskbar and draws Edge Island's dock on every display. The helper restores the Windows taskbar if Edge Island closes or crashes. |
+| Start at sign-in | **Island settings → Start at sign-in** | Adds or removes the current user's startup entry. |
+| 24-hour clock | **Island settings → 24-hour clock** | Switches the dock clock and date. |
+| Dock magnification | **Island settings → Magnify taskbar icons** | Magnifies dock icons around the pointer. |
+| Notifications | Granted during setup when Windows accepts the app identity; review under **Settings → Privacy & security → Notifications** | Lets the **Notices** tab read incoming Windows app notifications. |
+
+### Notification access, plainly
+
+Windows only grants notification-listener access to an app with a trusted package identity. Setup creates a **per-user sparse identity package** and requests that identity when it installs. This build signs that package with a locally generated certificate, so Windows accepts it only on machines where that certificate is trusted. On a machine that refuses the identity, **Edge Island still installs, runs and draws its island and dock**; the Notices tab keeps showing island activity, but Windows toasts are not read. Setup records the exact Windows error in **`%LOCALAPPDATA%\Programs\Edge Island\notification-access.txt`** instead of failing the install or asking for administrator rights.
+
+Windows never exposes a notification's inline buttons or reply arguments through the listener API. Edge Island does not invent those; use the source app or Windows' own Notification Center for them.
+
+## Permissions
+
+- **No administrator rights** are needed to install, upgrade, run or uninstall Edge Island.
+- **Notification listener access** is optional and requested as described above.
+- **Camera and microphone** are used only when you choose **Check camera**, **Test speaker** or the microphone meter.
+- **Network access** is used for the optional weather widget (Open-Meteo) and for album artwork supplied by the active media session.
+- **Screen capture and recording** read the selected display and system audio locally. Files are written only to your chosen Screenshots and Capture folders.
+
+## What is in the release
+
+| File | Contents |
 | --- | --- |
-| Music | View the current track, crisp cover and player badge over a softly blurred album-art background. Play, pause, skip, seek and change volume. Click the palette to change the accent. Availability follows the active Windows media session. |
-| Network | See the current network interface and transfer rates. |
-| Notices | Read incoming Windows app notifications and island activity or clear the island’s history. Windows delivers new toasts after you grant notification access to the registered app. |
-| Shelf | Drop files onto the island or use the add button. Drag a file back out, copy its file reference, or remove it. Removal affects the shelf entry only. |
-| Clipboard | Browse text, image and file entries copied while Edge Island is running. Filter, scroll, switch the layout, click to copy, or clear local history. Entries remain in memory, with a 30-item and 64 MiB limit. Items marked by their source to exclude them from clipboard history are skipped. |
-| Widgets | View the week, start or pause a focus timer, choose its duration, and check CPU, GPU, memory and network activity. CPU/GPU temperatures appear when Libre Hardware Monitor or Open Hardware Monitor exposes the matching sensors. Choose **Set city**, type a city and press Enter to fetch weather from Open-Meteo. |
-| Controls | Adjust external-monitor brightness and volume, mute sound, check battery status, and change supported Wi-Fi, Bluetooth or power modes. Night light applies an Edge Island warm tint. Focus controls the island timer. |
-| Capture | Take a screenshot, open Windows Snipping Tool for a native snip, or record the desktop and click **Stop** to finish. Six slots hold user-selected file or app shortcuts. Shift-click to replace one, or right-click to clear it. |
-| Calls | Cycle available speakers and microphones, play a short speaker test, watch the five-second mic meter, or toggle the selected mic's mute state. **Check camera** takes an in-memory preview frame and releases the camera. |
-| Settings | Toggle hover opening, dock magnification, 24-hour time or taskbar replacement. |
+| `EdgeIsland-1.3.0-win64.zip` | **`EdgeIslandSetup.exe`** only. This is the complete per-user installer. |
+| `EdgeIsland-1.3.0-source.zip` | Source, package assets, build scripts and this README. |
+| `SHA256SUMS.txt` | SHA-256 of both release archives. |
 
-Full screenshots and recordings save under **Pictures\Edge Island**. Full screenshots also go to the clipboard. Windows Snipping Tool manages its own clipboard and save settings. MP4 desktop recording requires **ffmpeg.exe** on PATH. Recording starts when you click Record and has a red indicator on the capture tab. Camera and microphone tests require available devices and Windows access.
+The app reports its version in **Island settings** (next to the title) and in the tray icon tooltip: **Edge Island 1.3.0**. Setup reports **1.3.0** in its file properties.
 
-External brightness uses DDC/CI and excludes the built-in laptop panel. A disabled **DDC/CI** slider means the app could not access a supported external monitor. The device's own menus may have a DDC/CI switch. The hardware controls run on a worker thread.
+## Build from source
 
-## Build
+Requirements:
 
-Install Visual Studio's **Desktop development with C++** workload and a Windows SDK. Run **build.cmd** to produce **bin\EdgeIsland.exe**. Run **desktop-setup.ps1** after building to create **bin\EdgeIslandSetup.exe**. Run **package.cmd** for a self-contained MSIX. The source is in **src**. The app uses Windows system libraries, event-driven media and clipboard updates, and short-lived drawing timers.
+- Windows 10 2004 or later, x64.
+- Visual Studio 2022 (or newer) with the **Desktop development with C++** workload.
+- A Windows 10/11 SDK, including **MakeAppx.exe** and **SignTool.exe** (installed with the SDK).
+- PowerShell 5.1 or later.
+
+From a source checkout:
+
+```bat
+build.cmd
+```
+
+This produces **`bin\EdgeIsland.exe`** and **`bin\NotificationAccess.exe`**. The app is compiled with **`/MT`**, so it has no Visual C++ redistributable dependency.
+
+Then build the one-step installer:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File desktop-setup.ps1
+```
+
+This packs the sparse identity package, signs it with a locally generated code-signing certificate, and embeds the app, helper, artwork and identity package into **`bin\EdgeIslandSetup.exe`**. The certificate's private key remains in the build folder and is not part of the release.
+
+To build the release archives and `SHA256SUMS.txt` from the finished binaries:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File release.ps1
+```
+
+`release.ps1` builds the app and installer first, so the hashes always describe the files that are actually shipped.
+
+The source archive excludes build output, `.obj` files, logs, `release/` and the private signing key. The full MSIX packaging path in **`package.cmd`** is for local testing only; the distributed installer uses the signed sparse identity package described above.
+
+## Troubleshooting
+
+**Setup shows “Windows protected your PC”.** Use **More info → Run anyway**, or unblock the downloaded file in its Properties. The build is not commercially signed.
+
+**Setup fails.** The error dialog names the failed step. Setup also writes a timestamped log to **`%TEMP%\EdgeIslandSetup.log`**. Check that `%LOCALAPPDATA%\Programs` is writable and that no other copy of Edge Island is running from the same install folder. Setup never leaves a half-installed folder: it stages the complete install first and restores the previous copy if the swap fails.
+
+**The app starts but there is no dock or island.** Right-click the tray icon and choose **Island settings**; make sure **Replace Windows taskbar** is on. If the Windows taskbar is still visible, another shell replacement may be running. Exit it and start Edge Island again.
+
+**The Windows taskbar is missing after Edge Island exits.** Start Edge Island again; its helper restores the Windows taskbar when the app exits normally. If the helper was also killed, sign out and back in, or restart **explorer.exe** from Task Manager.
+
+**No notifications appear in Notices.** Open **`%LOCALAPPDATA%\Programs\Edge Island\notification-access.txt`**. If it exists, Windows refused the app identity and the file contains the exact reason. Notification access cannot be granted to an unpackaged app; the rest of Edge Island is unaffected.
+
+**Edge Island does not start on Windows N.** Install the Media Feature Pack. The executable imports the system Media Foundation components (`MFPlat.dll`, `MFReadWrite.dll` and `MF.dll`) and does not bundle a media runtime; Windows loads imports before the app starts.
+
+**The brightness slider says “No control”.** The selected display exposes neither the internal-panel brightness API nor DDC/CI. Check the monitor's own menu for a DDC/CI switch; Edge Island will not redirect the change to another display.
+
+**A recording has no sound.** Recording captures the current default output device. Switch the default output to the device that is actually playing, then record again.
+
+## Source layout
+
+- `src/` — the app (`main.cpp`, dock, island, cards, content, clipboard, capture, text and system integration).
+- `package/` — `NotificationAccess.cpp`, the sparse identity manifest and artwork.
+- `build.cmd` — app and notification-helper build.
+- `desktop-setup.ps1` — signed sparse package and one-step setup build.
+- `package.cmd` — full MSIX build for local testing.
+- `release.ps1` — app-only and source release archives plus checksums.
+- `docs/` — README screenshots.
+
+Edge Island is a local Windows utility; it has no installer service, background updater or telemetry.

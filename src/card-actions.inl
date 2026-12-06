@@ -1,10 +1,14 @@
 void pulseCard(){
     if(content::recording())content::checkRecording();
-    if(island.goal==1){
-        if((page==Page::Widgets || page==Page::Network) && GetTickCount64()-lastStats>=950){stats=instruments::sample(page==Page::Widgets);lastStats=GetTickCount64();}
-        if(page==Page::Calls)devices=instruments::calls();if(page==Page::Notices){static ULONGLONG last{};if(GetTickCount64()-last>10000){last=GetTickCount64();instruments::connectNotices(island.hwnd,false);}}
-        if(page==Page::Widgets && !city.empty() && GetTickCount64()-lastWeather>=1800000)weatherRefresh();
-        render(island);
+    if(anyIslandOpen()){
+        Page livePage=anyIslandPage(Page::Widgets)?Page::Widgets:
+            anyIslandPage(Page::Network)?Page::Network:
+            anyIslandPage(Page::Calls)?Page::Calls:
+            anyIslandPage(Page::Notices)?Page::Notices:page;
+        if((livePage==Page::Widgets || livePage==Page::Network) && GetTickCount64()-lastStats>=950){stats=instruments::sample(livePage==Page::Widgets);lastStats=GetTickCount64();}
+        if(livePage==Page::Calls)devices=instruments::calls();if(livePage==Page::Notices){static ULONGLONG last{};if(GetTickCount64()-last>10000){last=GetTickCount64();instruments::connectNotices(island.hwnd,false);}}
+        if(livePage==Page::Widgets && !city.empty() && GetTickCount64()-lastWeather>=1800000)weatherRefresh();
+        renderIslands();
     }
     if(GetTickCount64()>=messageUntil)feedback.clear();
     updateCardTimer();
@@ -14,27 +18,143 @@ void cityKey(wchar_t key){
     else if(key==VK_RETURN){if(!draftCity.empty()){city=draftCity;saveCardValue(L"Widgets",L"City",city);weatherRefresh();}typingCity=false;}
     else if(key==VK_BACK){if(!draftCity.empty())draftCity.pop_back();}
     else if(key>=32 && draftCity.size()<80)draftCity+=key;
-    if(!typingCity)SetWindowLongPtrW(island.hwnd,GWL_EXSTYLE,GetWindowLongPtrW(island.hwnd,GWL_EXSTYLE)|WS_EX_NOACTIVATE);
-    render(island);
+    if(!typingCity)SetWindowLongPtrW(activeIsland->hwnd,GWL_EXSTYLE,GetWindowLongPtrW(activeIsland->hwnd,GWL_EXSTYLE)|WS_EX_NOACTIVATE);
+    renderIslands();
 }
-void cardAction(int id,float x){
-    auto pick=[&](bool many){modalCard=true;auto paths=content::pickFiles(island.hwnd,many);modalCard=false;return paths;};
+void chooseCaptureFolder(bool screenshots,HWND owner){
+    auto current=screenshots?content::screenshotFolder():content::videoFolder();
+    modalCard=true;
+    auto chosen=content::pickFolder(owner,current);
+    modalCard=false;
+    if(chosen.empty()){render(panel);renderIslands();return;}
+    auto shots=content::screenshotFolder(),videos=content::videoFolder();
+    if(screenshots)shots=chosen;else videos=chosen;
+    content::setSaveFolders(shots,videos);
+    savePrefString(screenshots?L"ScreenshotFolder":L"VideoFolder",chosen.wstring());
+    cardFeedback((screenshots?L"Screenshots save to ":L"Videos save to ")+folderLabel(chosen));
+    render(panel);renderIslands();
+}
+void captureScreenshot(int display){
+    auto closeForCapture=[&](View& v){v.started=0;v.goal=v.progress=0;KillTimer(v.hwnd,Animation);
+        if(v.topHoverPending){v.topHoverPending=false;KillTimer(v.hwnd,TopHover);}
+        v.tracking=false;v.hint=false;v.reveal=false;};
+    closeForCapture(island);for(auto& i:extraIslands)closeForCapture(*i);dismiss();
+    // With replacement off the stock taskbar is visible, so hide the dock for a clean
+    // desktop. With it on the dock is the taskbar, and the stock bar is hidden already.
+    bool hideDock=!replacement && IsWindowVisible(dock.hwnd);
+    if(hideDock)hideDockNow(dock);
+    renderIslands();DwmFlush();Sleep(50);
+    auto image=content::captureScreen(display);
+    if(hideDock)showDock(dock,true);
+    if(image)editor::openShot(std::move(image));
+    else cardFeedback(L"Could not capture the screen");
+}
+void startRecording(int display){
+    content::toggleRecording(display);
+    if(content::recording())cardFeedback(captureTargetName(display)+(content::recordingAudio()?L" · system sound":L" · no system sound"));
+    else cardFeedback(L"Recording could not start");
+}
+const content::Notice* findNotice(unsigned serial){
+    auto it=std::find_if(content::notices.begin(),content::notices.end(),[serial](const auto& n){return n.serial==serial;});
+    return it==content::notices.end()?nullptr:&*it;
+}
+void closeBanner(unsigned serial){
+    bool frontShowing=bannerShowing && !bannerQueue.empty() && bannerQueue.front().serial==serial;
+    bannerQueue.erase(std::remove_if(bannerQueue.begin(),bannerQueue.end(),[serial](const auto& n){return n.serial==serial;}),bannerQueue.end());
+    if(frontShowing){
+        // Removing the front must not strand the next queued banner. Keep the banner
+        // showing and give its new front a fresh dwell, exactly as the timeout does.
+        bannerShowing=!bannerQueue.empty();
+        if(!bannerShowing)bannerOwner=&island;
+        KillTimer(island.hwnd,BannerTimeout);
+        if(bannerShowing)SetTimer(island.hwnd,BannerTimeout,4500,nullptr);
+        renderIslands();
+    }
+}
+void forgetNotice(unsigned serial){
+    closeBanner(serial);
+    content::notices.erase(std::remove_if(content::notices.begin(),content::notices.end(),[serial](const auto& n){return n.serial==serial;}),content::notices.end());
+    noticeOffset=std::clamp(noticeOffset,0,std::max(0,int(content::notices.size())-3));
+}
+enum class NoticeClick {Opened,NoTarget,Failed};
+using NoticeOpener = bool(*)(const notices::Info&,std::wstring*);
+NoticeClick activateNotice(const notices::Info& action,NoticeOpener opener=notices::open){
+    if(!action.actionable())return NoticeClick::NoTarget;
+    std::wstring error;
+    if(opener(action,&error))return NoticeClick::Opened;
+    // A click on an external notification is a silent no-op when its target is
+    // missing or its app cannot be activated. Never surface a system or in-app
+    // error dialog from this path.
+    return NoticeClick::Failed;
+}
+void finishNoticeClick(unsigned serial,NoticeClick result){
+    if(result!=NoticeClick::Failed)forgetNotice(serial);
+}
+void finishBannerClick(unsigned serial,NoticeClick result){
+    if(result==NoticeClick::Failed)closeBanner(serial);
+    else forgetNotice(serial);
+}
+void clickNotice(unsigned serial,NoticeOpener opener=notices::open){
+    auto notice=findNotice(serial);
+    if(!notice)return;
+    // ShellExecuteEx can pump messages, so copy the per-notice action before it
+    // runs; the notice list may change while the target is opening.
+    auto action=notice->action;
+    auto result=activateNotice(action,opener);
+    finishNoticeClick(serial,result);
+}
+void clickBanner(unsigned serial,NoticeOpener opener=notices::open){
+    auto it=std::find_if(bannerQueue.begin(),bannerQueue.end(),[serial](const auto& n){return n.serial==serial;});
+    if(it==bannerQueue.end())return;
+    auto action=it->action;
+    auto result=activateNotice(action,opener);
+    finishBannerClick(serial,result);
+}
+void beginCapture(CapturePick kind){
+    capturePick=CapturePick::None;
+    if(screen::displays().size()<=1){
+        if(kind==CapturePick::Record)startRecording(-1);else captureScreenshot(-1);
+        return;
+    }
+    feedback.clear();messageUntil=0;
+    capturePick=kind;renderIslands();
+}
+void cardAction(int id){
+    auto pick=[&](bool many){modalCard=true;auto paths=content::pickFiles(activeIsland->hwnd,many);modalCard=false;return paths;};
     if(id>=SlotFirst && id<SlotFirst+6){
         auto& path=slots[id-SlotFirst];
         if(path.empty() || GetKeyState(VK_SHIFT)<0){
             auto files=pick(false);if(!files.empty()){path=files[0].wstring();saveCardValue(L"Shortcuts",std::to_wstring(id-SlotFirst),path);}
         }else if((INT_PTR)ShellExecuteW(nullptr,L"open",path.c_str(),nullptr,nullptr,SW_SHOWNORMAL)<=32)cardFeedback(L"Shortcut target is unavailable");
-        render(island);return;
+        renderIslands();return;
+    }
+    if(id>=CaptureTargetFirst && id<CaptureTargetFirst+64){
+        int target=id-CaptureTargetFirst-1;
+        auto monitors=screen::displays();
+        if(target<0 || size_t(target)>=monitors.size())target=-1;
+        captureDevice=target<0?L"":monitors[target].device;
+        saveCardValue(L"Capture",L"Screen",target<0?L"all":captureDevice);
+        auto kind=capturePick;
+        capturePick=CapturePick::None;
+        if(kind==CapturePick::Record)startRecording(target);else captureScreenshot(target);
+        updateCardTimer();renderIslands();return;
     }
     switch(id){
     case Palette:palette=(palette+1)%4;saveCardValue(L"Music",L"Palette",std::to_wstring(palette));break;
-    case MusicVolume:sendCommand(Command::Volume,std::clamp((x-(island.width-400)/2-165)/80.f*100,0.f,100.f));break;
-    case NoticeClear:content::notices.clear();bannerQueue.clear();bannerShowing=false;KillTimer(island.hwnd,BannerTimeout);noticeOffset=0;break;
+    case NoticeClear:content::notices.clear();bannerQueue.clear();bannerShowing=false;bannerOwner=&island;KillTimer(island.hwnd,BannerTimeout);noticeOffset=0;break;
     case NoticeAccess:
         if(instruments::noticeStatus()==L"Access is off")openUri(L"ms-settings:privacy-notifications");
         else instruments::connectNotices(island.hwnd,true);
         break;
     case NoticeBack:--noticeOffset;break;case NoticeForward:++noticeOffset;break;
+    case NoticeOpenFirst:case NoticeOpenFirst+1:case NoticeOpenFirst+2:{
+        int slot=id-NoticeOpenFirst;
+        clickNotice(pressedNoticeSerial?pressedNoticeSerial:noticeHitSerial[slot]);
+        break;}
+    case NoticeBannerOpen:{
+        unsigned serial=pressedNoticeSerial?pressedNoticeSerial:(bannerQueue.empty()?0:bannerQueue.front().serial);
+        if(serial)clickBanner(serial);
+        break;}
     case ShelfAdd:{auto paths=pick(true);content::addFiles(paths);if(!paths.empty())shelfIndex=int(content::shelf.size())-1;break;}
     case ShelfBack:shelfIndex=std::max(0,shelfIndex-1);break;
     case ShelfForward:shelfIndex=std::min(shelfIndex+1,std::max(0,int(content::shelf.size())-1));break;
@@ -44,26 +164,39 @@ void cardAction(int id,float x){
     case ClipClear:content::clips.clear();clipOffset=0;break;
     case ClipLayout:clipList=!clipList;break;
     case ClipBack:--clipOffset;break;case ClipForward:++clipOffset;break;
-    case ClipPick0:case ClipPick1:case ClipPick2:{auto ids=filteredClips();int i=clipOffset+id-ClipPick0;if(i>=0 && size_t(i)<ids.size()){content::restoreClip(ids[i]);cardFeedback(L"Copied to clipboard");}break;}
+    case ClipPick0:case ClipPick1:case ClipPick2:{auto ids=filteredClips();int i=clipOffset+id-ClipPick0;if(i>=0 && size_t(i)<ids.size()){bool copied=content::restoreClip(ids[i]);cardFeedback(copied?L"Copied to clipboard":L"Could not copy item");}break;}
     case FocusToggle:case TimerToggle:toggleTimer();break;
     case TimerMore:case TimerLess:{int next=std::clamp(minutes+(id==TimerMore?5:-5),5,120);if(!breakTime){timerSeconds=std::max(1,remaining()+(next-minutes)*60);
         if(deadline){deadline=GetTickCount64()+timerSeconds*1000ull;SetTimer(dock.hwnd,FocusEnd,timerSeconds*1000,nullptr);}}minutes=next;break;}
-    case WeatherEdit:typingCity=true;draftCity=city;SetWindowLongPtrW(island.hwnd,GWL_EXSTYLE,GetWindowLongPtrW(island.hwnd,GWL_EXSTYLE)&~WS_EX_NOACTIVATE);SetForegroundWindow(island.hwnd);SetFocus(island.hwnd);break;
+    case WeatherEdit:typingCity=true;draftCity=city;SetWindowLongPtrW(activeIsland->hwnd,GWL_EXSTYLE,GetWindowLongPtrW(activeIsland->hwnd,GWL_EXSTYLE)&~WS_EX_NOACTIVATE);SetForegroundWindow(activeIsland->hwnd);SetFocus(activeIsland->hwnd);break;
     case NightToggle:tint();break;
     case BatteryInfo:{auto b=state.controls.battery;cardFeedback(b.BatteryLifePercent<=100?percent(b.BatteryLifePercent)+(b.ACLineStatus==1?L" · Plugged in":L" · On battery"):L"Battery information unavailable");break;}
-    case CaptureFull:content::takeShot();break;
+    case CaptureFull:beginCapture(CapturePick::Screenshot);break;
     case CaptureSnip:
-        island.started=0;island.goal=island.progress=0;KillTimer(island.hwnd,Animation);
-        render(island);syncElapsed();updateCardTimer();DwmFlush();
+        activeIsland->started=0;activeIsland->goal=activeIsland->progress=0;KillTimer(activeIsland->hwnd,Animation);
+        if(activeIsland->topHoverPending){activeIsland->topHoverPending=false;KillTimer(activeIsland->hwnd,TopHover);}
+        activeIsland->hint=false;activeIsland->reveal=false;
+        renderIslands();syncElapsed();updateCardTimer();DwmFlush();
         if((INT_PTR)ShellExecuteW(nullptr,L"open",L"ms-screenclip:",nullptr,nullptr,SW_SHOWNORMAL)<=32)
             cardFeedback(L"Windows Snipping Tool could not open");
         break;
-    case CaptureRecord:content::toggleRecording();cardFeedback(content::recording()?L"Recording · click Stop here to finish":L"Check Notices for the capture result");break;
+    case CaptureRecord:
+        if(content::recording()){content::toggleRecording();cardFeedback(L"Check Notices for the capture result");}
+        else beginCapture(CapturePick::Record);
+        break;
+    case CapturePickCancel:capturePick=CapturePick::None;break;
+    case CaptureTrim:{
+        if(content::recording()){cardFeedback(L"Stop the recording before trimming");break;}
+        auto last=content::lastRecording();
+        if(last.empty()){cardFeedback(L"Record a clip first");break;}
+        trim::open(last);break;}
+    case ScreenshotFolder:chooseCaptureFolder(true,activeIsland->hwnd);break;
+    case VideoFolder:chooseCaptureFolder(false,activeIsland->hwnd);break;
     case SelectMic:case SelectSpeaker:instruments::cycleAudio(id==SelectMic);devices=instruments::calls();break;
     case MicMute:instruments::muteMic();devices=instruments::calls();break;
     case MicTest:case SpeakerTest:instruments::testAudio(id==MicTest);devices=instruments::calls();break;
-    case CameraCheck:if(instruments::cameraImage())instruments::clearCamera();else instruments::cameraCheck(island.hwnd);break;
+    case CameraCheck:if(instruments::cameraImage())instruments::clearCamera();else instruments::cameraCheck(activeIsland->hwnd);break;
     }
-    updateCardTimer();render(island);render(panel);
+    updateCardTimer();renderIslands();render(panel);
 }
 

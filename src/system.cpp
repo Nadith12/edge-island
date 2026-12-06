@@ -1,5 +1,6 @@
 #include "system.h"
 #include <shellapi.h>
+#include <powrprof.h>
 #include <mmdeviceapi.h>
 #include <endpointvolume.h>
 #include "monitor.h"
@@ -25,7 +26,9 @@ enum Dirty { Rebind = 1, Track = 2, Playback = 4 };
 std::mutex gate;
 std::condition_variable changed;
 std::thread worker;
-std::deque<std::pair<Command,double>> pending;
+struct Queued { Command command; double value; std::wstring source; };
+std::deque<Queued> pending;
+std::wstring brightnessTarget;
 int dirty{};
 bool stopping{};
 HWND target{};
@@ -49,7 +52,6 @@ com_ptr<IAudioEndpointVolume> audioEndpoint() {
 
 const GUID modes[] = {GUID_POWER_MODE_BEST_EFFICIENCY, GUID_NULL, GUID_POWER_MODE_BEST_PERFORMANCE};
 struct Devices {
-    ExternalBrightness brightness;
     Radio wifi{nullptr}, bluetooth{nullptr};
     HMODULE powerLib{LoadLibraryExW(L"powrprof.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32)};
     ~Devices() { if (powerLib) FreeLibrary(powerLib); }
@@ -65,10 +67,15 @@ struct Devices {
             for (int i = 0; i < 3; ++i) if (current == modes[i]) return i;
         return -1;
     }
-    void refresh(Controls& c) {
+    void refresh(Controls& c, const std::wstring& source) {
         auto revision=c.revision+1;
+        auto brightnessByDisplay=std::move(c.brightnessByDisplay);
+        auto brightnessInfo=std::move(c.brightnessInfo);
         c = {};
         c.revision=revision;
+        c.brightnessSource=source;
+        c.brightnessByDisplay=std::move(brightnessByDisplay);
+        c.brightnessInfo=std::move(brightnessInfo);
         if (auto volume = audioEndpoint()) {
             float value{}; BOOL muted{};
             if (SUCCEEDED(volume->GetMasterVolumeLevelScalar(&value))) c.volume = int(std::lround(value*100));
@@ -76,7 +83,12 @@ struct Devices {
         }
         GetSystemPowerStatus(&c.battery);
         c.power = power(c.battery.ACLineStatus == 1);
-        brightness = readExternalBrightness(); c.brightness = brightness.percent;
+        auto brightness=readBrightness(source);
+        c.brightness=brightness.percent;
+        if(!source.empty()){
+            c.brightnessByDisplay[source]=brightness.percent;
+            c.brightnessInfo[source]=brightness;
+        }
         try {
             wifi = nullptr; bluetooth = nullptr;
             for (auto radio : Radio::GetRadiosAsync().get()) {
@@ -87,15 +99,22 @@ struct Devices {
             if (bluetooth) c.bluetooth = bluetooth.State() == RadioState::On;
         } catch (hresult_error const&) {}
     }
-    void action(Command cmd, double value, Controls& c) { c.message.clear();
+    void action(Command cmd, double value, Controls& c, const std::wstring& source) { c.message.clear();
+        bool volumeFailed=false;
         switch (cmd) {
         case Command::Volume: case Command::Mute:
             if (auto endpoint = audioEndpoint()) {
-                if (cmd == Command::Volume) endpoint->SetMasterVolumeLevelScalar(float(value / 100),nullptr);
-                else { BOOL muted{}; if (SUCCEEDED(endpoint->GetMute(&muted))) endpoint->SetMute(!muted,nullptr); }
-            } else { c.volume=-1; }
+                if (cmd == Command::Volume) {
+                    if (FAILED(endpoint->SetMasterVolumeLevelScalar(float(value / 100),nullptr))) {
+                        volumeFailed=true;
+                        c.message=L"Windows could not change the volume";
+                    }
+                } else { BOOL muted{}; if (SUCCEEDED(endpoint->GetMute(&muted))) endpoint->SetMute(!muted,nullptr); }
+            } else { c.volume=-1; c.message=L"Audio is unavailable"; }
             break;
-        case Command::Brightness: setExternalBrightness(brightness.targetPath,int(value)); break;
+        case Command::Brightness:
+            if(!setBrightness(source,int(value))) c.message=L"Brightness control is unavailable for this display";
+            break;
         case Command::Wifi: case Command::Bluetooth: {
             auto radio = cmd == Command::Wifi ? wifi : bluetooth;
             bool done = false;
@@ -109,7 +128,11 @@ struct Devices {
         case Command::Power: if (power(c.battery.ACLineStatus == 1,int(value)) < 0) c.message=L"Power mode is unavailable."; break;
         default: break;
         }
-        auto message=std::move(c.message);refresh(c);c.message=message;
+        auto message=std::move(c.message);refresh(c,source);
+        // A refused write must not leave a live-looking control behind. The next
+        // Controls refresh can re-enable it if the endpoint has recovered.
+        if(volumeFailed)c.volume=-1;
+        c.message=message;
     }
 };
 
@@ -166,8 +189,8 @@ struct Player {
             m.updated = GetTickCount64();
         }
     }
-    void action(Command cmd, double value, Media const& m) {
-        if (!session) return;
+    bool action(Command cmd, double value, Media const& m) {
+        if (!session) return false;
         switch (cmd) {
         case Command::Previous: if (m.canPrev) session.TrySkipPreviousAsync().get(); break;
         case Command::Next: if (m.canNext) session.TrySkipNextAsync().get(); break;
@@ -176,31 +199,54 @@ struct Player {
                 if (m.playing) session.TryPauseAsync().get(); else session.TryPlayAsync().get();
             }
             break;
-        case Command::Seek: if (m.canSeek) session.TryChangePlaybackPositionAsync(
-            session.GetTimelineProperties().StartTime().count() + int64_t(value*m.duration*10000000)).get(); break;
+        case Command::Seek:
+            return m.canSeek && session.TryChangePlaybackPositionAsync(
+                session.GetTimelineProperties().StartTime().count() + int64_t(value*m.duration*10000000)).get();
         default: break;
         }
+        return true;
     }
 };
 void run() {
     init_apartment(apartment_type::multi_threaded);
     Player player; Devices devices; Snapshot state;
     for (;;) {
-        std::deque<std::pair<Command,double>> commands;
+        std::deque<Queued> commands;
+        std::wstring selectedBrightness;
         int flags;
         {
             std::unique_lock lock(gate);
             changed.wait(lock,[]{return stopping || dirty || !pending.empty();});
             if (stopping) break;
-            flags = std::exchange(dirty,0); commands.swap(pending);
+            flags = std::exchange(dirty,0); commands.swap(pending); selectedBrightness=brightnessTarget;
         }
-        for (auto [cmd,value] : commands) {
+        bool seekFailed=false;
+        for (auto const& queued : commands) {
+            auto cmd=queued.command;
+            auto value=queued.value;
+            auto source=queued.source.empty()?selectedBrightness:queued.source;
+            if(cmd==Command::Refresh){flags |= Playback;continue;}
             try {
-                if (cmd <= Command::Seek) { player.action(cmd,value,state.media); flags |= Playback; }
-                else devices.action(cmd,value,state.controls);
-            } catch (hresult_error const&) { flags |= Rebind; }
+                if (cmd <= Command::Seek) {
+                    bool accepted=player.action(cmd,value,state.media);
+                    if(cmd==Command::Seek && !accepted){
+                        seekFailed=true;
+                        std::lock_guard lock(gate);
+                        state.media.canSeek=false;
+                        state.controls.message=L"Player could not seek";
+                        ++state.controls.revision;
+                    }
+                    flags |= Playback;
+                } else devices.action(cmd,value,state.controls,source);
+            } catch (hresult_error const&) {
+                flags |= Rebind;
+                if(cmd==Command::Seek){seekFailed=true;std::lock_guard lock(gate);state.media.canSeek=false;state.controls.message=L"Player could not seek";++state.controls.revision;}
+            }
         }
         try { if (flags) player.read(state.media,flags); } catch (hresult_error const&) { state.media = {}; }
+        // The read above can rediscover a seek capability that just refused the
+        // write; keep the bar disabled until the next Refresh retries it.
+        if(seekFailed){std::lock_guard lock(gate);state.media.canSeek=false;}
         bool notify;
         {
             std::lock_guard lock(gate);
@@ -220,14 +266,37 @@ void run() {
 }
 }
 void startSystem(HWND receiver) { target = receiver; dirty = Rebind; worker = std::thread(run); }
-void stopSystem() { { std::lock_guard lock(gate); stopping = true; } changed.notify_one(); if (worker.joinable()) worker.join(); }
+void stopSystem() { { std::lock_guard lock(gate); stopping = true; } changed.notify_one(); if (worker.joinable()) worker.join(); restoreBrightness(); }
+void setBrightnessTarget(const std::wstring& source) {
+    std::lock_guard lock(gate);
+    brightnessTarget=source;
+}
 void sendCommand(Command cmd,double value) {
     {
         std::lock_guard lock(gate);
-        if (!pending.empty() && (cmd == Command::Volume || cmd == Command::Brightness || cmd == Command::Controls) && pending.back().first == cmd)
-            pending.back().second = value;
-        else pending.emplace_back(cmd,value);
+        Queued queued{cmd,value};
+        if(cmd==Command::Controls || cmd==Command::Brightness)queued.source=brightnessTarget;
+        if (!pending.empty() && (cmd == Command::Volume || cmd == Command::Brightness || cmd == Command::Controls) &&
+            pending.back().command == cmd && pending.back().source == queued.source)
+            pending.back().value = value;
+        else pending.push_back(std::move(queued));
     }
     changed.notify_one();
 }
 Snapshot getSnapshot() { std::lock_guard lock(gate); return published; }
+bool systemPower(PowerAction action) {
+    // Interactive users normally hold SeShutdownPrivilege; enable it before the call.
+    HANDLE token{};
+    if (OpenProcessToken(GetCurrentProcess(),TOKEN_ADJUST_PRIVILEGES|TOKEN_QUERY,&token)) {
+        LUID id{};
+        if (LookupPrivilegeValueW(nullptr,SE_SHUTDOWN_NAME,&id)) {
+            TOKEN_PRIVILEGES privileges{};
+            privileges.PrivilegeCount=1; privileges.Privileges[0].Luid=id; privileges.Privileges[0].Attributes=SE_PRIVILEGE_ENABLED;
+            AdjustTokenPrivileges(token,FALSE,&privileges,sizeof(privileges),nullptr,nullptr);
+        }
+        CloseHandle(token);
+    }
+    if (action==PowerAction::Sleep) return SetSuspendState(FALSE,FALSE,FALSE)!=0;
+    UINT flags=EWX_FORCEIFHUNG|(action==PowerAction::Restart?EWX_REBOOT:(EWX_SHUTDOWN|EWX_POWEROFF));
+    return ExitWindowsEx(flags,SHTDN_REASON_MAJOR_APPLICATION|SHTDN_REASON_MINOR_OTHER|SHTDN_REASON_FLAG_PLANNED)!=0;
+}

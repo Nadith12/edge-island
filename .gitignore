@@ -1,6 +1,8 @@
 /build/
 /bin/
 /work/
+/release/
+/*.log
 /.cloud-attachments/
 /.freebuff/
 

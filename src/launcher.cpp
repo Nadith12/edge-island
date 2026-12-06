@@ -1,7 +1,7 @@
 #include "launcher.h"
 #include "paint.h"
+#include "system.h"
 #include <shlobj.h>
-#include <shldisp.h>
 #include <dwmapi.h>
 #include <windowsx.h>
 #include <commctrl.h>
@@ -12,12 +12,14 @@ using namespace paint;
 using Microsoft::WRL::ComPtr;
 namespace {
 constexpr UINT Loaded=WM_APP+23;
+enum LauncherButton { AccountButton=5000, ExplorerButton, SettingsButton, PowerButton, PowerSleep, PowerRestart, PowerShutdown };
+constexpr float PowerMenuWidth=190, PowerMenuRow=36, PowerMenuPad=6;
 struct Item {
     std::wstring name,shortcut;
     std::vector<BYTE> id;
     std::shared_ptr<Bitmap> icon;
 };
-HWND window{},edit{},dockOwner{};
+HWND window{},edit{},ownerWindow{};
 HFONT font{};
 HBRUSH inputBrush{};
 std::vector<Item> pins,catalog,staged;
@@ -27,7 +29,8 @@ std::thread loader;
 std::mutex catalogMutex;
 bool all{},ready{},loading{};
 float scale=1,width=590,height=640;
-int selected=-1,firstRow{},hot=-1;
+int selected=-1,firstRow{},hot=-1,powerSelected=-1;
+bool powerMenu{};
 constexpr int Columns=6;
 const std::vector<Item>& items(){return all || !query.empty()?catalog:pins;}
 int rows(){return std::max(1,int((height-205)/94));}
@@ -83,9 +86,39 @@ int cell(float x,float y){
     int n=(firstRow+int((y-112)/94))*Columns+int((x-18)/cellW());
     return size_t(n)<matches.size()?n:-1;
 }
+struct PowerMenuBounds { float x,y,w,h; };
+PowerMenuBounds powerMenuBounds(){
+    float h=PowerMenuRow*3+PowerMenuPad*2;
+    return {width-14-PowerMenuWidth,height-61-8-h,PowerMenuWidth,h};
+}
+float footerLeft(int action){return width+(action==ExplorerButton?-132.f:action==SettingsButton?-92.f:-52.f);}
+int footerAt(float x,float y){
+    if(y<height-60)return -1;
+    if(x>=footerLeft(PowerButton)-2)return PowerButton;
+    if(x>=footerLeft(SettingsButton)-2)return SettingsButton;
+    if(x>=footerLeft(ExplorerButton)-2)return ExplorerButton;
+    if(x<160)return AccountButton;
+    return -1;
+}
+int powerItemAt(float x,float y){
+    auto menu=powerMenuBounds();
+    if(x<menu.x || x>menu.x+menu.w || y<menu.y+PowerMenuPad || y>=menu.y+menu.h-PowerMenuPad)return -1;
+    int row=int((y-menu.y-PowerMenuPad)/PowerMenuRow);
+    return row>=0 && row<3?PowerSleep+row:-1;
+}
 void scroll(int delta){
     firstRow=std::clamp(firstRow+delta,0,std::max(0,(int(matches.size())+Columns-1)/Columns-rows()));
     InvalidateRect(window,nullptr,FALSE);
+}
+void powerFailed(const wchar_t* action){
+    std::wstring message=L"Windows could not "+std::wstring(action)+L". Your account may not have permission to change this PC's power state.";
+    MessageBoxW(window,message.c_str(),L"Edge Island",MB_OK|MB_ICONWARNING|MB_TOPMOST);
+}
+void runPower(int action){
+    powerMenu=false;powerSelected=-1;closeLauncher();
+    auto target=action==PowerSleep?PowerAction::Sleep:action==PowerRestart?PowerAction::Restart:PowerAction::Shutdown;
+    if(systemPower(target))return;
+    powerFailed(action==PowerSleep?L"put this PC to sleep":action==PowerRestart?L"restart this PC":L"shut down this PC");
 }
 void paintWindow(HDC dc,int px,int py){
     Bitmap back(px,py,PixelFormat32bppPARGB);
@@ -116,15 +149,46 @@ void paintWindow(HDC dc,int px,int py){
         else c.glyph(0xe71d,x,y+8,cellW(),37,27);
         StringFormat fmt;fmt.SetAlignment(StringAlignmentCenter);fmt.SetTrimming(StringTrimmingEllipsisWord);
         Font label(L"Segoe UI",12,FontStyleRegular,UnitPixel);SolidBrush ink(Color(0xfff1f1f1));
-        g.DrawString(item.name.c_str(),-1,&label,RectF(x+5,y+47,cellW()-10,32),&fmt,&ink);
+        std::wstring name=text::sanitize(item.name);
+        g.DrawString(name.c_str(),int(name.size()),&label,RectF(x+5,y+47,cellW()-10,32),&fmt,&ink);
     }
     float f=height-61;c.stroke(0,f,width,f,line);
     c.box(28,f+17,28,28,14,tile);std::wstring initial=account.substr(0,1);CharUpperBuffW(initial.data(),DWORD(initial.size()));c.text(initial,28,f+17,28,28,12,white,true,true);
     c.text(account,65,f+10,width-240,43,13);
-    c.glyph(0xe8b7,width-132,f+10,38,43,16);c.glyph(0xe9e9,width-92,f+10,38,43,16);c.glyph(0xe7e8,width-52,f+10,38,43,16);
+    auto footerButton=[&](int action,wchar_t glyph){
+        float x=footerLeft(action);
+        if(hot==action || (action==PowerButton && powerMenu))c.box(x+3,f+14,32,32,9,tile);
+        c.glyph(glyph,x,f+10,38,43,16);
+    };
+    footerButton(ExplorerButton,0xe8b7);
+    footerButton(SettingsButton,0xe9e9);
+    footerButton(PowerButton,0xe7e8);
+    if(powerMenu){
+        auto menu=powerMenuBounds();
+        c.box(menu.x,menu.y,menu.w,menu.h,14,0xff1b1b1e);
+        GraphicsPath border;roundPath(border,menu.x+.5f,menu.y+.5f,menu.w-1,menu.h-1,14);
+        Pen pen(Color(line),1);c.g.DrawPath(&pen,&border);
+        const struct { wchar_t icon; const wchar_t* label; } options[]={{0xe708,L"Sleep"},{0xe72c,L"Restart"},{0xe7e8,L"Shut down"}};
+        for(int i=0;i<3;++i){
+            float row=menu.y+PowerMenuPad+i*PowerMenuRow;
+            if(hot==PowerSleep+i || powerSelected==i)c.box(menu.x+6,row+1,menu.w-12,PowerMenuRow-2,8,0xff2c2c30);
+            c.glyph(options[i].icon,menu.x+13,row,28,PowerMenuRow,16);
+            c.text(options[i].label,menu.x+51,row,menu.w-64,PowerMenuRow,13);
+        }
+    }
     Graphics output(dc);output.DrawImage(&back,0,0,px,py);
 }
 bool key(WPARAM code){
+    if(powerMenu){
+        if(code==VK_ESCAPE){powerMenu=false;powerSelected=-1;InvalidateRect(window,nullptr,FALSE);return true;}
+        if(code==VK_UP || code==VK_DOWN){
+            int step=code==VK_DOWN?1:2;
+            powerSelected=powerSelected<0?(code==VK_DOWN?0:2):(powerSelected+step)%3;
+            hot=-1;InvalidateRect(window,nullptr,FALSE);return true;
+        }
+        if(code==VK_RETURN){if(powerSelected>=0)runPower(PowerSleep+powerSelected);return true;}
+        return false;
+    }
     if(code==VK_ESCAPE){closeLauncher();return true;}
     if(code==VK_RETURN){openSelected(std::max(0,selected));return true;}
     if(code!=VK_UP && code!=VK_DOWN && !(query.empty()&&(code==VK_LEFT || code==VK_RIGHT)))return false;
@@ -160,21 +224,31 @@ LRESULT CALLBACK procedure(HWND w,UINT msg,WPARAM wp,LPARAM lp){
         if(r.right && r.bottom)paintWindow(dc,r.right,r.bottom);EndPaint(w,&ps);return 0;}
     case WM_CTLCOLOREDIT:SetTextColor(reinterpret_cast<HDC>(wp),RGB(240,240,240));SetBkColor(reinterpret_cast<HDC>(wp),RGB(18,18,20));return reinterpret_cast<LRESULT>(inputBrush);
     case WM_COMMAND:if(reinterpret_cast<HWND>(lp)==edit && HIWORD(wp)==EN_CHANGE){
+        if(powerMenu){powerMenu=false;powerSelected=-1;}
         std::wstring s(GetWindowTextLengthW(edit)+1,L'\0');GetWindowTextW(edit,s.data(),int(s.size()));s.resize(wcslen(s.c_str()));query=std::move(s);
         if(!query.empty())load();filter();
     }return 0;
     case Loaded:if(loader.joinable())loader.join();{std::lock_guard lock(catalogMutex);catalog=std::move(staged);}ready=true;loading=false;filter();return 0;
     case WM_ACTIVATE:if(LOWORD(wp)==WA_INACTIVE)closeLauncher();return 0;
-    case WM_MOUSEWHEEL:scroll(GET_WHEEL_DELTA_WPARAM(wp)>0?-1:1);return 0;
-    case WM_MOUSEMOVE:{int n=cell(x,y);if(n!=hot){hot=n;InvalidateRect(w,nullptr,FALSE);}return 0;}
+    case WM_MOUSEWHEEL:if(!powerMenu)scroll(GET_WHEEL_DELTA_WPARAM(wp)>0?-1:1);return 0;
+    case WM_MOUSEMOVE:{int n=powerMenu?powerItemAt(x,y):cell(x,y);if(!powerMenu && n<0)n=footerAt(x,y);if(powerMenu && n>=PowerSleep && n<=PowerShutdown)powerSelected=n-PowerSleep;if(n!=hot){hot=n;InvalidateRect(w,nullptr,FALSE);}SetCursor(LoadCursor(nullptr,hot>=0?IDC_HAND:IDC_ARROW));return 0;}
     case WM_LBUTTONUP:
+        if(powerMenu){
+            int item=powerItemAt(x,y);
+            if(item>=0)runPower(item);
+            else{powerMenu=false;powerSelected=-1;InvalidateRect(w,nullptr,FALSE);}
+            return 0;
+        }
         if(y>=70 && y<106 && x>width-104){all=query.empty()?!all:false;SetWindowTextW(edit,L"");if(all)load();filter();SetFocus(edit);return 0;}
         if(y>height-60){
-            closeLauncher();
-            if(x>width-54){ComPtr<IShellDispatch> shell;if(SUCCEEDED(CoCreateInstance(CLSID_Shell,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&shell))))shell->ShutdownWindows();}
-            else if(x>width-95)PostMessageW(dockOwner,LauncherControls,0,0);
-            else if(x>width-135)ShellExecuteW(nullptr,L"open",L"explorer.exe",nullptr,nullptr,SW_SHOWNORMAL);
-            else if(x<160)ShellExecuteW(nullptr,L"open",L"ms-settings:yourinfo",nullptr,nullptr,SW_SHOWNORMAL);
+            int action=footerAt(x,y);
+            if(action==PowerButton){powerMenu=true;powerSelected=-1;hot=-1;InvalidateRect(w,nullptr,FALSE);return 0;}
+            if(action>=0){
+                closeLauncher();
+                if(action==SettingsButton)ShellExecuteW(nullptr,L"open",L"ms-settings:",nullptr,nullptr,SW_SHOWNORMAL);
+                else if(action==ExplorerButton)ShellExecuteW(nullptr,L"open",L"explorer.exe",nullptr,nullptr,SW_SHOWNORMAL);
+                else if(action==AccountButton)ShellExecuteW(nullptr,L"open",L"ms-settings:yourinfo",nullptr,nullptr,SW_SHOWNORMAL);
+            }
         }else if(y<65)SetFocus(edit);else openSelected(cell(x,y));
         return 0;
     case WM_KEYDOWN:if(key(wp))return 0;break;
@@ -183,10 +257,16 @@ LRESULT CALLBACK procedure(HWND w,UINT msg,WPARAM wp,LPARAM lp){
     return DefWindowProcW(w,msg,wp,lp);
 }
 }
-void closeLauncher(){if(window && IsWindowVisible(window))ShowWindow(window,SW_HIDE);}
+void closeLauncher(){
+    bool wasOpen=window && IsWindowVisible(window);
+    powerMenu=false;powerSelected=-1;if(wasOpen)ShowWindow(window,SW_HIDE);
+    if(wasOpen && ownerWindow)PostMessageW(ownerWindow,LauncherClosed,0,0);
+}
+bool launcherOpen(){return window && IsWindowVisible(window);}
 void showLauncher(HWND owner,POINT anchor,bool below,const std::vector<DockApp>& apps){
+    ownerWindow=owner;
     if(window && IsWindowVisible(window)){closeLauncher();return;}
-    dockOwner=owner;scale=GetDpiForWindow(owner)/96.f;
+    scale=GetDpiForWindow(owner)/96.f;
     MONITORINFO mi{sizeof(mi)};GetMonitorInfoW(MonitorFromPoint(anchor,MONITOR_DEFAULTTONEAREST),&mi);
     auto r=mi.rcMonitor;
     width=std::min(590.f,(r.right-r.left)/scale-8);height=std::min(640.f,(below?r.bottom-anchor.y:anchor.y-r.top)/scale-8);
@@ -205,11 +285,20 @@ void showLauncher(HWND owner,POINT anchor,bool below,const std::vector<DockApp>&
     SendMessageW(edit,WM_SETFONT,reinterpret_cast<WPARAM>(font),TRUE);
     SetWindowPos(edit,nullptr,int(67*scale),int(31*scale),int((width-100)*scale),int(22*scale),SWP_NOZORDER);
     pins.clear();for(auto& app:apps)if(!app.shortcut.empty())pins.push_back({app.label,app.shortcut,{},app.icon});
-    query.clear();all=false;hot=-1;SetWindowTextW(edit,L"");filter();
+    query.clear();all=false;hot=-1;powerMenu=false;powerSelected=-1;SetWindowTextW(edit,L"");filter();
     int px=int(width*scale),py=int(height*scale);
     int left=std::clamp(int(anchor.x-px/2),int(r.left),int(r.right-px));
     SetWindowPos(window,HWND_TOPMOST,left,below?anchor.y:anchor.y-py,px,py,SWP_SHOWWINDOW);
-    SetForegroundWindow(window);SetFocus(edit);
+    SetForegroundWindow(window);
+    if(GetForegroundWindow()!=window){
+        // A background process can be refused activation; share the foreground queue briefly to take it.
+        HWND prior=GetForegroundWindow();
+        DWORD us=GetCurrentThreadId(),them=prior?GetWindowThreadProcessId(prior,nullptr):0;
+        bool attached=them && them!=us && AttachThreadInput(us,them,TRUE);
+        SetForegroundWindow(window);
+        if(attached)AttachThreadInput(us,them,FALSE);
+    }
+    SetFocus(edit);
 }
 void disposeLauncher(){
     if(loader.joinable())loader.join();

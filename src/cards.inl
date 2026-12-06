@@ -6,11 +6,40 @@ enum CardAction { Palette=4000, MusicVolume, NoticeClear, NoticeAccess, NoticeBa
     ShelfAdd,ShelfBack,ShelfForward,ShelfCopy,ShelfRemove,ShelfDrag,
     FilterAll,FilterImage,FilterFiles,FilterText,ClipClear,ClipBack,ClipForward,ClipLayout,
     ClipPick0,ClipPick1,ClipPick2,TimerToggle,TimerLess,TimerMore,WeatherEdit,
-    CaptureFull,CaptureSnip,CaptureRecord,
+    CaptureFull,CaptureSnip,CaptureRecord,CaptureTrim,ScreenshotFolder,VideoFolder,
+    CapturePickCancel,
     SelectSpeaker,SelectMic,SpeakerTest,MicTest,MicMute,CameraCheck,
-    NightToggle,FocusToggle,BatteryInfo,NetRefresh,SlotFirst=4100 };
-constexpr UINT_PTR CardPulse=21,FocusEnd=22,ClipRetry=23;
+    NightToggle,FocusToggle,BatteryInfo,NetRefresh,SlotFirst=4100,CaptureTargetFirst=4300,
+    NoticeOpenFirst=4400,NoticeBannerOpen=4410 };
+enum class CapturePick { None,Screenshot,Record };
+CapturePick capturePick{CapturePick::None};
+std::wstring captureDevice;
+constexpr UINT_PTR CardPulse=21,FocusEnd=22,ClipCapture=24;
 int shelfIndex{},noticeOffset{},filterIndex{},clipOffset{},palette{},minutes=25;
+POINT pressPoint{};
+unsigned noticeHitSerial[3]{},pressedNoticeSerial{};
+unsigned noticePressSerial(View& v){
+    if(v.pressed>=NoticeOpenFirst && v.pressed<NoticeOpenFirst+3)return noticeHitSerial[v.pressed-NoticeOpenFirst];
+    if(v.pressed==NoticeBannerOpen && bannerShowing && !bannerQueue.empty())return bannerQueue.front().serial;
+    return 0;
+}
+bool noticeDragged(int action,int x,int y){
+    if(action!=NoticeBannerOpen && (action<NoticeOpenFirst || action>=NoticeOpenFirst+3))return false;
+    // The card is a large target; require a real click rather than a drag that ends on it.
+    return std::abs(x-pressPoint.x)>6 || std::abs(y-pressPoint.y)>6;
+}
+int captureTargetIndex(){
+    if(captureDevice.empty())return -1;
+    auto monitors=screen::displays();
+    for(int i=0;i<int(monitors.size());++i)if(!_wcsicmp(monitors[i].device.c_str(),captureDevice.c_str()))return i;
+    return -1;
+}
+std::wstring captureTargetName(int index){
+    if(index<0)return L"All screens";
+    auto monitors=screen::displays();
+    if(size_t(index)>=monitors.size())return L"All screens";
+    return screen::displayLabel(monitors[index],index+1);
+}
 bool clipList{},breakTime{},typingCity{},modalCard{},startingDrag{};
 int timerSeconds=25*60;ULONGLONG deadline{},lastStats{},lastWeather{};
 HWND nightWindow{};
@@ -19,12 +48,19 @@ ULONGLONG messageUntil{};
 instruments::Stats stats;
 instruments::Calls devices;
 std::array<std::wstring,6> slots{};
-POINT pressPoint{};
 void syncElapsed();
 void applyPreference(int);
-void cardFeedback(std::wstring s){feedback=std::move(s);messageUntil=GetTickCount64()+2600;SetTimer(island.hwnd,CardPulse,500,nullptr);render(island);}
+bool anyIslandPage(Page wanted);
+struct SettingsRow { const wchar_t* label; bool value; };
+std::array<SettingsRow,6> settingsRows(){return {{{L"Top-center hover",hoverOpen},{L"Magnify dock icons",wave},
+    {L"24-hour clock",clock24},{L"Replace Windows taskbar",replacement},{L"Start at sign-in",startWithWindows},
+    {L"Top island on all displays",islandOnAllDisplays}}};}
+void cardFeedback(std::wstring s){feedback=std::move(s);messageUntil=GetTickCount64()+2600;SetTimer(island.hwnd,CardPulse,500,nullptr);renderIslands();}
 void readCardPreferences(){
     wchar_t buf[32768];GetPrivateProfileStringW(L"Widgets",L"City",L"",buf,256,ini.c_str());city=buf;
+    GetPrivateProfileStringW(L"Capture",L"Screen",L"",buf,256,ini.c_str());
+    captureDevice=buf;
+    if(captureDevice==L"all")captureDevice.clear();
     palette=GetPrivateProfileIntW(L"Music",L"Palette",0,ini.c_str())%4;
     for(int i=0;i<6;++i){GetPrivateProfileStringW(L"Shortcuts",std::to_wstring(i).c_str(),L"",buf,32768,ini.c_str());slots[i]=buf;}
 }
@@ -33,25 +69,46 @@ void saveCardValue(const wchar_t* section,const std::wstring& key,const std::wst
     WritePrivateProfileStringW(section,key.c_str(),value.c_str(),ini.c_str());
 }
 void updateCardTimer(){
-    bool active=island.goal==1 && !fullscreen;
-    bool visibleTick=active && (page==Page::Widgets || page==Page::Network || page==Page::Calls);
+    // A full-screen app on the primary must not stop a secondary island's cards.
+    bool active=anyIslandOpen();
+    bool visibleTick=active && (anyIslandPage(Page::Widgets) || anyIslandPage(Page::Network) || anyIslandPage(Page::Calls));
     if(visibleTick || content::recording() || GetTickCount64()<messageUntil)
         SetTimer(island.hwnd,CardPulse,active && page==Page::Calls && devices.testing?150:1000,nullptr);
     else KillTimer(island.hwnd,CardPulse);
     if(!active || (page!=Page::Widgets && page!=Page::Network))instruments::idleStats();
 }
 void weatherRefresh(){if(!city.empty()){lastWeather=GetTickCount64();instruments::fetchWeather(island.hwnd,city);}}
+void focusIsland(View& v){
+    if(v.kind!=Surface::Island)return;
+    activeIsland=&v;
+    page=Page(v.pageIndex);
+    controlsTab=v.controlsPage;
+}
+bool anyIslandPage(Page wanted){
+    if(Page(island.pageIndex)==wanted)return true;
+    for(auto& i:extraIslands)if(Page(i->pageIndex)==wanted)return true;
+    return false;
+}
 void selectPage(Page next){
+    focusIsland(*activeIsland);
+    hideIslandHints();
+    if(next==Page::Settings)reconcileStartup();
     if(page==Page::Calls && next!=page)instruments::clearCamera();
-    if(typingCity)SetWindowLongPtrW(island.hwnd,GWL_EXSTYLE,GetWindowLongPtrW(island.hwnd,GWL_EXSTYLE)|WS_EX_NOACTIVATE);
-    typingCity=false;page=next;controlsTab=page==Page::Controls;
-    dismiss();animate(island,1);feedback.clear();messageUntil=0;
-    if(page==Page::Controls || page==Page::Music)sendCommand(Command::Controls);
+    if(typingCity)SetWindowLongPtrW(activeIsland->hwnd,GWL_EXSTYLE,GetWindowLongPtrW(activeIsland->hwnd,GWL_EXSTYLE)|WS_EX_NOACTIVATE);
+    typingCity=false;capturePick=CapturePick::None;page=next;controlsTab=page==Page::Controls;
+    activeIsland->pageIndex=int(next);activeIsland->controlsPage=controlsTab;
+    dismiss();animate(*activeIsland,1);feedback.clear();messageUntil=0;
+    if(page==Page::Controls){
+        activeIsland->brightness=-1;
+        setBrightnessTarget(activeIsland->device);
+        sendCommand(Command::Controls);
+    } else if(page==Page::Music)sendCommand(Command::Controls);
+    if(page==Page::Music)sendCommand(Command::Refresh);
     if(page==Page::Calls){instruments::enumerateAudio();devices=instruments::calls();}
     if(page==Page::Widgets || page==Page::Network){stats=instruments::sample(page==Page::Widgets);lastStats=GetTickCount64();}
     if(page==Page::Widgets && !city.empty() && (!lastWeather || GetTickCount64()-lastWeather>1800000))weatherRefresh();
     if(page==Page::Notices)noticeOffset=0;
-    syncElapsed();updateCardTimer();render(island);
+    syncElapsed();updateCardTimer();renderIslands();
 }
 float fullHeight(){
     switch(page){
@@ -61,9 +118,15 @@ float fullHeight(){
     case Page::Clips:return 195;
     case Page::Widgets:return 185;
     case Page::Controls:return 201;
-    case Page::Capture:return 154;
+    case Page::Capture:{
+        if(capturePick!=CapturePick::None){
+            float rows=1.f+float(std::min(8,int(screen::displays().size())));
+            return std::max(154.f,50.f+rows*46.f+(capturePick==CapturePick::Record?26.f:14.f));
+        }
+        return 154;
+    }
     case Page::Calls:return instruments::cameraImage()?250.f:176.f;
-    case Page::Settings:return 241;
+    case Page::Settings:return 367;
     default:return 154;
     }
 }
@@ -89,8 +152,120 @@ void dashed(Canvas& c,float x,float y,float w,float h,float radius){
     GraphicsPath path;roundPath(path,x,y,w,h,radius);Pen pen(Color(0xff555258),1);pen.SetDashStyle(DashStyleDash);c.g.DrawPath(&pen,&path);
 }
 Ink musicInk(){constexpr Ink colors[]={white,0xffcba8ff,0xffa1dbba,0xff9ac8ff};return colors[palette%4];}
+
+// Music sliders share one captured gesture. Both preview locally and commit once
+// on release; volume labels read current → target, never an unapplied value.
+enum class MusicDrag {None,Progress,Volume};
+MusicDrag musicDrag{MusicDrag::None};
+constexpr float MusicSeekX=24.f,MusicSeekW=312.f,MusicSeekTrackY=122.f,MusicSeekHitY=110.f,MusicSeekHitW=316.f,MusicSeekHitH=26.f;
+constexpr float MusicVolumeX=366.f,MusicVolumeTop=108.f,MusicVolumeBottom=152.f,MusicVolumeCenter=130.f;
+constexpr float MusicVolumeHalf=(MusicVolumeBottom-MusicVolumeTop)*.5f,MusicVolumeHitX=342.f,MusicVolumeHitY=92.f,MusicVolumeHitW=50.f,MusicVolumeHitH=66.f;
+constexpr UINT_PTR MusicDragPoll=36;
+double musicSeekStartFraction{},musicSeekPreviewFraction{};
+int musicVolumeBase{-1},musicVolumePreview{-1};
+float cardLeft(){return (activeIsland->width-400.f)*.5f;}
+double musicCurrentFraction(const Media& m){
+    double duration=std::max(0.,m.duration);
+    if(duration<=0)return 0;
+    double pos=std::clamp(m.position+(m.playing?double(GetTickCount64()-m.updated)/1000*m.rate:0),0.,duration);
+    return pos/duration;
+}
+bool musicSeekEnabled(){return state.media.active && state.media.canSeek && state.media.duration>0.05;}
+bool musicVolumeEnabled(){return state.media.active && state.controls.volume>=0 && !state.controls.muted;}
+float musicSeekFractionAt(float x){return std::clamp((x-cardLeft()-MusicSeekX)/MusicSeekW,0.f,1.f);}
+bool musicSeekOnHandle(float x,const Media& m){
+    float handle=MusicSeekX+float(musicCurrentFraction(m))*MusicSeekW;
+    return std::abs(x-cardLeft()-handle)<=9.f;
+}
+double musicSeekPressFraction(float x,const Media& m){
+    return musicSeekOnHandle(x,m)?musicCurrentFraction(m):musicSeekFractionAt(x);
+}
+bool musicVolumeOnHandle(float y){return std::abs(y-MusicVolumeCenter)<=9.f;}
+int musicVolumeAt(float y,int base);
+int musicVolumePressValue(float y,int base){return musicVolumeOnHandle(y)?base:musicVolumeAt(y,base);}
+int musicVolumeAt(float y,int base){
+    float offset=std::clamp((MusicVolumeCenter-y)/MusicVolumeHalf,-1.f,1.f);
+    if(offset>=0)return std::clamp(base+int(std::lround(offset*float(100-base))),0,100);
+    return std::clamp(base+int(std::lround(offset*float(base))),0,100);
+}
+float musicVolumeHandleY(int value,int base){
+    if(value>=base&&100-base>0)return MusicVolumeCenter-float(value-base)/float(100-base)*MusicVolumeHalf;
+    if(value<base&&base>0)return MusicVolumeCenter+float(base-value)/float(base)*MusicVolumeHalf;
+    return MusicVolumeCenter;
+}
+bool musicSeekShouldCommit(double start,double preview){return std::abs(preview-start)>0.002;}
+using MusicSend = void(*)(Command,double);
+MusicSend musicSend=sendCommand;
+void sendMusic(Command command,double value){musicSend(command,value);}
+void settleMusicDragHover(){
+    auto& v=*activeIsland;
+    if(!v.hwnd)return;
+    POINT cursor{};RECT bounds{};
+    if(!GetCursorPos(&cursor) || !GetWindowRect(v.hwnd,&bounds))return;
+    if(PtInRect(&bounds,cursor)){
+        v.tracking=true;
+        TRACKMOUSEEVENT track{sizeof(track),TME_LEAVE,v.hwnd,0};TrackMouseEvent(&track);
+        KillTimer(v.hwnd,Collapse);
+    }else{
+        v.tracking=false;
+        SetTimer(v.hwnd,Collapse,200,nullptr);
+    }
+}
+bool beginMusicDrag(int action,float x,float y){
+    if(page!=Page::Music)return false;
+    if(action==Seek){
+        if(!musicSeekEnabled())return false;
+        musicDrag=MusicDrag::Progress;
+        musicSeekStartFraction=musicCurrentFraction(state.media);
+        musicSeekPreviewFraction=musicSeekOnHandle(x,state.media)?musicSeekStartFraction:musicSeekPressFraction(x,state.media);
+    }else if(action==MusicVolume){
+        if(!musicVolumeEnabled())return false;
+        musicDrag=MusicDrag::Volume;
+        musicVolumeBase=state.controls.volume;musicVolumePreview=musicVolumeBase;
+        musicVolumePreview=musicVolumePressValue(y,musicVolumeBase);
+    }else return false;
+    SetTimer(activeIsland->hwnd,MusicDragPoll,40,nullptr);
+    render(*activeIsland);
+    return true;
+}
+void finishMusicDrag(bool cancel){
+    auto drag=musicDrag;if(drag==MusicDrag::None)return;
+    if(cancel){
+        // Nothing was applied during the drag; the old volume remains untouched.
+    }else if(drag==MusicDrag::Progress){
+        if(musicSeekEnabled() && musicSeekShouldCommit(musicSeekStartFraction,musicSeekPreviewFraction))
+            sendMusic(Command::Seek,musicSeekPreviewFraction);
+    }else if(drag==MusicDrag::Volume){
+        if(musicVolumeEnabled() && musicVolumePreview!=musicVolumeBase)sendMusic(Command::Volume,musicVolumePreview);
+    }
+    musicDrag=MusicDrag::None;
+    musicSeekStartFraction=musicSeekPreviewFraction=0;
+    musicVolumeBase=musicVolumePreview=-1;
+    activeIsland->pressed=0;pressedNoticeSerial=0;
+    KillTimer(activeIsland->hwnd,MusicDragPoll);
+    if(GetCapture()==activeIsland->hwnd)ReleaseCapture();
+    settleMusicDragHover();
+    render(*activeIsland);
+}
+void cancelMusicDrag(){finishMusicDrag(true);}
+void updateMusicDrag(float x,float y){
+    if(musicDrag==MusicDrag::Progress){
+        if(!musicSeekEnabled()){cancelMusicDrag();return;}
+        musicSeekPreviewFraction=musicSeekFractionAt(x);
+    }else if(musicDrag==MusicDrag::Volume){
+        if(!musicVolumeEnabled()){cancelMusicDrag();return;}
+        int next=musicVolumeAt(y,musicVolumeBase);
+        if(next!=musicVolumePreview)musicVolumePreview=next;
+    }else return;
+    render(*activeIsland);
+}
+void pollMusicDrag(){
+    if(musicDrag==MusicDrag::None){KillTimer(activeIsland->hwnd,MusicDragPoll);return;}
+    if(page!=Page::Music || (GetAsyncKeyState(VK_ESCAPE)&0x8000))cancelMusicDrag();
+    else if(musicDrag==MusicDrag::Progress?!musicSeekEnabled():!musicVolumeEnabled())cancelMusicDrag();
+}
 void drawCard(Canvas& c){
-    auto& v=island;float dx=(v.width-400)/2;
+    auto& v=*activeIsland;float dx=(v.width-400)/2;
     auto save=c.g.Save();c.g.TranslateTransform(dx,0);
     auto hit=[&](int id,float x,float y,float w,float h){v.hit(id,x+dx,y,w,h);};
     auto button=[&](int id,std::wstring s,float x,float y,float w,float h,bool light=false){
@@ -109,21 +284,51 @@ void drawCard(Canvas& c){
         triangle(268,66,8,true);triangle(276,66,8,true);hit(Previous,250,45,39,42);
         if(m.playing){c.box(302,54,6,23,1,white);c.box(313,54,6,23,1,white);}else triangle(302,66,18,false);hit(Toggle,290,43,45,47);
         triangle(348,66,8,false);triangle(356,66,8,false);hit(Next,339,45,37,42);
-        auto dur=std::max(0.,m.duration),pos=std::clamp(m.position+(m.playing?double(GetTickCount64()-m.updated)/1000*m.rate:0),0.,dur);
-        float end=24+(dur?float(pos/dur)*352:0);c.box(24,122,352,3,1.5f,backdrop?0x65ffffff:line);c.box(24,122,end-24,3,1.5f,musicInk());c.box(end-2,119,4,9,2,musicInk());hit(Seek,24,113,352,20);
-        c.text(elapsed(pos),24,139,65,19,11,muted);c.text(L"−"+elapsed(dur-pos),322,139,58,19,11,muted,false,true);
-        c.glyph(0xe767,140,138,22,20,13,muted);c.box(165,147,80,3,1.5f,line);c.box(165,147,80*std::max(0,state.controls.volume)/100.f,3,1.5f,white);hit(MusicVolume,164,136,83,24);
+        auto dur=std::max(0.,m.duration);
+        bool seekOn=musicSeekEnabled();
+        double pos=musicDrag==MusicDrag::Progress&&seekOn?musicSeekPreviewFraction*dur:
+            std::clamp(m.position+(m.playing?double(GetTickCount64()-m.updated)/1000*m.rate:0),0.,dur);
+        float end=MusicSeekX+(dur?float(pos/dur)*MusicSeekW:0);
+        c.box(MusicSeekX,MusicSeekTrackY,MusicSeekW,3,1.5f,backdrop?0x65ffffff:line);
+        if(seekOn){c.box(MusicSeekX,MusicSeekTrackY,end-MusicSeekX,3,1.5f,musicInk());c.box(end-3,119,6,13,3,musicInk());hit(Seek,MusicSeekX,MusicSeekHitY,MusicSeekHitW,MusicSeekHitH);}
+        else c.box(MusicSeekX,MusicSeekTrackY,MusicSeekW,3,1.5f,0x35ffffff);
+        c.text(elapsed(pos),MusicSeekX,139,65,19,11,seekOn?muted:0xff6e6e73);
+        c.text(L"−"+elapsed(dur-pos),280,139,56,19,11,seekOn?muted:0xff6e6e73,false,true);
+        int volume=musicDrag==MusicDrag::Volume?musicVolumePreview:state.controls.volume;
+        int volumeBase=musicDrag==MusicDrag::Volume?musicVolumeBase:volume;
+        bool volumeOn=musicVolumeEnabled();
+        c.box(MusicVolumeX,MusicVolumeTop,4,MusicVolumeBottom-MusicVolumeTop,2,volumeOn?line:0x35ffffff);
+        if(volumeBase>=100)c.box(MusicVolumeX,MusicVolumeTop,4,MusicVolumeCenter-MusicVolumeTop,2,0x35ffffff);
+        if(volumeBase<=0)c.box(MusicVolumeX,MusicVolumeCenter,4,MusicVolumeBottom-MusicVolumeCenter,2,0x35ffffff);
+        c.box(MusicVolumeX-2,MusicVolumeCenter-1,8,2,1.0f,volumeOn?0x65ffffff:0x35ffffff);
+        if(volumeOn && volume>=0){
+            float handleY=musicVolumeHandleY(volume,volumeBase);
+            float top=std::min(handleY,MusicVolumeCenter),bottom=std::max(handleY,MusicVolumeCenter);
+            if(bottom-top>.5f)c.box(MusicVolumeX,top,4,bottom-top,2,musicInk());
+            c.box(MusicVolumeX-6,handleY-2,12,4,2,white);
+            hit(MusicVolume,MusicVolumeHitX,MusicVolumeHitY,MusicVolumeHitW,MusicVolumeHitH);
+        }
+        std::wstring volumeLabel=volumeOn?L"VOL "+percent(volume):state.controls.muted?L"MUTED":L"VOL —";
+        if(volumeOn && musicDrag==MusicDrag::Volume && volume!=volumeBase)
+            volumeLabel=percent(volumeBase)+L" → "+percent(volume);
+        c.text(volumeLabel,336,94,48,12,8.0f,volumeOn?muted:0xff6e6e73,false,true);
         c.box(362,3,24,21,9,tile);icon(Palette,0xe790,362,3,24,21,13);
         break;}
     case Page::Notices:{
         int total=int(content::notices.size());noticeOffset=std::clamp(noticeOffset,0,std::max(0,total-3));
         for(int i=0;i<3 && i+noticeOffset<total;++i){auto& n=content::notices[i+noticeOffset];float y=29.f+i*51;
+            noticeHitSerial[i]=n.serial;
             c.box(16,y,368,45,14,tile);c.box(24,y+7,29,29,9,line);if(n.logo)c.g.DrawImage(n.logo.get(),26.f,y+9,25.f,25.f);else c.glyph(0xea8f,24,y+7,29,29,14);
-            c.text(n.title,62,y+2,254,21,13,white,true);c.text(n.detail,62,y+21,302,18,11.5f,muted);
-            auto minutesAgo=(GetTickCount64()-n.when)/60000;c.text(minutesAgo?std::to_wstring(minutesAgo)+L"m":L"now",339,y+3,34,17,10,muted,false,true);}
+            c.text(n.title,62,y+2,254,21,13,white,true);c.text(n.detail,62,y+21,286,18,11.5f,muted);
+            if(n.action.actionable())c.glyph(0xe76c,352,y+22,20,18,10,muted);
+            auto minutesAgo=(GetTickCount64()-n.when)/60000;c.text(minutesAgo?std::to_wstring(minutesAgo)+L"m":L"now",339,y+3,34,17,10,muted,false,true);
+            // The whole card, including its timestamp, is the target; font, Unicode
+            // and ellipsis therefore cannot shift or shrink the click area.
+            hit(NoticeOpenFirst+i,16,y,368,45);}
         if(!total){c.glyph(0xea8f,165,65,70,45,24,muted);c.text(L"No notices yet",40,112,320,22,13,muted,false,true);}
         if(total>3){icon(NoticeBack,0xe70e,48,201,25,24,12);icon(NoticeForward,0xe70d,74,201,25,24,12);}
-        c.text(std::to_wstring(total)+L" notices",127,201,95,22,11,muted,false,true);c.text(L"Clear all",216,201,60,22,11,muted);hit(NoticeClear,210,198,76,27);break;}
+        c.text(std::to_wstring(total)+L" notices",127,201,95,22,11,muted,false,true);c.text(L"Clear all",216,201,60,22,11,muted);hit(NoticeClear,210,198,76,27);
+        c.text(L"Click to open · inline buttons stay in the app",16,186,368,11,8.5f,muted,false,true);break;}
     case Page::Shelf:{
         c.text(L"Shelf",20,24,120,24,14,white,true);icon(ShelfAdd,0xe896,352,24,30,26);
         dashed(c,20,58,360,80,17);
@@ -168,8 +373,38 @@ void drawCard(Canvas& c){
         for(int i=0;i<3;++i){float y=114.f+i*13;c.text(labels[i],212,y,32,14,10,muted,true);c.box(245,y+8,69,2,1,line);c.box(245,y+8,std::clamp(vals[i],0,100)*.69f,2,1,inks[i]);c.text(percent(vals[i]),314,y,37,14,10,white,true,true);int temp=i==0?stats.cpuTemp:i==1?stats.gpuTemp:-1;if(temp>=0)c.text(std::to_wstring(temp)+L"°",350,y,27,14,10,muted,true,true);}
         c.text(L"↓ "+speed(stats.down)+L"   ↑ "+speed(stats.up),212,154,165,16,10,muted);break;}
     case Page::Capture:{
-        button(CaptureFull,L"      Screenshot",15,29,112,36);c.glyph(0xe722,22,29,27,36,13);button(CaptureSnip,L"     Snip",135,29,112,36);c.glyph(0xe8c6,152,29,27,36,13);button(CaptureRecord,content::recording()?L"Stop":L"Record",255,29,128,36);
-        c.box(269,42,8,8,4,0xffe24454);
+        if(capturePick!=CapturePick::None){
+            bool record=capturePick==CapturePick::Record;
+            auto monitors=screen::displays();
+            int count=std::min(8,int(monitors.size()));
+            int chosen=captureTargetIndex();
+            c.text(record?L"Record which screen":L"Screenshot which screen",20,22,300,22,13,white,true);
+            c.glyph(0xe711,356,18,26,26,11,muted);hit(CapturePickCancel,344,8,44,36);
+            float y=50;
+            auto row=[&](int index,const wchar_t* name,const std::wstring& detail){
+                bool selected=index==chosen;
+                c.box(16,y,368,42,12,selected?0xff2b2b2f:tile);
+                c.glyph(0xe7f4,24,y,34,42,16,selected?white:muted);
+                c.text(name,64,y,184,42,12,white,true);
+                c.text(detail,248,y,126,42,10,selected?white:muted,false,true);
+                hit(CaptureTargetFirst+index+1,16,y,368,42);
+                y+=46;
+            };
+            screen::Bounds all;screen::bounds(all);
+            row(-1,L"All screens",std::to_wstring(all.width)+L" × "+std::to_wstring(all.height));
+            for(int i=0;i<count;++i){
+                auto& d=monitors[i];
+                auto name=screen::displayLabel(d,i+1);
+                auto detail=std::to_wstring(d.area.width)+L" × "+std::to_wstring(d.area.height)+(d.primary?L" · Primary":L"");
+                row(i,name.c_str(),detail);
+            }
+            if(record)c.text(L"System sound is recorded · microphone stays off",20,y-2,360,18,10,muted);
+            break;
+        }
+        button(CaptureFull,L"      Screenshot",15,29,112,36);c.glyph(0xe722,22,29,27,36,13);button(CaptureSnip,L"     Snip",135,29,90,36);c.glyph(0xe8c6,143,29,27,36,13);button(CaptureRecord,content::recording()?L"Stop":L"Record",233,29,90,36);
+        c.box(247,42,8,8,4,0xffe24454);
+        bool canTrim=!content::recording() && !content::lastRecording().empty();
+        c.box(331,29,52,36,11,tile);c.text(L"Trim",333,29,48,36,11,canTrim?white:muted,false,true);hit(CaptureTrim,331,29,52,36);
         for(int i=0;i<6;++i){float xx=19.f+i*61;dashed(c,xx,80,41,43,12);c.glyph(slots[i].empty()?0xe710:0xe8a7,xx,80,41,43,15,muted);
             c.text(slots[i].empty()?L"Add":std::filesystem::path(slots[i]).stem().wstring(),xx-7,124,55,17,10,muted,false,true);hit(SlotFirst+i,xx-3,76,48,67);}
         break;}
@@ -188,10 +423,18 @@ void drawCard(Canvas& c){
         c.text(stats.network.empty()?L"No active connection":stats.network,92,68,269,24,14,white,true);c.text(L"↓ "+speed(stats.down)+L"     ↑ "+speed(stats.up),92,99,255,20,12,muted);break;
     case Page::Settings:{
         c.text(L"Island settings",24,23,328,27,16,white,true);
-        const wchar_t* labels[]={L"Open at the top center",L"Magnify dock icons",L"24-hour clock",L"Replace Windows taskbar"};
-        bool values[]={hoverOpen,wave,clock24,replacement};for(int i=0;i<4;++i){float y=54.f+i*35;c.text(labels[i],26,y,303,28,13);c.box(328,y+4,40,20,10,values[i]?white:line);
-            c.box(331.f+(values[i]?19.f:0.f),y+7,14,14,7,values[i]?black:muted);hit(HoverOption+i,20,y,360,31);}
-        c.text(L"Windows notifications",26,193,182,28,13);button(NoticeAccess,instruments::noticeStatus(),204,194,163,26);break;}
+        auto rows=settingsRows();for(int i=0;i<6;++i){auto& row=rows[i];float y=52.f+i*33;c.text(row.label,26,y,303,28,13);c.box(328,y+4,40,20,10,row.value?white:line);
+            c.box(331.f+(row.value?19.f:0.f),y+7,14,14,7,row.value?black:muted);hit(HoverOption+i,20,y,360,31);}
+        auto folderRow=[&](const wchar_t* label,const content::Path& folder,int action,float y){
+            c.box(20,y,360,32,10,tile);
+            c.text(label,28,y+1,100,30,12);
+            c.text(folderLabel(folder),130,y+1,198,30,10,muted);
+            c.text(L"Change",334,y+1,44,30,9,muted);
+            hit(action,20,y,360,32);
+        };
+        folderRow(L"Screenshots",content::screenshotFolder(),ScreenshotFolder,252);
+        folderRow(L"Videos",content::videoFolder(),VideoFolder,288);
+        c.text(L"Windows notifications",26,329,182,28,13);button(NoticeAccess,instruments::noticeStatus(),204,330,163,26);break;}
     default:break;
     }
     if(!feedback.empty() && GetTickCount64()<messageUntil){float y=fullHeight()-28;c.box(34,y,332,23,11,0xff363538);c.text(feedback,40,y,320,23,11,white,false,true);}

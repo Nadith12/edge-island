@@ -4,6 +4,7 @@
 #include <netioapi.h>
 #include "instruments.h"
 #include "content.h"
+#include "text.h"
 #include <pdh.h>
 #include <pdhmsg.h>
 #include <mmdeviceapi.h>
@@ -215,11 +216,20 @@ void connectNotices(HWND w,bool requestPermission){
                                 if(t.Text().empty())continue;
                                 if(item.title.empty())item.title=t.Text();else{if(!item.body.empty())item.body+=L" ";item.body+=t.Text();}
                             }
+                            item.title=text::sanitize(item.title);
+                            item.body=text::sanitize(item.body);
                             if(item.title.empty())continue;
-                            try{if(auto app=n.AppInfo()){std::wstring key(app.AppUserModelId());
+                            std::wstring appName,aumid;
+                            try{if(auto app=n.AppInfo()){aumid=std::wstring(app.AppUserModelId());
+                                std::wstring key=aumid;
                                 if(logos.size()>48)logos.clear();auto pair=logos.try_emplace(key);
                                 if(pair.second)pair.first->second=noticeLogo(app);item.logo=pair.first->second;
-                                if(item.body.empty()){auto display=app.DisplayInfo();if(display)item.body=display.DisplayName();}}}catch(...){}
+                                auto display=app.DisplayInfo();if(display)appName=std::wstring(display.DisplayName());
+                                if(item.body.empty())item.body=text::sanitize(appName);}}catch(...){}
+                            // The listener exposes the notification's own text and owning app,
+                            // never its launch arguments or action buttons. Resolve the safe
+                            // target here, once, while that notification's data is in hand.
+                            item.action=notices::resolve(item.title,item.body,appName,aumid);
                             fresh.push_back(std::move(item));
                         }
                         seen=std::move(current);
