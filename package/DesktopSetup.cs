@@ -4,7 +4,6 @@ using System.Diagnostics;
 using System.IO;
 using System.Reflection;
 using System.Runtime.InteropServices;
-using System.Text;
 using System.Threading;
 using System.Windows.Forms;
 using Windows.Management.Deployment;
@@ -12,18 +11,17 @@ using Windows.Management.Deployment;
 [assembly: AssemblyTitle("Edge Island Setup")]
 [assembly: AssemblyDescription("Edge Island Setup")]
 [assembly: AssemblyProduct("Edge Island")]
-[assembly: AssemblyInformationalVersion("1.3.0")]
+[assembly: AssemblyInformationalVersion("1.3.1")]
+[assembly: AssemblyFileVersion("1.3.1.0")]
 
 internal static class DesktopSetup
 {
-    const string Version = "1.3.0";
     const string PackageName = "EdgeIsland.Desktop";
     const string Publisher = "CN=Edge Island, OID.2.25.9223372036854775807=1";
     static readonly string LocalPrograms = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs");
     static readonly string Folder = Path.Combine(LocalPrograms, "Edge Island");
     static readonly string App = Path.Combine(Folder, "EdgeIsland.exe");
-    static readonly string Access = Path.Combine(Folder, "NotificationAccess.exe");
     static readonly string LogPath = Path.Combine(Path.GetTempPath(), "EdgeIslandSetup.log");
 
     static void Log(string message)
@@ -32,16 +30,49 @@ internal static class DesktopSetup
         catch { }
     }
 
-    [DllImport("api-ms-win-appmodel-runtime-l1-1-3.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
-    static extern int GetPackagePathByFullName2(string name, int pathType, ref uint length, StringBuilder path);
-    [DllImport("api-ms-win-appmodel-runtime-l1-1-3.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
-    static extern int GetPackageFamilyName(IntPtr process, ref uint length, StringBuilder name);
+    static void Step(string name, Action action)
+    {
+        try { action(); }
+        catch (Exception error)
+        {
+            throw new IOException(name + " failed: " + error.Message, error);
+        }
+    }
+
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     static extern IntPtr FindWindow(string windowClass, string title);
     [DllImport("user32.dll")]
     static extern uint GetWindowThreadProcessId(IntPtr window, out int process);
     [DllImport("user32.dll")]
     static extern bool PostMessage(IntPtr window, uint message, IntPtr w, IntPtr l);
+
+    static bool IsInstalledProcess(Process process)
+    {
+        try
+        {
+            return String.Equals(process.MainModule.FileName, App, StringComparison.OrdinalIgnoreCase);
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+    }
+
+    static bool AnyInstalledProcess()
+    {
+        foreach (var process in Process.GetProcessesByName("EdgeIsland"))
+        {
+            try
+            {
+                if (IsInstalledProcess(process)) return true;
+            }
+            finally
+            {
+                process.Dispose();
+            }
+        }
+        return false;
+    }
 
     static string RegisteredFamily()
     {
@@ -82,22 +113,28 @@ internal static class DesktopSetup
         {
             int id;
             GetWindowThreadProcessId(dock, out id);
-            using (var process = Process.GetProcessById(id))
+            bool ours = false;
+            try
             {
-                uint size = 256;
-                var family = new StringBuilder(256);
-                bool ours = GetPackageFamilyName(process.Handle, ref size, family) == 0;
-                string executable = null;
-                try { executable = process.MainModule.FileName; } catch { }
-                if (!ours && !String.Equals(executable, App, StringComparison.OrdinalIgnoreCase))
-                    throw new InvalidOperationException(
-                        "Exit the running portable Edge Island, then open Setup again.");
-                PostMessage(dock, 0x10, IntPtr.Zero, IntPtr.Zero);
+                using (var process = Process.GetProcessById(id)) ours = IsInstalledProcess(process);
             }
+            catch (Exception) { }
+            if (!ours)
+                throw new InvalidOperationException(
+                    "Exit the running portable Edge Island, then open Setup again.");
+            PostMessage(dock, 0x10, IntPtr.Zero, IntPtr.Zero);
         }
 
-        // The tray guard can keep a second copy alive. Stop every process that is
-        // genuinely running this installation; a portable copy is left alone.
+        // Give the app's own WM_CLOSE path time to restore the Windows taskbar
+        // and stop its guard. Only then fall back to terminating the copies that
+        // are genuinely running this installation.
+        var gracefulUntil = DateTime.UtcNow.AddSeconds(6);
+        while (DateTime.UtcNow < gracefulUntil)
+        {
+            if (!AnyInstalledProcess()) return;
+            Thread.Sleep(150);
+        }
+
         var deadline = DateTime.UtcNow.AddSeconds(12);
         do
         {
@@ -106,8 +143,7 @@ internal static class DesktopSetup
             {
                 try
                 {
-                    string executable = process.MainModule.FileName;
-                    if (!String.Equals(executable, App, StringComparison.OrdinalIgnoreCase)) continue;
+                    if (!IsInstalledProcess(process)) continue;
                     found = true;
                     process.Kill();
                     process.WaitForExit(3000);
@@ -116,22 +152,18 @@ internal static class DesktopSetup
                 {
                     // The process may already be exiting or its module may be denied.
                 }
+                finally
+                {
+                    process.Dispose();
+                }
             }
             if (!found) return;
             Thread.Sleep(250);
         }
         while (DateTime.UtcNow < deadline);
 
-        foreach (var process in Process.GetProcessesByName("EdgeIsland"))
-        {
-            try
-            {
-                if (String.Equals(process.MainModule.FileName, App, StringComparison.OrdinalIgnoreCase))
-                    throw new IOException("Edge Island is still running. Open Setup again after it exits.");
-            }
-            catch (IOException) { throw; }
-            catch (Exception) { }
-        }
+        if (AnyInstalledProcess())
+            throw new IOException("Edge Island is still running. Open Setup again after it exits.");
     }
 
     static void RegisterPackage()
@@ -149,33 +181,10 @@ internal static class DesktopSetup
                 AllowUnsigned = false,
                 ExternalLocationUri = new Uri(Folder + Path.DirectorySeparatorChar)
             };
-
-            try
-            {
-                var result = manager.AddPackageByUriAsync(new Uri(temporary), options)
-                    .AsTask().GetAwaiter().GetResult();
-                if (result.ExtendedErrorCode != null && result.ExtendedErrorCode.HResult != 0)
-                    throw new InvalidOperationException(result.ErrorText, result.ExtendedErrorCode);
-            }
-            catch (Exception)
-            {
-                // Replace an older full/partial package with this sparse identity
-                // package. Both removal and registration are per-user; no elevation.
-                foreach (var package in manager.FindPackagesForUser(String.Empty))
-                {
-                    if (package.Id.Name != PackageName || package.Id.Publisher != Publisher) continue;
-                    try
-                    {
-                        manager.RemovePackageAsync(package.Id.FullName)
-                            .AsTask().GetAwaiter().GetResult();
-                    }
-                    catch (Exception) { }
-                }
-                var result = manager.AddPackageByUriAsync(new Uri(temporary), options)
-                    .AsTask().GetAwaiter().GetResult();
-                if (result.ExtendedErrorCode != null && result.ExtendedErrorCode.HResult != 0)
-                    throw new InvalidOperationException(result.ErrorText, result.ExtendedErrorCode);
-            }
+            var result = manager.AddPackageByUriAsync(new Uri(temporary), options)
+                .AsTask().GetAwaiter().GetResult();
+            if (result.ExtendedErrorCode != null && result.ExtendedErrorCode.HResult != 0)
+                throw new InvalidOperationException(result.ErrorText, result.ExtendedErrorCode);
 
             string family = RegisteredFamily();
             if (family == null)
@@ -205,47 +214,45 @@ internal static class DesktopSetup
 
     static void Install()
     {
-        Directory.CreateDirectory(LocalPrograms);
+        Step("Creating the Programs folder", () => Directory.CreateDirectory(LocalPrograms));
         string stage = Path.Combine(LocalPrograms, ".EdgeIsland-stage-" + Guid.NewGuid().ToString("N"));
         string backup = Path.Combine(LocalPrograms, ".EdgeIsland-previous-" + Guid.NewGuid().ToString("N"));
         bool movedOld = false;
+        bool swapped = false;
         try
         {
-            Directory.CreateDirectory(Path.Combine(stage, "Assets"));
-            Write(Path.Combine(stage, "EdgeIsland.exe"), Payload("EdgeIsland.exe"));
-            Write(Path.Combine(stage, "NotificationAccess.exe"), Payload("NotificationAccess.exe"));
-            Write(Path.Combine(stage, "EdgeIsland.ico"), Payload("EdgeIsland.ico"));
+            Step("Creating the staging folder", () => Directory.CreateDirectory(Path.Combine(stage, "Assets")));
+            Step("Copying EdgeIsland.exe", () => Write(Path.Combine(stage, "EdgeIsland.exe"), Payload("EdgeIsland.exe")));
+            Step("Copying NotificationAccess.exe", () =>
+                Write(Path.Combine(stage, "NotificationAccess.exe"), Payload("NotificationAccess.exe")));
+            Step("Copying the application icon", () =>
+                Write(Path.Combine(stage, "EdgeIsland.ico"), Payload("EdgeIsland.ico")));
             foreach (var image in new[] { "Island44.png", "Island150.png", "Store.png" })
-                Write(Path.Combine(stage, "Assets", image), Payload(image));
+                Step("Copying " + image, () => Write(Path.Combine(stage, "Assets", image), Payload(image)));
 
             // Complete staging before touching the working installation. If a copy
             // fails, the old install remains untouched and the stage is removed.
-            CloseRunningCopy();
+            Step("Stopping the running copy of Edge Island", CloseRunningCopy);
             if (Directory.Exists(Folder))
             {
-                Directory.Move(Folder, backup);
-                movedOld = true;
+                Step("Moving the previous installation aside", () =>
+                {
+                    Directory.Move(Folder, backup);
+                    movedOld = true;
+                });
             }
-            try
+            Step("Swapping the new installation into place", () =>
             {
                 Directory.Move(stage, Folder);
-            }
-            catch
-            {
-                if (movedOld && !Directory.Exists(Folder) && Directory.Exists(backup))
-                    Directory.Move(backup, Folder);
-                throw;
-            }
-            movedOld = false;
-            try { if (Directory.Exists(backup)) Directory.Delete(backup, true); }
-            catch { }
+                swapped = true;
+            });
 
             bool notifications = true;
             string notificationError = null;
             try { RegisterPackage(); }
             catch (Exception error) { notifications = false; notificationError = error.Message; }
 
-            DesktopShortcut();
+            Step("Creating the desktop shortcut", DesktopShortcut);
             if (!notifications)
             {
                 try
@@ -257,12 +264,31 @@ internal static class DesktopSetup
                 }
                 catch { }
             }
-            Process.Start(new ProcessStartInfo(App) { WorkingDirectory = Folder, UseShellExecute = false });
+            Step("Starting Edge Island", () =>
+                Process.Start(new ProcessStartInfo(App) { WorkingDirectory = Folder, UseShellExecute = false }));
+
+            // The installation has succeeded. The backup is no longer the rollback
+            // point; remove it only now so shortcut or launch failures can restore it.
+            swapped = false;
+            movedOld = false;
+            try { if (Directory.Exists(backup)) Directory.Delete(backup, true); }
+            catch { }
         }
         catch
         {
-            if (movedOld && !Directory.Exists(Folder) && Directory.Exists(backup))
-                Directory.Move(backup, Folder);
+            // A failure after the directory swap must put the previous installation
+            // back rather than leaving a new folder with no working shortcut.
+            try
+            {
+                if (swapped && Directory.Exists(Folder)) Directory.Delete(Folder, true);
+            }
+            catch { }
+            try
+            {
+                if (movedOld && !Directory.Exists(Folder) && Directory.Exists(backup))
+                    Directory.Move(backup, Folder);
+            }
+            catch { }
             throw;
         }
         finally
@@ -279,7 +305,7 @@ internal static class DesktopSetup
         var manager = new PackageManager();
         foreach (var package in manager.FindPackagesForUser(String.Empty))
         {
-            if (package.Id.Name != PackageName || package.Id.Publisher != Publisher) continue;
+            if (package.Id.Name != PackageName) continue;
             var result = manager.RemovePackageAsync(package.Id.FullName)
                 .AsTask().GetAwaiter().GetResult();
             if (result.ExtendedErrorCode != null && result.ExtendedErrorCode.HResult != 0)
@@ -303,9 +329,9 @@ internal static class DesktopSetup
 
     static void Uninstall()
     {
-        CloseRunningCopy();
-        RemovePackage();
-        RemoveStartup();
+        Step("Stopping Edge Island", CloseRunningCopy);
+        Step("Removing the notification identity", RemovePackage);
+        Step("Removing the startup entry", RemoveStartup);
         try
         {
             string shortcut = Path.Combine(
@@ -313,7 +339,10 @@ internal static class DesktopSetup
             if (File.Exists(shortcut)) File.Delete(shortcut);
         }
         catch { }
-        if (Directory.Exists(Folder)) Directory.Delete(Folder, true);
+        Step("Deleting the installed folder", () =>
+        {
+            if (Directory.Exists(Folder)) Directory.Delete(Folder, true);
+        });
     }
 
     [STAThread]
@@ -329,6 +358,7 @@ internal static class DesktopSetup
             try { Uninstall(); return 0; }
             catch (Exception e)
             {
+                Log("Uninstall failed: " + e);
                 MessageBox.Show("Uninstall failed: " + e.Message, "Edge Island Setup",
                     MessageBoxButtons.OK, MessageBoxIcon.Error);
                 return 1;

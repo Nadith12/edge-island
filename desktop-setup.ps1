@@ -8,7 +8,7 @@ $build=Join-Path $PSScriptRoot 'build\desktop-setup'
 $null=New-Item -ItemType Directory -Path $build -Force
 # Only changes to the Windows identity or permission helper require a new registration.
 [xml]$doc=Get-Content package\AppxManifest.xml -Raw
-$doc.Package.Identity.Version='1.3.0.0'
+$doc.Package.Identity.Version='1.3.1.0'
 $uap10='http://schemas.microsoft.com/appx/manifest/uap/windows10/10'
 $doc.DocumentElement.SetAttribute('xmlns:uap10',$uap10)
 $doc.DocumentElement.SetAttribute('IgnorableNamespaces',$doc.Package.IgnorableNamespaces+' uap10')
@@ -29,13 +29,12 @@ foreach($f in Get-ChildItem package\Assets -File){$lines+='"'+$f.FullName+'" "As
 Set-Content "$build\map.txt" $lines -Encoding Unicode
 & "$tools\MakeAppx.exe" pack /nv /f "$build\map.txt" /p "$build\Identity.msix" /o
 if($LASTEXITCODE){throw 'Identity package build failed'}
-# Signing is required for the executable activation declaration. Setup adds
-# this public certificate to the current user's Trusted People store before
-# registering the package, so no administrator approval is involved.
+# Signing is required for the executable activation declaration. This is a
+# local build certificate; Windows only grants the identity where its root is
+# trusted, so setup keeps notification registration optional and nonfatal.
 $publisher='CN=Edge Island, OID.2.25.9223372036854775807=1'
 $cert=Get-ChildItem Cert:\CurrentUser\My | Where-Object {$_.Subject -eq $publisher} | Sort-Object NotAfter -Descending | Select-Object -First 1
 if(!$cert){$cert=New-SelfSignedCertificate -Type CodeSigningCert -Subject $publisher -CertStoreLocation Cert:\CurrentUser\My -KeyExportPolicy Exportable -KeyAlgorithm RSA -KeyLength 2048 -HashAlgorithm SHA256 -NotAfter (Get-Date).AddYears(10)}
-Export-Certificate -Cert $cert -FilePath "$build\EdgeIsland.cer" -Force | Out-Null
 $pw=ConvertTo-SecureString -String 'edgeisland-build' -Force -AsPlainText
 Export-PfxCertificate -Cert $cert -FilePath "$build\EdgeIsland.pfx" -Password $pw -Force | Out-Null
 & "$tools\signtool.exe" sign /fd SHA256 /f "$build\EdgeIsland.pfx" /p 'edgeisland-build' /a "$build\Identity.msix"

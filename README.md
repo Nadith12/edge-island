@@ -12,7 +12,7 @@ Edge Island is a Windows shell replacement that turns the taskbar into a rounded
 
 ## Install
 
-1. Download **`EdgeIsland-1.3.0-win64.zip`** from the release.
+1. Download **`EdgeIsland-1.3.1-win64.zip`** from the release.
 2. Extract **`EdgeIslandSetup.exe`** anywhere and run it.
 3. Edge Island opens on the taskbar. That is the whole install.
 
@@ -28,7 +28,7 @@ Download the newer release, run its **`EdgeIslandSetup.exe`**, and let it replac
 
 ### Uninstall
 
-Run **`EdgeIslandSetup.exe --uninstall`** (the same setup executable). It stops Edge Island, removes the desktop shortcut, removes the per-user startup entry and deletes the installed folder. It does not need administrator rights.
+Run **`EdgeIslandSetup.exe --uninstall`** (the same setup executable). It stops Edge Island, removes any registered Edge Island notification identity, removes the desktop shortcut, removes the per-user startup entry and deletes the installed folder. It does not need administrator rights. This is the complete removal path; deleting the folder by hand does not remove a previously registered package.
 
 If the setup executable is already gone, turn off **Start at sign-in** in Island settings, delete the **Edge Island** desktop shortcut, and delete **`%LOCALAPPDATA%\Programs\Edge Island`**. Delete **`%LOCALAPPDATA%\EdgeIsland`** too if you also want to erase saved settings and clipboard/shelf history.
 
@@ -45,18 +45,17 @@ Open **Island settings** from the island's gear button, the dock's right-click m
 | Start at sign-in | **Island settings → Start at sign-in** | Adds or removes the current user's startup entry. |
 | 24-hour clock | **Island settings → 24-hour clock** | Switches the dock clock and date. |
 | Dock magnification | **Island settings → Magnify taskbar icons** | Magnifies dock icons around the pointer. |
-| Notifications | Granted during setup when Windows accepts the app identity; review under **Settings → Privacy & security → Notifications** | Lets the **Notices** tab read incoming Windows app notifications. |
 
 ### Notification access, plainly
 
-Windows only grants notification-listener access to an app with a trusted package identity. Setup creates a **per-user sparse identity package** and requests that identity when it installs. This build signs that package with a locally generated certificate, so Windows accepts it only on machines where that certificate is trusted. On a machine that refuses the identity, **Edge Island still installs, runs and draws its island and dock**; the Notices tab keeps showing island activity, but Windows toasts are not read. Setup records the exact Windows error in **`%LOCALAPPDATA%\Programs\Edge Island\notification-access.txt`** instead of failing the install or asking for administrator rights.
+**Windows notification-listener access is not available in this unsigned release.** Windows grants that access only to an app with a trusted package identity. Setup creates a per-user sparse identity package and signs it with a locally generated certificate. A clean Windows account does not trust that certificate's root, and adding a root certificate requires administrator rights, so Setup does not change the machine trust store. Windows therefore refuses the identity with error `0x800B0109`; Setup records that reason in **`%LOCALAPPDATA%\Programs\Edge Island\notification-access.txt`** and continues. **Edge Island still installs, runs and draws its island and dock**; the Notices tab keeps showing island activity, but Windows toasts are not read. A future build signed by a certificate chain Windows already trusts can enable the listener without this limitation.
 
 Windows never exposes a notification's inline buttons or reply arguments through the listener API. Edge Island does not invent those; use the source app or Windows' own Notification Center for them.
 
 ## Permissions
 
 - **No administrator rights** are needed to install, upgrade, run or uninstall Edge Island.
-- **Notification listener access** is optional and requested as described above.
+- **Notification listener access** is not available in this unsigned release; see **Notification access, plainly** above.
 - **Camera and microphone** are used only when you choose **Check camera**, **Test speaker** or the microphone meter.
 - **Network access** is used for the optional weather widget (Open-Meteo) and for album artwork supplied by the active media session.
 - **Screen capture and recording** read the selected display and system audio locally. Files are written only to your chosen Screenshots and Capture folders.
@@ -65,11 +64,11 @@ Windows never exposes a notification's inline buttons or reply arguments through
 
 | File | Contents |
 | --- | --- |
-| `EdgeIsland-1.3.0-win64.zip` | **`EdgeIslandSetup.exe`** only. This is the complete per-user installer. |
-| `EdgeIsland-1.3.0-source.zip` | Source, package assets, build scripts and this README. |
+| `EdgeIsland-1.3.1-win64.zip` | **`EdgeIslandSetup.exe`** only. This is the complete per-user installer. |
+| `EdgeIsland-1.3.1-source.zip` | Source, package assets, build scripts and this README. |
 | `SHA256SUMS.txt` | SHA-256 of both release archives. |
 
-The app reports its version in **Island settings** (next to the title) and in the tray icon tooltip: **Edge Island 1.3.0**. Setup reports **1.3.0** in its file properties.
+The app reports its version in **Island settings** (next to the title) and in the tray icon tooltip: **Edge Island 1.3.1**. Setup reports **1.3.1** in its file properties.
 
 ## Build from source
 
@@ -116,7 +115,7 @@ The source archive excludes build output, `.obj` files, logs, `release/` and the
 
 **The Windows taskbar is missing after Edge Island exits.** Start Edge Island again; its helper restores the Windows taskbar when the app exits normally. If the helper was also killed, sign out and back in, or restart **explorer.exe** from Task Manager.
 
-**No notifications appear in Notices.** Open **`%LOCALAPPDATA%\Programs\Edge Island\notification-access.txt`**. If it exists, Windows refused the app identity and the file contains the exact reason. Notification access cannot be granted to an unpackaged app; the rest of Edge Island is unaffected.
+**No notifications appear in Notices.** This unsigned release cannot enable the Windows notification listener; see **Notification access, plainly** above and **`%LOCALAPPDATA%\Programs\Edge Island\notification-access.txt`**. The rest of Edge Island is unaffected.
 
 **Edge Island does not start on Windows N.** Install the Media Feature Pack. The executable imports the system Media Foundation components (`MFPlat.dll`, `MFReadWrite.dll` and `MF.dll`) and does not bundle a media runtime; Windows loads imports before the app starts.
 
