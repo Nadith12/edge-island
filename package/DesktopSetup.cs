@@ -11,8 +11,8 @@ using Windows.Management.Deployment;
 [assembly: AssemblyTitle("Edge Island Setup")]
 [assembly: AssemblyDescription("Edge Island Setup")]
 [assembly: AssemblyProduct("Edge Island")]
-[assembly: AssemblyInformationalVersion("1.3.2")]
-[assembly: AssemblyFileVersion("1.3.2.0")]
+[assembly: AssemblyInformationalVersion("1.3.3")]
+[assembly: AssemblyFileVersion("1.3.3.0")]
 
 internal static class DesktopSetup
 {
@@ -220,6 +220,9 @@ internal static class DesktopSetup
         bool movedOld = false;
         bool swapped = false;
         bool packageTouched = false;
+        bool hadPackage = false;
+        try { hadPackage = RegisteredFamily() != null; }
+        catch (Exception) { }
         try
         {
             Step("Creating the staging folder", () => Directory.CreateDirectory(Path.Combine(stage, "Assets")));
@@ -250,7 +253,10 @@ internal static class DesktopSetup
 
             bool notifications = true;
             string notificationError = null;
-            packageTouched = true;
+            // Only a package created by this install belongs to the rollback
+            // point. An upgrade must not remove the previous working identity
+            // when a later shortcut or launch step fails.
+            packageTouched = !hadPackage;
             try { RegisterPackage(); }
             catch (Exception error) { notifications = false; notificationError = error.Message; }
 
@@ -271,7 +277,10 @@ internal static class DesktopSetup
             {
                 launched = Process.Start(new ProcessStartInfo(App) { WorkingDirectory = Folder, UseShellExecute = false });
             });
-            if (launched == null || launched.WaitForExit(5000))
+            // A registered package forwards a direct launch and exits; the
+            // packaged process is the one that must survive. Without an identity
+            // the direct process itself must stay alive.
+            if (launched == null || (launched.WaitForExit(5000) && !AnyInstalledProcess()))
                 throw new IOException("Edge Island exited during startup.");
 
             // The installation has succeeded. The backup is no longer the rollback

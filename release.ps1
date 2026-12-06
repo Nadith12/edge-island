@@ -1,7 +1,7 @@
 $ErrorActionPreference = 'Stop'
 Set-Location -LiteralPath $PSScriptRoot
 
-$Version = '1.3.2'
+$Version = '1.3.3'
 $Release = Join-Path $PSScriptRoot 'release'
 $AppZip = Join-Path $Release "EdgeIsland-$Version-win64.zip"
 $SourceZip = Join-Path $Release "EdgeIsland-$Version-source.zip"
@@ -16,6 +16,7 @@ $manifest = Get-Content 'package/AppxManifest.xml' -Raw
 $packageScript = Get-Content 'package/DesktopSetup.cs' -Raw
 $setupScript = Get-Content 'desktop-setup.ps1' -Raw
 if ($header -notmatch ('EDGE_ISLAND_VERSION L"' + [regex]::Escape($Version) + '"')) { throw "src/version.h does not report $Version" }
+if ($header -notmatch ('EDGE_ISLAND_VERSION_4 L"' + [regex]::Escape($Version) + '\.0"')) { throw "src/version.h does not report $Version.0" }
 if ($manifest -notmatch ('Version="' + [regex]::Escape($Version) + '\.0"')) { throw "AppxManifest.xml does not use $Version.0" }
 if ($packageScript -notmatch ('AssemblyInformationalVersion\("' + [regex]::Escape($Version) + '"\)')) { throw "DesktopSetup.cs does not report $Version" }
 if ($setupScript -notmatch ("Version='" + [regex]::Escape($Version) + "\.0'")) { throw "desktop-setup.ps1 does not use $Version.0" }
