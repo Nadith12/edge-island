@@ -12,7 +12,7 @@ Edge Island is a Windows shell replacement that turns the taskbar into a rounded
 
 ## Install
 
-1. Download **`EdgeIsland-1.3.1-win64.zip`** from the release.
+1. Download **`EdgeIsland-1.3.2-win64.zip`** from the release.
 2. Extract **`EdgeIslandSetup.exe`** anywhere and run it.
 3. Edge Island opens on the taskbar. That is the whole install.
 
@@ -28,7 +28,7 @@ Download the newer release, run its **`EdgeIslandSetup.exe`**, and let it replac
 
 ### Uninstall
 
-Run **`EdgeIslandSetup.exe --uninstall`** (the same setup executable). It stops Edge Island, removes any registered Edge Island notification identity, removes the desktop shortcut, removes the per-user startup entry and deletes the installed folder. It does not need administrator rights. This is the complete removal path; deleting the folder by hand does not remove a previously registered package.
+Run **`EdgeIslandSetup.exe --uninstall`** (the same setup executable). It stops Edge Island, removes any registered Edge Island notification identity, removes the desktop shortcut, removes the per-user startup entry and deletes the installed folder. It does not need administrator rights. This removes the app and its registration, but leaves saved settings in **`%LOCALAPPDATA%\EdgeIsland`**; delete that folder if you also want to erase settings. If Setup itself was deleted and a notification identity had been registered, re-download Setup and run `--uninstall`; deleting the install folder by hand does not remove that registration.
 
 If the setup executable is already gone, turn off **Start at sign-in** in Island settings, delete the **Edge Island** desktop shortcut, and delete **`%LOCALAPPDATA%\Programs\Edge Island`**. Delete **`%LOCALAPPDATA%\EdgeIsland`** too if you also want to erase saved settings and clipboard/shelf history.
 
@@ -64,11 +64,11 @@ Windows never exposes a notification's inline buttons or reply arguments through
 
 | File | Contents |
 | --- | --- |
-| `EdgeIsland-1.3.1-win64.zip` | **`EdgeIslandSetup.exe`** only. This is the complete per-user installer. |
-| `EdgeIsland-1.3.1-source.zip` | Source, package assets, build scripts and this README. |
+| `EdgeIsland-1.3.2-win64.zip` | **`EdgeIslandSetup.exe`** only. This is the complete per-user installer. |
+| `EdgeIsland-1.3.2-source.zip` | Source, package assets, build scripts and this README. |
 | `SHA256SUMS.txt` | SHA-256 of both release archives. |
 
-The app reports its version in **Island settings** (next to the title) and in the tray icon tooltip: **Edge Island 1.3.1**. Setup reports **1.3.1** in its file properties.
+The app reports its version in **Island settings** (next to the title) and in the tray icon tooltip: **Edge Island 1.3.2**. Setup reports **1.3.2** in its file properties.
 
 ## Build from source
 

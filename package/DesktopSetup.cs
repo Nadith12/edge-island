@@ -11,8 +11,8 @@ using Windows.Management.Deployment;
 [assembly: AssemblyTitle("Edge Island Setup")]
 [assembly: AssemblyDescription("Edge Island Setup")]
 [assembly: AssemblyProduct("Edge Island")]
-[assembly: AssemblyInformationalVersion("1.3.1")]
-[assembly: AssemblyFileVersion("1.3.1.0")]
+[assembly: AssemblyInformationalVersion("1.3.2")]
+[assembly: AssemblyFileVersion("1.3.2.0")]
 
 internal static class DesktopSetup
 {
@@ -219,6 +219,7 @@ internal static class DesktopSetup
         string backup = Path.Combine(LocalPrograms, ".EdgeIsland-previous-" + Guid.NewGuid().ToString("N"));
         bool movedOld = false;
         bool swapped = false;
+        bool packageTouched = false;
         try
         {
             Step("Creating the staging folder", () => Directory.CreateDirectory(Path.Combine(stage, "Assets")));
@@ -249,6 +250,7 @@ internal static class DesktopSetup
 
             bool notifications = true;
             string notificationError = null;
+            packageTouched = true;
             try { RegisterPackage(); }
             catch (Exception error) { notifications = false; notificationError = error.Message; }
 
@@ -264,8 +266,13 @@ internal static class DesktopSetup
                 }
                 catch { }
             }
+            Process launched = null;
             Step("Starting Edge Island", () =>
-                Process.Start(new ProcessStartInfo(App) { WorkingDirectory = Folder, UseShellExecute = false }));
+            {
+                launched = Process.Start(new ProcessStartInfo(App) { WorkingDirectory = Folder, UseShellExecute = false });
+            });
+            if (launched == null || launched.WaitForExit(5000))
+                throw new IOException("Edge Island exited during startup.");
 
             // The installation has succeeded. The backup is no longer the rollback
             // point; remove it only now so shortcut or launch failures can restore it.
@@ -276,6 +283,13 @@ internal static class DesktopSetup
         }
         catch
         {
+            // A failure after registration must not leave a registered identity
+            // pointing at the folder this rollback is about to delete.
+            if (packageTouched)
+            {
+                try { RemovePackage(); }
+                catch { }
+            }
             // A failure after the directory swap must put the previous installation
             // back rather than leaving a new folder with no working shortcut.
             try

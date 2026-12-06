@@ -8,7 +8,7 @@ $build=Join-Path $PSScriptRoot 'build\desktop-setup'
 $null=New-Item -ItemType Directory -Path $build -Force
 # Only changes to the Windows identity or permission helper require a new registration.
 [xml]$doc=Get-Content package\AppxManifest.xml -Raw
-$doc.Package.Identity.Version='1.3.1.0'
+$doc.Package.Identity.Version='1.3.2.0'
 $uap10='http://schemas.microsoft.com/appx/manifest/uap/windows10/10'
 $doc.DocumentElement.SetAttribute('xmlns:uap10',$uap10)
 $doc.DocumentElement.SetAttribute('IgnorableNamespaces',$doc.Package.IgnorableNamespaces+' uap10')
