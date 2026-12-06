@@ -402,9 +402,16 @@ void start(HWND target) {
                     auto now = unixMilliseconds();
                     auto age = event.arrival && now > event.arrival ? now - event.arrival : 0;
                     std::lock_guard write(lock);
-                    if (removed) {
-                        lastSuppress = (hidden ? L"banner hidden and history removed " : L"history removed, banner not active ") +
-                                       std::to_wstring(age) + L" ms after arrival (" + std::to_wstring(elapsed) + L" ms in the API)";
+                    if (hidden && removed) {
+                        lastSuppress = L"banner hidden and history removed " + std::to_wstring(age) +
+                                       L" ms after arrival (" + std::to_wstring(elapsed) + L" ms in the API)";
+                        refreshFilter();
+                    } else if (removed) {
+                        lastSuppress = L"history removed, banner not active " + std::to_wstring(age) +
+                                       L" ms after arrival (" + std::to_wstring(elapsed) + L" ms in the API)";
+                        refreshFilter();
+                    } else if (hidden) {
+                        lastSuppress = L"banner hidden, history removal was refused";
                         refreshFilter();
                     } else {
                         filterState = L"On · dismissal was refused";
