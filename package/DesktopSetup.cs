@@ -11,13 +11,12 @@ using Windows.Management.Deployment;
 [assembly: AssemblyTitle("Edge Island Setup")]
 [assembly: AssemblyDescription("Edge Island Setup")]
 [assembly: AssemblyProduct("Edge Island")]
-[assembly: AssemblyInformationalVersion("1.3.3")]
-[assembly: AssemblyFileVersion("1.3.3.0")]
+[assembly: AssemblyInformationalVersion("1.3.4")]
+[assembly: AssemblyFileVersion("1.3.4.0")]
 
 internal static class DesktopSetup
 {
     const string PackageName = "EdgeIsland.Desktop";
-    const string Publisher = "CN=Edge Island, OID.2.25.9223372036854775807=1";
     static readonly string LocalPrograms = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs");
     static readonly string Folder = Path.Combine(LocalPrograms, "Edge Island");
@@ -72,23 +71,6 @@ internal static class DesktopSetup
             }
         }
         return false;
-    }
-
-    static string RegisteredFamily()
-    {
-        var manager = new PackageManager();
-        foreach (var package in manager.FindPackagesForUser(String.Empty))
-        {
-            if (package.Id.Name != PackageName || package.Id.Publisher != Publisher) continue;
-            try
-            {
-                if (String.Equals(package.InstalledLocation.Path.TrimEnd('\\'), Folder,
-                        StringComparison.OrdinalIgnoreCase))
-                    return package.Id.FamilyName;
-            }
-            catch (Exception) { }
-        }
-        return null;
     }
 
     static byte[] Payload(string name)
@@ -166,40 +148,6 @@ internal static class DesktopSetup
             throw new IOException("Edge Island is still running. Open Setup again after it exits.");
     }
 
-    static void RegisterPackage()
-    {
-        var manager = new PackageManager();
-        string temporary = Path.Combine(Path.GetTempPath(),
-            "EdgeIslandIdentity-" + Guid.NewGuid().ToString("N") + ".msix");
-        try
-        {
-            var bytes = Payload("Identity.msix");
-            using (var file = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-                file.Write(bytes, 0, bytes.Length);
-
-            var options = new AddPackageOptions {
-                AllowUnsigned = false,
-                ExternalLocationUri = new Uri(Folder + Path.DirectorySeparatorChar)
-            };
-            var result = manager.AddPackageByUriAsync(new Uri(temporary), options)
-                .AsTask().GetAwaiter().GetResult();
-            if (result.ExtendedErrorCode != null && result.ExtendedErrorCode.HResult != 0)
-                throw new InvalidOperationException(result.ErrorText, result.ExtendedErrorCode);
-
-            string family = RegisteredFamily();
-            if (family == null)
-                throw new InvalidOperationException(
-                    "Windows registered Edge Island files but did not attach notification identity.");
-            // A direct launch has no package identity; use this AUMID to hand the
-            // launch to the registered package when notification identity is on.
-            File.WriteAllText(Path.Combine(Folder, "package-aumid.txt"), family + "!Desktop");
-        }
-        finally
-        {
-            if (File.Exists(temporary)) File.Delete(temporary);
-        }
-    }
-
     static void DesktopShortcut()
     {
         string desktop = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
@@ -219,16 +167,10 @@ internal static class DesktopSetup
         string backup = Path.Combine(LocalPrograms, ".EdgeIsland-previous-" + Guid.NewGuid().ToString("N"));
         bool movedOld = false;
         bool swapped = false;
-        bool packageTouched = false;
-        bool hadPackage = false;
-        try { hadPackage = RegisteredFamily() != null; }
-        catch (Exception) { }
         try
         {
             Step("Creating the staging folder", () => Directory.CreateDirectory(Path.Combine(stage, "Assets")));
             Step("Copying EdgeIsland.exe", () => Write(Path.Combine(stage, "EdgeIsland.exe"), Payload("EdgeIsland.exe")));
-            Step("Copying NotificationAccess.exe", () =>
-                Write(Path.Combine(stage, "NotificationAccess.exe"), Payload("NotificationAccess.exe")));
             Step("Copying the application icon", () =>
                 Write(Path.Combine(stage, "EdgeIsland.ico"), Payload("EdgeIsland.ico")));
             foreach (var image in new[] { "Island44.png", "Island150.png", "Store.png" })
@@ -251,35 +193,19 @@ internal static class DesktopSetup
                 swapped = true;
             });
 
-            bool notifications = true;
-            string notificationError = null;
-            // Only a package created by this install belongs to the rollback
-            // point. An upgrade must not remove the previous working identity
-            // when a later shortcut or launch step fails.
-            packageTouched = !hadPackage;
-            try { RegisterPackage(); }
-            catch (Exception error) { notifications = false; notificationError = error.Message; }
+            // Notification reading uses Windows' own toast database, so no
+            // package identity is installed or trusted. Remove the legacy
+            // identity from 1.3.3 and earlier if it is present; that identity is
+            // per-user and its removal needs no administrator rights.
+            try { RemovePackage(); } catch { }
 
             Step("Creating the desktop shortcut", DesktopShortcut);
-            if (!notifications)
-            {
-                try
-                {
-                    File.WriteAllText(Path.Combine(Folder, "notification-access.txt"),
-                        "Windows did not enable notification access for this account.\r\n" +
-                        "The app is installed and running; the Windows notification listener stays off.\r\n\r\n" +
-                        notificationError);
-                }
-                catch { }
-            }
             Process launched = null;
             Step("Starting Edge Island", () =>
             {
                 launched = Process.Start(new ProcessStartInfo(App) { WorkingDirectory = Folder, UseShellExecute = false });
             });
-            // A registered package forwards a direct launch and exits; the
-            // packaged process is the one that must survive. Without an identity
-            // the direct process itself must stay alive.
+            // This is an ordinary per-user launch; no package activation forwards it.
             if (launched == null || (launched.WaitForExit(5000) && !AnyInstalledProcess()))
                 throw new IOException("Edge Island exited during startup.");
 
@@ -292,13 +218,6 @@ internal static class DesktopSetup
         }
         catch
         {
-            // A failure after registration must not leave a registered identity
-            // pointing at the folder this rollback is about to delete.
-            if (packageTouched)
-            {
-                try { RemovePackage(); }
-                catch { }
-            }
             // A failure after the directory swap must put the previous installation
             // back rather than leaving a new folder with no working shortcut.
             try
@@ -371,11 +290,6 @@ internal static class DesktopSetup
     [STAThread]
     static int Main(string[] args)
     {
-        if (args.Length == 1 && args[0] == "--register")
-        {
-            try { RegisterPackage(); return 0; }
-            catch (Exception e) { Log("Registration failed: " + e); return 1; }
-        }
         if (args.Length == 1 && args[0] == "--uninstall")
         {
             try { Uninstall(); return 0; }

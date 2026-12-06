@@ -52,9 +52,9 @@ void syncElapsed();
 void applyPreference(int);
 bool anyIslandPage(Page wanted);
 struct SettingsRow { const wchar_t* label; bool value; };
-std::array<SettingsRow,6> settingsRows(){return {{{L"Top-center hover",hoverOpen},{L"Magnify dock icons",wave},
+std::array<SettingsRow,7> settingsRows(){return {{{L"Top-center hover",hoverOpen},{L"Magnify dock icons",wave},
     {L"24-hour clock",clock24},{L"Replace Windows taskbar",replacement},{L"Start at sign-in",startWithWindows},
-    {L"Top island on all displays",islandOnAllDisplays}}};}
+    {L"Top island on all displays",islandOnAllDisplays},{L"Don't show Windows toasts",silenceWindowsToasts}}};}
 void cardFeedback(std::wstring s){feedback=std::move(s);messageUntil=GetTickCount64()+2600;SetTimer(island.hwnd,CardPulse,500,nullptr);renderIslands();}
 void readCardPreferences(){
     wchar_t buf[32768];GetPrivateProfileStringW(L"Widgets",L"City",L"",buf,256,ini.c_str());city=buf;
@@ -126,7 +126,7 @@ float fullHeight(){
         return 154;
     }
     case Page::Calls:return instruments::cameraImage()?250.f:176.f;
-    case Page::Settings:return 367;
+    case Page::Settings:return 440;
     default:return 154;
     }
 }
@@ -423,7 +423,7 @@ void drawCard(Canvas& c){
         c.text(stats.network.empty()?L"No active connection":stats.network,92,68,269,24,14,white,true);c.text(L"↓ "+speed(stats.down)+L"     ↑ "+speed(stats.up),92,99,255,20,12,muted);break;
     case Page::Settings:{
         c.text(L"Island settings",24,23,328,27,16,white,true);
-        auto rows=settingsRows();for(int i=0;i<6;++i){auto& row=rows[i];float y=52.f+i*33;c.text(row.label,26,y,303,28,13);c.box(328,y+4,40,20,10,row.value?white:line);
+        auto rows=settingsRows();for(int i=0;i<7;++i){auto& row=rows[i];float y=52.f+i*33;c.text(row.label,26,y,303,28,13);c.box(328,y+4,40,20,10,row.value?white:line);
             c.box(331.f+(row.value?19.f:0.f),y+7,14,14,7,row.value?black:muted);hit(HoverOption+i,20,y,360,31);}
         auto folderRow=[&](const wchar_t* label,const content::Path& folder,int action,float y){
             c.box(20,y,360,32,10,tile);
@@ -432,9 +432,10 @@ void drawCard(Canvas& c){
             c.text(L"Change",334,y+1,44,30,9,muted);
             hit(action,20,y,360,32);
         };
-        folderRow(L"Screenshots",content::screenshotFolder(),ScreenshotFolder,252);
-        folderRow(L"Videos",content::videoFolder(),VideoFolder,288);
-        c.text(L"Windows notifications",26,329,182,28,13);button(NoticeAccess,instruments::noticeStatus(),204,330,163,26);break;}
+        folderRow(L"Screenshots",content::screenshotFolder(),ScreenshotFolder,290);
+        folderRow(L"Videos",content::videoFolder(),VideoFolder,326);
+        c.text(L"Windows notifications",26,367,182,28,13);button(NoticeAccess,instruments::noticeStatus(),204,368,163,26);
+        c.text(L"Allowed apps",26,404,182,28,13);button(AllowedAppsOption,L"Choose",204,405,163,26);break;}
     default:break;
     }
     if(!feedback.empty() && GetTickCount64()<messageUntil){float y=fullHeight()-28;c.box(34,y,332,23,11,0xff363538);c.text(feedback,40,y,320,23,11,white,false,true);}

@@ -22,6 +22,7 @@
 #include <wrl/client.h>
 #include <filesystem>
 #include <array>
+#include <set>
 #include <fstream>
 #include <thread>
 #include <cwchar>
@@ -32,8 +33,8 @@ using namespace paint;
 namespace {
 enum Action { None, Start, Music, Toggle, Previous, Next, Seek, Tray, Quick, Clock, Bell, Desktop,
               Volume, Brightness, BrightnessBar, Wifi, Bluetooth, Night, Focus, Mute, Battery, Mode0, Mode1, Mode2,
-              Options, HoverOption, WaveOption, TimeOption, ReplaceOption, StartupOption, IslandAllOption, TaskbarOption, ScreenshotFolderOption, VideoFolderOption, ClosePanel, Quit, More,
-              ControlsTab, Network, Files, Clipboard, Phone, Audio, AppFirst=100 };
+              Options, HoverOption, WaveOption, TimeOption, ReplaceOption, StartupOption, IslandAllOption, SilenceOption, TaskbarOption, ScreenshotFolderOption, VideoFolderOption, AllowedAppsOption, ClosePanel, Quit, More,
+              ControlsTab, Network, Files, Clipboard, Phone, Audio, AppFirst=100, ToastAllowFirst=4500 };
 enum class Surface { Dock, Island, Panel };
 enum class DockPhase { Idle, Collapse, Drop, Rise, Expand };
 struct Hit { RectF rect; int action; };
@@ -104,6 +105,8 @@ constexpr float islandClosedWidth=330.f, islandOpenWidth=416.f;
 constexpr float islandHintWidth=120.f, islandHintHeight=6.f;
 float islandWidthAt(float progress){return islandClosedWidth+(islandOpenWidth-islandClosedWidth)*progress;}
 bool hoverOpen=true, wave=true, clock24=false, startWithWindows{}, startupPreference{}, islandOnAllDisplays{};
+bool silenceWindowsToasts{};
+std::set<std::wstring> allowedToastApps;
 std::wstring ini;
 constexpr wchar_t StartupRunKey[]=L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 constexpr wchar_t StartupApprovedKey[]=L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run";
@@ -246,6 +249,16 @@ void loadPreferences(){
     replacement=GetPrivateProfileIntW(L"Appearance",L"ReplaceTaskbar",1,ini.c_str())!=0;
     startupPreference=GetPrivateProfileIntW(L"Appearance",L"StartWithWindows",packagedApp()?1:0,ini.c_str())!=0;
     islandOnAllDisplays=GetPrivateProfileIntW(L"Appearance",L"IslandAllDisplays",0,ini.c_str())!=0;
+    silenceWindowsToasts=GetPrivateProfileIntW(L"Notifications",L"SilenceWindows",0,ini.c_str())!=0;
+    wchar_t allowed[32768]{};
+    GetPrivateProfileStringW(L"Notifications",L"Allow",L"",allowed,32768,ini.c_str());
+    allowedToastApps.clear();
+    for(wchar_t* part=allowed;*part;){
+        wchar_t* end=wcschr(part,L';');if(end)*end=0;
+        if(*part)allowedToastApps.insert(part);
+        if(!end)break;part=end+1;
+    }
+    instruments::setToastFilter(silenceWindowsToasts,allowedToastApps);
     startWithWindows=startupPreference;
 }
 void readPrefs(){
@@ -262,6 +275,15 @@ void savePrefString(const wchar_t* key,const std::wstring& value){
     if(ini.empty())return;
     std::error_code ec;std::filesystem::create_directories(std::filesystem::path(ini).parent_path(),ec);
     WritePrivateProfileStringW(L"Capture",key,value.c_str(),ini.c_str());
+}
+void saveToastPreferences(){
+    if(ini.empty())return;
+    std::error_code ec;std::filesystem::create_directories(std::filesystem::path(ini).parent_path(),ec);
+    WritePrivateProfileStringW(L"Notifications",L"SilenceWindows",silenceWindowsToasts?L"1":L"0",ini.c_str());
+    std::wstring allowed;
+    for(const auto& app:allowedToastApps){if(!allowed.empty())allowed+=L';';allowed+=app;}
+    WritePrivateProfileStringW(L"Notifications",L"Allow",allowed.c_str(),ini.c_str());
+    instruments::setToastFilter(silenceWindowsToasts,allowedToastApps);
 }
 std::wstring folderLabel(const std::filesystem::path& folder){
     if(folder.empty())return {};
@@ -625,7 +647,7 @@ void drawPanel(Canvas& c){
         c.text(EDGE_ISLAND_VERSION,174,19,82,20,9.5f,muted,false,true);
         c.glyph(0xe711,w-44,10,31,30,14,muted); v.hit(ClosePanel,w-48,6,40,38);
         auto rows=settingsRows();
-        for(int i=0;i<6;++i){
+        for(int i=0;i<7;++i){
             auto& row=rows[i];float y=46.f+i*33;
             c.text(row.label,21,y,220,29,13); c.box(w-61,y+6,38,19,10,row.value?white:line);
             c.box(w-58+(row.value?18:0),y+9,13,13,7,row.value?black:muted);
@@ -640,20 +662,24 @@ void drawPanel(Canvas& c){
         };
         int shownBrightness=brightnessForView(v);
         if(v.pressed==BrightnessBar && v.sliderPreview>=0 && shownBrightness>=0)shownBrightness=v.sliderPreview;
-        c.text(L"Brightness",21,250,76,20,12,white);
-        c.text(displayNameForView(v),99,250,w-99-85,20,9.5f,muted);
-        c.text(brightnessLabel(shownBrightness,displayDimForView(v)),w-101,250,80,20,10,muted,false,true);
-        c.box(21,276,w-42,12,6,tile);
+        c.text(L"Brightness",21,280,76,20,12,white);
+        c.text(displayNameForView(v),99,280,w-99-85,20,9.5f,muted);
+        c.text(brightnessLabel(shownBrightness,displayDimForView(v)),w-101,280,80,20,10,muted,false,true);
+        c.box(21,306,w-42,12,6,tile);
         if(shownBrightness>=0){
-            c.box(21,276,(w-42)*shownBrightness/100,12,6,white);
-            v.hit(BrightnessBar,12,264,w-24,34);
+            c.box(21,306,(w-42)*shownBrightness/100,12,6,white);
+            v.hit(BrightnessBar,12,294,w-24,34);
         }
-        c.stroke(18,298,w-18,298,line);
-        folderRow(L"Screenshots",content::screenshotFolder(),ScreenshotFolderOption,306);
-        folderRow(L"Videos",content::videoFolder(),VideoFolderOption,342);
-        c.stroke(18,386,w-18,386,line);
-        c.glyph(0xe790,17,394,25,25,15); c.text(L"Windows taskbar settings",51,392,224,28,13);
-        c.glyph(0xe8a7,w-43,395,24,22,12,muted); v.hit(TaskbarOption,12,389,w-24,36);
+        c.stroke(18,328,w-18,328,line);
+        folderRow(L"Screenshots",content::screenshotFolder(),ScreenshotFolderOption,334);
+        folderRow(L"Videos",content::videoFolder(),VideoFolderOption,370);
+        c.stroke(18,410,w-18,410,line);
+        c.text(L"Allowed apps",21,416,200,28,13);c.text(L"Choose",w-66,416,50,28,9,muted);
+        v.hit(AllowedAppsOption,12,414,w-24,31);
+        c.text(text::truncate(instruments::suppressionStatus(),w-42,9,false),21,446,w-42,18,9,muted);
+        c.stroke(18,468,w-18,468,line);
+        c.glyph(0xe790,17,476,25,25,15); c.text(L"Windows taskbar settings",51,474,224,28,13);
+        c.glyph(0xe8a7,w-43,477,24,22,12,muted); v.hit(TaskbarOption,12,471,w-24,36);
         return;
     }
     drawControls(c,v,0,0);
@@ -707,7 +733,7 @@ void render(View& v){
             v.height=bannerShown(v)?69+(fullHeight()-9)*v.progress:std::max(2.f,fullHeight()*v.progress);
         }
     }
-    if(v.kind==Surface::Panel){ v.width=isSettings?306.f:383.f; v.height=isSettings?430.f:182.f; }
+    if(v.kind==Surface::Panel){ v.width=isSettings?306.f:383.f; v.height=isSettings?510.f:182.f; }
     auto s=v.scale;
     SIZE size{LONG(std::ceil(v.width*s)),LONG(std::ceil(v.height*s))};
     auto& screen=v.screen.rcMonitor;
@@ -721,7 +747,7 @@ void render(View& v){
     if(v.kind==Surface::Panel){
         auto* ownerIsland=islandForDevice(panel.device);
         if(ownerIsland&&ownerIsland->device!=panel.device)ownerIsland=nullptr;
-        float ownerHeight=ownerIsland&&ownerIsland->height>0.f?ownerIsland->height:(isSettings?367.f:0.f);
+        float ownerHeight=ownerIsland&&ownerIsland->height>0.f?ownerIsland->height:(isSettings?440.f:0.f);
         dst.x=isSettings?cx-size.cx/2:std::clamp(int(cx+dock.width*s/2-size.cx),int(work.left),std::max(int(work.left),int(work.right-size.cx)));
         dst.y=isSettings?work.top+int(ownerHeight*s)+5:bottom-int(49*s)-size.cy-6;
     }
@@ -920,6 +946,8 @@ void applyPreference(int action){
     case IslandAllOption:
         islandOnAllDisplays=!islandOnAllDisplays;savePref(L"IslandAllDisplays",islandOnAllDisplays);
         syncIslands();break;
+    case SilenceOption:
+        silenceWindowsToasts=!silenceWindowsToasts;saveToastPreferences();break;
     case StartupOption:{
         bool next=!startWithWindows;
         if(next?writeStartupEntry(true):removeStartupEntry()){
@@ -928,6 +956,23 @@ void applyPreference(int action){
         break;}
     }
     renderDocks(); renderIslands(); render(panel);
+}
+void showToastAllowMenu(){
+    auto known=instruments::toastApps();
+    if(known.empty()){cardFeedback(L"No app notifications seen yet");return;}
+    HMENU m=CreatePopupMenu();
+    for(int i=0;i<int(known.size());++i){
+        bool allowed=allowedToastApps.count(known[i].id)!=0;
+        AppendMenuW(m,MF_STRING|(allowed?MF_CHECKED:0),ToastAllowFirst+i,known[i].label.c_str());
+    }
+    POINT p{};GetCursorPos(&p);SetForegroundWindow(dock.hwnd);menuOpen=true;
+    int id=TrackPopupMenu(m,TPM_RETURNCMD|TPM_RIGHTBUTTON,p.x,p.y,0,dock.hwnd,nullptr);
+    menuOpen=false;DestroyMenu(m);
+    if(id>=ToastAllowFirst && size_t(id-ToastAllowFirst)<known.size()){
+        auto& app=known[id-ToastAllowFirst];
+        if(!allowedToastApps.erase(app.id))allowedToastApps.insert(app.id);
+        saveToastPreferences();render(panel);renderIslands();
+    }
 }
 void trayMenuApps(){
     HMENU m=CreatePopupMenu(); for(int i=visibleApps(dock);i<int(apps.size());++i) AppendMenuW(m,MF_STRING,AppFirst+i,apps[i].label.c_str());
@@ -988,7 +1033,8 @@ void invoke(View& v,int action,float x,float y){
     case Battery:cardAction(BatteryInfo);break;
     case Mode0:case Mode1:case Mode2:sendCommand(Command::Power,action-Mode0);break;
     case ClosePanel:dismiss();break;
-    case HoverOption:case WaveOption:case TimeOption:case StartupOption:case IslandAllOption:applyPreference(action);break;
+    case HoverOption:case WaveOption:case TimeOption:case StartupOption:case IslandAllOption:case SilenceOption:applyPreference(action);break;
+    case AllowedAppsOption:showToastAllowMenu();break;
     case ReplaceOption:{
         if(replacement){
             if(startMenuOpen && startDock!=&dock)closeStartMenu();

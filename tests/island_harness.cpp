@@ -1,0 +1,806 @@
+// Item 5 harness. It includes the real main.cpp so syncIslands, loadPreferences
+// and the brightness hit mapping are the production functions, not copies.
+#define EDGE_ISLAND_TEST_HOOKS
+#define wWinMain EdgeIslandProductionWinMain
+#include "../src/main.cpp"
+#undef wWinMain
+#include "../src/monitor.h"
+
+#include <cstdio>
+#include <cwctype>
+#include <fstream>
+#include <vector>
+
+namespace {
+int passed{}, failed{};
+void check(bool condition, const char* name) {
+    if (condition) ++passed;
+    else { ++failed; std::printf("FAIL: %s\n", name); }
+}
+
+std::wstring tempIni() {
+    wchar_t tempPath[MAX_PATH]{};
+    GetTempPathW(MAX_PATH, tempPath);
+    return std::wstring(tempPath) + L"edge-island-item5-harness-" +
+           std::to_wstring(GetCurrentProcessId()) + L".ini";
+}
+
+float textWidth(const wchar_t* text,float size,bool bold=true) {
+    Bitmap surface(1,1,PixelFormat32bppPARGB);
+    Graphics graphics(&surface);
+    Font font(L"Segoe UI",size,bold?FontStyleBold:FontStyleRegular,UnitPixel);
+    StringFormat format;
+    RectF layout(0,0,1000,40),bounds;
+    graphics.MeasureString(text,-1,&font,layout,&format,&bounds);
+    return bounds.Width;
+}
+
+std::vector<std::wstring> monitorDevices() {
+    std::vector<std::wstring> found;
+    EnumDisplayMonitors(nullptr, nullptr, +[](HMONITOR handle, HDC, LPRECT, LPARAM data) -> BOOL {
+        MONITORINFOEXW info{}; info.cbSize = sizeof(info);
+        if (GetMonitorInfoW(handle, &info))
+            reinterpret_cast<std::vector<std::wstring>*>(data)->push_back(info.szDevice);
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&found));
+    return found;
+}
+}
+
+// These replace the real system command/target methods in this harness. The
+// production system.cpp is compiled with both names redirected so no worker or
+// hardware write is reachable from these tests.
+std::vector<Command> harnessCommands;
+std::vector<double> harnessValues;
+std::wstring harnessBrightnessTarget;
+int noticeShellCalls{};
+notices::Kind lastNoticeKind{notices::Kind::None};
+std::wstring lastNoticeTarget;
+bool noticeLaunchSpy(notices::Kind kind,const std::wstring& target,const std::wstring&,std::wstring*) {
+    ++noticeShellCalls;
+    lastNoticeKind=kind;
+    lastNoticeTarget=target;
+    return true;
+}
+void sendCommand(Command command, double value) {
+    harnessCommands.push_back(command);
+    harnessValues.push_back(value);
+}
+void setBrightnessTarget(const std::wstring& source) {
+    harnessBrightnessTarget = source;
+}
+
+int main() {
+    setvbuf(stdout, nullptr, _IONBF, 0);
+    std::printf("start\n");
+    GdiplusStartupInput gdiInput;
+    ULONG_PTR gdiToken{};
+    if (GdiplusStartup(&gdiToken, &gdiInput, nullptr) != Ok) return 2;
+    instance = GetModuleHandleW(nullptr);
+    WNDCLASSW cls{};
+    cls.lpfnWndProc = proc;
+    cls.hInstance = instance;
+    cls.lpszClassName = L"EdgeIsland.Native";
+    check(RegisterClassW(&cls) != 0, "registered the real EdgeIsland window class");
+    geometry();
+    std::printf("geometry\n");
+
+    const auto monitorList = monitorDevices();
+    check(!monitorList.empty(), "enumerated at least one real display");
+    check(island.device == monitor.szDevice, "primary island is tied to the real primary display");
+    check(centerX(island) == (island.screen.rcWork.left + island.screen.rcWork.right) / 2,
+          "island center comes from its display work area");
+
+    const std::wstring iniPath = tempIni();
+    DeleteFileW(iniPath.c_str());
+    ini = iniPath;
+    islandOnAllDisplays = true;
+    loadPreferences();
+    check(!islandOnAllDisplays, "all-displays setting defaults off");
+
+    savePref(L"IslandAllDisplays", true);
+    islandOnAllDisplays = false;
+    loadPreferences();
+    check(islandOnAllDisplays, "settings.ini round-trips the all-displays setting on restart");
+
+    // Real window creation/teardown. One extra island is expected for every
+    // non-primary display; with a single-display machine the expected count is 0.
+    islandOnAllDisplays = true;
+    std::printf("sync on\n");
+    syncIslands();
+    std::printf("sync on done active=%p island=%p\n", (void*)activeIsland, (void*)&island);
+    for (auto& extra : extraIslands) std::printf("extra=%p hwnd=%p\n", (void*)extra.get(), (void*)extra->hwnd);
+    const size_t expectedExtras = monitorList.empty() ? 0 : monitorList.size() - 1;
+    check(extraIslands.size() == expectedExtras, "syncIslands creates one island per non-primary display");
+    std::vector<HWND> extraHandles;
+    for (auto& extra : extraIslands) {
+        extraHandles.push_back(extra->hwnd);
+        check(IsWindow(extra->hwnd) != FALSE, "secondary island has a real window");
+        check(!extra->device.empty(), "secondary island has a display device");
+        check(!(extra->screen.dwFlags & MONITORINFOF_PRIMARY), "secondary island is not the primary display");
+        check(extra->scale >= .75f, "secondary island has a usable DPI scale");
+        check(islandForDevice(extra->device) == extra.get(), "display device resolves to its own island");
+        POINT topHere{centerX(*extra), extra->screen.rcWork.top};
+        check(islandAtPoint(topHere) == extra.get(), "a display's top center resolves to that display's island");
+        check(topCenter(*extra, topHere), "secondary island's hover trigger is centered on its display");
+        check(topCenter(*extra, POINT{centerX(*extra), extra->screen.rcWork.top + 3}),
+              "the secondary hover trigger tolerates a small virtual-top offset");
+        check(!topCenter(*extra, POINT{centerX(*extra), extra->screen.rcWork.top + 4}),
+              "the secondary hover trigger stays at the display's top edge");
+        check(!topCenter(island, topHere), "primary island does not claim a secondary display's top edge");
+        auto extraBrightness = readBrightness(extra->device);
+        std::printf("secondary device=%ls rect=%ld,%ld..%ld,%ld name=%ls backend=%d internal=%d dim=%d percent=%d\n",
+                    extra->device.c_str(), extra->screen.rcMonitor.left, extra->screen.rcMonitor.top,
+                    extra->screen.rcMonitor.right, extra->screen.rcMonitor.bottom,
+                    extraBrightness.name.c_str(), int(extraBrightness.backend),
+                    extraBrightness.internal, extraBrightness.dim, extraBrightness.percent);
+        std::printf("secondary name=%ls backend=%d internal=%d dim=%d percent=%d\n",
+                    extraBrightness.name.c_str(), int(extraBrightness.backend),
+                    extraBrightness.internal, extraBrightness.dim, extraBrightness.percent);
+        check(extraBrightness.source == extra->device, "secondary brightness is read from the secondary display");
+        check(extraBrightness.percent >= -1 && extraBrightness.percent <= 100,
+              "secondary brightness is a real percentage or honestly unsupported");
+        check(!extraBrightness.name.empty(), "secondary brightness carries a display name");
+        if (extraBrightness.internal) {
+            check(extraBrightness.backend == BrightnessBackend::Wmi ||
+                  extraBrightness.backend == BrightnessBackend::Gamma,
+                  "an internal panel selects WMI (or gamma only after WMI fails)");
+            check(extraBrightness.name == L"Laptop display", "an internal panel is named as the laptop display");
+        } else {
+            check(extraBrightness.backend == BrightnessBackend::Ddc ||
+                  extraBrightness.backend == BrightnessBackend::Gamma,
+                  "an external monitor selects DDC (or gamma only after DDC fails)");
+        }
+        auto cachedBrightness = readBrightness(extra->device);
+        check(cachedBrightness.backend == extraBrightness.backend,
+              "the selected backend is remembered for the same display");
+        if (extraBrightness.internal && extraBrightness.backend == BrightnessBackend::Wmi &&
+            extraBrightness.percent >= 0) {
+            // Exercise the panel's own WMI instance without changing the level:
+            // this is the path Windows' brightness slider uses for a laptop panel.
+            check(setBrightness(extra->device, extraBrightness.percent),
+                  "the internal panel accepts a WMI brightness write");
+            auto afterWrite = readBrightness(extra->device);
+            check(afterWrite.percent == extraBrightness.percent,
+                  "the internal panel re-reads the same WMI brightness after a write");
+            int probeValue = extraBrightness.percent > 0 ? extraBrightness.percent - 1 : extraBrightness.percent + 1;
+            check(setBrightness(extra->device, probeValue),
+                  "the internal panel accepts a changed WMI brightness write");
+            auto changed = readBrightness(extra->device);
+            check(changed.percent == probeValue,
+                  "the internal panel reads back the changed WMI brightness");
+            check(setBrightness(extra->device, extraBrightness.percent),
+                  "the internal panel restores its original WMI brightness");
+        }
+    }
+    if (!extraIslands.empty()) {
+        check(extraIslands.front()->hwnd != island.hwnd, "secondary island is a distinct window");
+        island.fullscreen = true;
+        extraIslands.front()->goal = 1;
+        extraIslands.front()->pageIndex = int(Page::Network);
+        check(anyIslandOpen(), "a secondary island stays active while the primary is full-screen");
+        check(anyIslandPage(Page::Network), "a secondary page remains eligible for its own card timers");
+        island.fullscreen = false;
+        extraIslands.front()->goal = 0;
+        extraIslands.front()->pageIndex = int(Page::Music);
+        check(extraIslands.front()->device != island.device, "secondary island has a distinct display");
+    }
+
+    if (!extraIslands.empty()) {
+        auto& extra = *extraIslands.front();
+        POINT secondaryTop{centerX(extra), extra.screen.rcWork.top};
+        checkTopEdge(secondaryTop);
+        check(extra.hint, "the real edge watcher raises the secondary island hint");
+        check(IsWindowVisible(extra.hwnd) != FALSE, "the secondary hint window is visible at its top edge");
+        RECT bounds{};
+        GetWindowRect(extra.hwnd, &bounds);
+        check(bounds.top == extra.screen.rcWork.top,
+              "the secondary island is positioned at its own top edge");
+        check(bounds.left >= extra.screen.rcWork.left && bounds.right <= extra.screen.rcWork.right,
+              "the secondary island stays inside its own display");
+        if (extra.topHoverPending) {
+            extra.topHoverPending = false;
+            KillTimer(extra.hwnd, TopHover);
+        }
+        hideIslandHint(extra);
+        POINT notTop{centerX(extra), extra.screen.rcWork.top + 20};
+        checkTopEdge(notTop);
+        check(!extra.hint, "moving away from the secondary display's top edge hides its hint");
+
+        // Moving from the thin top strip into the growing island must not cancel
+        // the reveal during its first frames.
+        extra.goal = 1;
+        extra.progress = .2f;
+        extra.openedFromEdge = true;
+        extra.reveal = true;
+        ShowWindow(extra.hwnd, SW_SHOWNOACTIVATE);
+        checkTopEdge(notTop);
+        check(extra.goal == 1, "an opening secondary island is not cancelled before it can grow");
+        extra.goal = extra.progress = 0;
+        extra.openedFromEdge = extra.reveal = false;
+    }
+
+    bool destroyed = true;
+    islandOnAllDisplays = false;
+    std::printf("sync off\n");
+    syncIslands();
+    std::printf("sync off done\n");
+    for (HWND handle : extraHandles) if (IsWindow(handle)) destroyed = false;
+    check(destroyed, "turning the setting off destroys every secondary island window");
+    check(extraIslands.empty(), "turning the setting off leaves no tracked secondary islands");
+    std::printf("active=%p island=%p extras=%zu\n", (void*)activeIsland, (void*)&island, extraIslands.size());
+    check(activeIsland == &island, "active island falls back to the primary after teardown");
+
+    // Exercise the actual settings action, not just a direct flag write.
+    islandOnAllDisplays = false;
+    applyPreference(IslandAllOption);
+    check(islandOnAllDisplays, "the settings action turns all-display islands on immediately");
+    check(extraIslands.size() == expectedExtras, "the settings action creates secondary windows immediately");
+    applyPreference(IslandAllOption);
+    check(!islandOnAllDisplays, "the settings action turns all-display islands off immediately");
+    check(extraIslands.empty(), "the settings action tears down secondary windows immediately");
+    check(activeIsland == &island, "the settings action leaves the primary active");
+
+    // Target resolution is by real GDI source, and missing displays stay missing.
+    check(backendFor(true, true) == BrightnessBackend::Wmi,
+          "the internal-panel policy selects WMI");
+    check(backendFor(false, true) == BrightnessBackend::Ddc,
+          "the external-monitor policy selects DDC/CI");
+    check(backendFor(true, false) == BrightnessBackend::Gamma &&
+          backendFor(false, false) == BrightnessBackend::Gamma,
+          "gamma is the last resort when the native backend is unavailable");
+
+    auto primaryBrightness = readBrightness(island.device);
+    std::printf("primary device=%ls rect=%ld,%ld..%ld,%ld name=%ls backend=%d internal=%d dim=%d percent=%d\n",
+                island.device.c_str(), island.screen.rcMonitor.left, island.screen.rcMonitor.top,
+                island.screen.rcMonitor.right, island.screen.rcMonitor.bottom,
+                primaryBrightness.name.c_str(), int(primaryBrightness.backend),
+                primaryBrightness.internal, primaryBrightness.dim, primaryBrightness.percent);
+    std::printf("primary name=%ls backend=%d internal=%d dim=%d percent=%d\n",
+                primaryBrightness.name.c_str(), int(primaryBrightness.backend),
+                primaryBrightness.internal, primaryBrightness.dim, primaryBrightness.percent);
+    check(primaryBrightness.source == island.device, "brightness read is addressed to the requested display");
+    check(primaryBrightness.percent >= -1 && primaryBrightness.percent <= 100,
+          "brightness read is a real percentage or an honest unsupported value");
+    check(!primaryBrightness.name.empty(), "primary brightness carries a display name");
+    if (primaryBrightness.internal)
+        check(primaryBrightness.name == L"Laptop display", "the internal panel is named Laptop display");
+    auto primaryAgain = readBrightness(island.device);
+    check(primaryAgain.backend == primaryBrightness.backend,
+          "the primary display keeps its selected brightness backend");
+    if (!primaryBrightness.internal && primaryBrightness.backend == BrightnessBackend::Ddc &&
+        primaryBrightness.percent >= 0) {
+        check(setBrightness(island.device, primaryBrightness.percent),
+              "the external monitor accepts a DDC/CI brightness write");
+        auto externalAfter = readBrightness(island.device);
+        check(externalAfter.percent == primaryBrightness.percent,
+              "the external monitor re-reads the same DDC/CI brightness after a write");
+    }
+    resetBrightnessCache();
+    auto afterTopologyReset = readBrightness(island.device);
+    check(afterTopologyReset.backend == primaryBrightness.backend &&
+          afterTopologyReset.name == primaryBrightness.name,
+          "a display-topology reset re-probes the same display without cross-addressing");
+    if (!primaryBrightness.source.empty()) {
+        check(gammaTestApply(primaryBrightness.source, 98),
+              "the gamma fallback saves the current ramp and applies Dim");
+        check(gammaTestApply(primaryBrightness.source, 100),
+              "the gamma fallback restores the saved ramp at 100%");
+        gammaTestRestore();
+    }
+    auto missing = readBrightness(L"\\\\?\\DISPLAY#ITEM5-NOT-PRESENT");
+    check(missing.percent == -1, "an unknown display reports unsupported brightness");
+    check(!setBrightness(L"\\\\?\\DISPLAY#ITEM5-NOT-PRESENT", 50),
+          "an unknown display never falls back to another monitor");
+
+    // Each island owns its page/control state; selecting a page on one must not
+    // rewrite the other island's page index.
+    auto pageView = std::make_unique<View>(Surface::Island);
+    pageView->device = L"\\\\?\\DISPLAY#ITEM5-PAGE";
+    pageView->pageIndex = int(Page::Music);
+    extraIslands.push_back(std::move(pageView));
+    island.pageIndex = int(Page::Music);
+    island.controlsPage = false;
+    focusIsland(island);
+    selectPage(Page::Network);
+    check(island.pageIndex == int(Page::Network), "primary island owns its selected page");
+    check(extraIslands.back()->pageIndex == int(Page::Music), "selecting a page on the primary leaves the secondary page alone");
+    focusIsland(*extraIslands.back());
+    selectPage(Page::Controls);
+    check(extraIslands.back()->pageIndex == int(Page::Controls), "secondary island owns its selected page");
+    check(extraIslands.back()->controlsPage, "secondary island owns its controls-tab state");
+    check(island.pageIndex == int(Page::Network), "selecting controls on the secondary leaves the primary page alone");
+    extraIslands.clear();
+    island.pageIndex = int(Page::Music);
+    island.controlsPage = false;
+    page = Page::Music;
+    controlsTab = false;
+    activeIsland = &island;
+
+    auto fake = std::make_unique<View>(Surface::Island);
+    fake->device = L"\\\\?\\DISPLAY#ITEM5-FAKE";
+    fake->screen = island.screen;
+    fake->scale = 1.f;
+    auto* fakeRaw = fake.get();
+    extraIslands.push_back(std::move(fake));
+    check(islandForDevice(L"\\\\?\\DISPLAY#ITEM5-FAKE") == fakeRaw,
+          "a secondary display source resolves to its secondary island");
+    extraIslands.clear();
+
+    check(brightnessSliderValue(23.f, true) == 100, "island brightness slider top is 100");
+    check(brightnessSliderValue(143.f, true) == 0, "island brightness slider bottom is 0");
+    check(brightnessSliderValue(10.f, false) == 100, "panel brightness slider top is 100");
+    check(brightnessSliderValue(130.f, false) == 0, "panel brightness slider bottom is 0");
+    check(brightnessBarValue(21.f, 306.f) == 0, "settings brightness bar starts at 0");
+    check(brightnessBarValue(153.f, 306.f) == 50, "settings brightness bar midpoint is 50");
+    check(brightnessBarValue(285.f, 306.f) == 100, "settings brightness bar ends at 100");
+    check(brightnessLabel(-1, false) == L"None", "an unsupported display has a full-word None label");
+    check(brightnessLabel(42, false) == L"42%", "a normal display has a percentage label");
+    check(brightnessLabel(42, true) == L"Dim 42%", "gamma-ramp dimming is labelled Dim, not brightness");
+    check(textWidth(brightnessLabel(-1, false).c_str(), 9.8f) <= 52.f,
+          "the None label fits the brightness chip");
+    check(textWidth(brightnessLabel(100, false).c_str(), 9.8f) <= 52.f,
+          "the widest percentage label fits the brightness chip");
+    check(textWidth(brightnessLabel(100, true).c_str(), 9.8f) <= 52.f,
+          "the widest gamma Dim label fits the brightness chip");
+    check(textWidth(L"Laptop display", 8.5f, false) <= 367.f,
+          "the laptop display name fits the Controls header");
+    check(textWidth(L"A very long external monitor", 8.5f, false) <= 367.f,
+          "a long monitor name is not clipped by the Controls header");
+    check(settingsRows()[5].label == std::wstring(L"Top island on all displays"),
+          "the all-displays toggle is reachable in the settings rows");
+    check(settingsRows()[0].label == std::wstring(L"Top-center hover"),
+          "the top-hover row is not labelled as primary-only");
+
+    {
+        Bitmap surface(400,220,PixelFormat32bppPARGB);
+        Graphics graphics(&surface);
+        Canvas canvas{graphics};
+        auto savedControls = state.controls;
+        state.controls = {};
+        View dead(Surface::Panel);
+        dead.device = L"\\\\?\\DISPLAY#ITEM5-DEAD-SLIDER";
+        dead.width = 383.f;
+        dead.height = 182.f;
+        dead.brightness = -1;
+        drawControls(canvas,dead,0,0);
+        bool hasBrightnessHit = false;
+        for (auto& hit : dead.hits) if (hit.action == Brightness) hasBrightnessHit = true;
+        check(!hasBrightnessHit, "an unsupported display never paints a live brightness slider");
+        View named(Surface::Island);
+        named.device = L"\\\\?\\DISPLAY#ITEM5-NAMED";
+        BrightnessInfo namedInfo;
+        namedInfo.source = named.device;
+        namedInfo.name = L"Laptop display";
+        namedInfo.internal = true;
+        namedInfo.dim = true;
+        namedInfo.percent = 42;
+        state.controls.brightnessInfo[named.device] = namedInfo;
+        check(displayNameForView(named) == L"Laptop display",
+              "the UI names a display from its brightness metadata");
+        check(displayDimForView(named), "the UI knows when a display is using gamma Dim");
+
+        state.controls.brightnessSource = dead.device;
+        state.controls.brightness = 42;
+        dead.brightness = 42;
+        drawControls(canvas,dead,0,0);
+        hasBrightnessHit = false;
+        for (auto& hit : dead.hits) if (hit.action == Brightness) hasBrightnessHit = true;
+        check(hasBrightnessHit, "a supported display paints a live brightness slider");
+        state.controls = savedControls;
+    }
+
+    panel.visible = true;
+    panel.pressed = Brightness;
+    panel.sliderPreview = 42;
+    panel.pointer = 12;
+    panel.hot = Brightness;
+    dismiss();
+    check(panel.pressed == 0 && panel.sliderPreview == -1 && panel.pointer == -1000 && panel.hot == 0,
+          "dismiss clears a pending brightness drag on the panel");
+
+    page = Page::Network;
+    island.pageIndex = int(Page::Network);
+    harnessCommands.clear();
+    View secondaryDock(Surface::Dock);
+    secondaryDock.device = L"\\\\?\\DISPLAY#ITEM5-NO-ISLAND";
+    secondaryDock.screen = island.screen;
+    invoke(secondaryDock, Bell, 0.f, 0.f);
+    check(harnessCommands.empty(), "a secondary dock without an island does not leak a page action");
+    check(page == Page::Network, "a secondary dock without an island leaves the current page alone");
+    page = Page::Music;
+    island.pageIndex = int(Page::Music);
+
+    auto savedControls = state.controls;
+    state.controls.brightnessSource = L"DISPLAY-A";
+    state.controls.brightness = 42;
+    View viewA(Surface::Island), viewB(Surface::Island);
+    viewA.device = L"DISPLAY-A";
+    viewA.brightness = 42;
+    viewB.device = L"DISPLAY-B";
+    check(brightnessForView(viewA) == 42, "a view shows the brightness read for its own display");
+    viewA.brightness = -1;
+    check(brightnessForView(viewA) == -1, "opening Controls does not present a cached value as current");
+    viewA.brightness = 42;
+    check(brightnessForView(viewB) == -1, "a view never borrows another display's brightness");
+    state.controls.brightnessByDisplay[L"DISPLAY-A"] = 42;
+    state.controls.brightnessByDisplay[L"DISPLAY-B"] = 70;
+    state.controls.brightnessSource = L"DISPLAY-B";
+    state.controls.brightness = 70;
+    viewB.brightness = 70;
+    check(brightnessForView(viewA) == 42, "concurrent Controls surfaces keep display A's published reading");
+    check(brightnessForView(viewB) == 70, "concurrent Controls surfaces keep display B's published reading");
+    state.controls = savedControls;
+
+    // Exercise the real invoke() path with a spy standing in for the system
+    // worker. This checks target selection and that a commit is one command.
+    harnessCommands.clear(); harnessValues.clear(); harnessBrightnessTarget.clear();
+    View target(Surface::Island);
+    target.device = L"\\\\?\\DISPLAY#ITEM5-FAKE";
+    target.screen = island.screen;
+    target.scale = 1.f;
+    activeIsland = &target;
+    std::printf("invoke\n");
+    invoke(target, Brightness, 0.f, 73.f);
+    std::printf("invoke done\n");
+    check(harnessBrightnessTarget == target.device, "brightness commit targets the island's display");
+    check(harnessCommands.size() == 1 && harnessCommands.front() == Command::Brightness,
+          "releasing the slider sends exactly one brightness command");
+    check(!harnessValues.empty() && harnessValues.front() >= 0 && harnessValues.front() <= 100,
+          "brightness commit is a bounded percentage");
+
+    harnessCommands.clear(); harnessValues.clear(); harnessBrightnessTarget.clear();
+    View panelTarget(Surface::Panel);
+    panelTarget.device = L"\\\\?\\DISPLAY#ITEM5-PANEL";
+    panelTarget.width = 306.f;
+    panelTarget.scale = 1.f;
+    invoke(panelTarget, BrightnessBar, 153.f, 0.f);
+    check(harnessBrightnessTarget == panelTarget.device, "Island settings brightness targets the panel's display");
+    check(harnessCommands.size() == 1 && harnessCommands.front() == Command::Brightness,
+          "Island settings brightness commits once on release");
+    check(!harnessValues.empty() && harnessValues.front() == 50,
+          "Island settings brightness maps the bar position to a percentage");
+    activeIsland = &island;
+
+    // Notification targets are validated before an executor can see them. The
+    // hostile table includes the exact bare separator that reached Explorer.
+    std::error_code tempError;
+    auto tempFolder=std::filesystem::temp_directory_path(tempError)/L"edge-island-item5-notice";
+    std::filesystem::create_directories(tempFolder,tempError);
+    auto existingFile=tempFolder/L"existing target.txt";
+    { std::ofstream out(existingFile,std::ios::binary|std::ios::trunc); out << "target"; }
+    auto unknownFile=tempFolder/L"unknown target.edgeislandtest";
+    { std::ofstream out(unknownFile,std::ios::binary|std::ios::trunc); out << "target"; }
+    const std::wstring existingPath=existingFile.wstring();
+    const std::wstring unknownPath=unknownFile.wstring();
+    const std::wstring notepad=L"C:/Windows/System32/notepad.exe";
+    const std::wstring folderPath=tempFolder.wstring();
+    const std::wstring trailingFolder=folderPath+L"\\";
+    const std::wstring missingPath=(tempFolder/L"nope" / L"x.txt").wstring();
+    const std::wstring quotedPath=L"\""+existingPath+L"\"";
+    const std::wstring validAumid=L"Microsoft.WindowsCalculator_8wekyb3d8bbwe!App";
+    auto rejectNotice=[&](const std::wstring& text,const char* name){
+        auto info=notices::resolve(text,L"",L"",L"");
+        int before=noticeShellCalls;
+        bool launched=notices::execute(info,noticeLaunchSpy);
+        check(!info.actionable(),name);
+        check(!launched && noticeShellCalls==before,name);
+    };
+    rejectNotice(L"\\","bare backslash notification is not launchable");
+    rejectNotice(L"\\\\","double backslash notification is not launchable");
+    rejectNotice(L"\\\\?\\","device namespace notification is not launchable");
+    rejectNotice(L"\\\\?\\UNC\\","UNC namespace notification is not launchable");
+    rejectNotice(L"C:","drive-only notification is not launchable");
+    rejectNotice(L"C:\\","drive-root notification is not launchable");
+    rejectNotice(L"/","bare slash notification is not launchable");
+    rejectNotice(L".","dot notification is not launchable");
+    rejectNotice(L"..","dot-dot notification is not launchable");
+    rejectNotice(L"","empty notification is not launchable");
+    rejectNotice(L"   \t  ","whitespace notification is not launchable");
+    rejectNotice(missingPath,"non-existent notification path is not launchable");
+    rejectNotice(L"https://","truncated URL notification is not launchable");
+    rejectNotice(L"https://www.","truncated www URL notification is not launchable");
+    rejectNotice(L"https://example.com:80:90","multi-colon URL notification is not launchable");
+    rejectNotice(notepad+L".","executable path with a trailing dot is not launchable");
+    rejectNotice(notepad+L"?","executable path with a query delimiter is not launchable");
+    rejectNotice(L"https://www","bare www URL notification is not launchable");
+    rejectNotice(notepad+std::wstring(1,L'\\'),"executable path with a trailing separator is not launchable");
+    rejectNotice(unknownPath,"existing file without an open handler is not launchable");
+    rejectNotice(L"C:\\Windows\\System32\\notepad.exe \\","executable path with a space before a trailing separator is not launchable");
+    rejectNotice(L"C:\\Windows\\System32\\notepad.exe. \\","executable path with a dot before a trailing separator is not launchable");
+    rejectNotice(L"file:///","root file URL is not launchable");
+
+    noticeShellCalls=0; lastNoticeKind=notices::Kind::None; lastNoticeTarget.clear();
+    auto plainFileInfo=notices::resolve(existingPath,L"",L"",L"");
+    check(plainFileInfo.kind==notices::Kind::File && plainFileInfo.target==existingPath,
+          "an existing file with an open handler resolves to that file");
+    check(notices::execute(plainFileInfo,noticeLaunchSpy) && noticeShellCalls==1,
+          "an existing file reaches the executor once");
+    auto punctuatedPath=notices::resolve(existingPath+L".",L"",L"",L"");
+    check(punctuatedPath.kind==notices::Kind::File && punctuatedPath.target==existingPath,
+          "a normal path followed by sentence punctuation still resolves");
+    auto parenthesizedPath=notices::resolve(L"("+existingPath+L")",L"",L"",L"");
+    check(parenthesizedPath.kind==notices::Kind::File && parenthesizedPath.target==existingPath,
+          "a parenthesized normal path still resolves");
+    noticeShellCalls=0;
+    auto quotedInfo=notices::resolve(quotedPath,L"",L"",L"");
+    check(quotedInfo.kind==notices::Kind::File && quotedInfo.target==existingPath,
+          "a quoted existing path resolves to the file");
+    check(notices::execute(quotedInfo,noticeLaunchSpy) && noticeShellCalls==1,
+          "a quoted existing path reaches the executor once");
+    auto trailingInfo=notices::resolve(trailingFolder,L"",L"",L"");
+    check(trailingInfo.kind==notices::Kind::Folder && trailingInfo.target==folderPath,
+          "a trailing backslash is normalized to the existing folder");
+    auto linkInfo=notices::resolve(L"https://example.com/path",L"",L"",L"");
+    check(linkInfo.kind==notices::Kind::Link && linkInfo.target==L"https://example.com/path",
+          "an http(s) URL resolves to a validated link");
+    auto localLink=notices::resolve(L"https://localhost",L"",L"",L"");
+    check(localLink.kind==notices::Kind::Link && localLink.target==L"https://localhost",
+          "a single-label http host remains a valid link");
+    auto proseLink=notices::resolve(L"Visit https://example.com.",L"",L"",L"");
+    check(proseLink.kind==notices::Kind::Link && proseLink.target==L"https://example.com",
+          "a sentence-ending URL still resolves to the URL without its punctuation");
+    auto appInfo=notices::resolve(L"",L"",L"",validAumid);
+    check(appInfo.kind==notices::Kind::App && appInfo.target==validAumid,
+          "a registered AUMID resolves to an app target");
+    auto sourceInfo=notices::resolve(L"",L"",L"Calculator",L"");
+    check(sourceInfo.kind==notices::Kind::Window && sourceInfo.target==L"Calculator",
+          "a known source app falls back to its own window");
+    int beforeSource=noticeShellCalls;
+    check(notices::execute(sourceInfo,noticeLaunchSpy) && noticeShellCalls==beforeSource+1,
+          "the source-window fallback reaches the executor once without a shell path");
+    auto bogusAumid=notices::resolve(L"",L"",L"",L"Bogus.App_0000000000000!App");
+    int before=noticeShellCalls;
+    check(!bogusAumid.actionable() && !notices::execute(bogusAumid,noticeLaunchSpy) && noticeShellCalls==before,
+          "a bogus AUMID never reaches the executor");
+    notices::Info directFolder{notices::Kind::Folder,L"\\",L"",true};
+    notices::Info directLink{notices::Kind::Link,L"https://",L"",true};
+    notices::Info directApp{notices::Kind::App,L"Bogus.App_0000000000000!App",L"",true};
+    before=noticeShellCalls;
+    check(!notices::execute(directFolder,noticeLaunchSpy) && !notices::execute(directLink,noticeLaunchSpy) &&
+          !notices::execute(directApp,noticeLaunchSpy) && noticeShellCalls==before,
+          "defensively constructed invalid targets never reach the executor");
+    int beforeOpen=noticeShellCalls;
+    check(!notices::open(directFolder) && !notices::open(directLink) && !notices::open(directApp) &&
+          noticeShellCalls==beforeOpen,
+          "the public open() path rejects invalid targets without reaching the system shell");
+    notices::Info notepadApp{notices::Kind::App,L"C:\\Windows\\System32\\notepad.exe",L"",true};
+    check(notices::execute(notepadApp,noticeLaunchSpy) && noticeShellCalls==before+1,
+          "an existing executable app target is validated and accepted");
+    std::filesystem::remove_all(tempFolder,tempError);
+
+    // Item 6: hostile UTF-16 strings, fallback-aware layout, grapheme-safe
+    // truncation and the lookup-URL gate use the production text module.
+    auto hasLoneSurrogate=[](const std::wstring& value){
+        for(size_t i=0;i<value.size();++i){
+            wchar_t c=value[i];
+            if(c>=0xD800 && c<=0xDBFF){
+                if(i+1>=value.size() || value[i+1]<0xDC00 || value[i+1]>0xDFFF)return true;
+                ++i;
+            }else if(c>=0xDC00 && c<=0xDFFF)return true;
+        }
+        return false;
+    };
+    auto contains=[](const std::wstring& value,const wchar_t* needle){
+        return value.find(needle)!=std::wstring::npos;
+    };
+    auto containsLookup=[](const std::wstring& value){
+        std::wstring lower=value;
+        for(auto& c:lower)c=wchar_t(std::towlower(c));
+        return lower.find(L"unicodecharacter.com")!=std::wstring::npos;
+    };
+    auto hasBidiControl=[](const std::wstring& value){
+        for(wchar_t c:value)
+            if(c==0x061C || c==0x200E || c==0x200F || (c>=0x202A && c<=0x202E) || (c>=0x2066 && c<=0x2069))return true;
+        return false;
+    };
+    auto visiblePixels=[](Bitmap& bitmap){
+        int count=0;
+        for(UINT y=0;y<bitmap.GetHeight();++y)for(UINT x=0;x<bitmap.GetWidth();++x){
+            Color color;bitmap.GetPixel(x,y,&color);if(color.GetA()>20)++count;
+        }
+        return count;
+    };
+
+    float warmMeasure=text::measure(L"x",11,false);
+    check(warmMeasure>0,"text engine resolves a measurable glyph on first use");
+    std::printf("text: engine warm in the harness (first-use cost measured by text_probe); scratch %.1f MB\n",1400.0*320.0*4.0/1024.0/1024.0);
+
+    const std::wstring family=L"👨‍👩‍👧‍👦";
+    const std::wstring hostile=L"𝐒𝐚𝐦 𝓢𝓪𝓶 Ｓａｍ A\u0301\u0307\u0323 "+family+L" 🇦🇺 👍🏽 مرحبا שלום A\u2068B\u2069 \u202Eevil\u202C";
+    auto clean=text::sanitize(hostile);
+    check(contains(clean,L"𝐒𝐚𝐦"),"mathematical alphanumeric text survives sanitizing");
+    check(contains(clean,L"Ｓａｍ"),"fullwidth forms survive sanitizing");
+    check(contains(clean,L"A\u0301\u0307\u0323"),"stacked combining marks survive sanitizing");
+    check(contains(clean,family.c_str()),"ZWJ family emoji survives sanitizing");
+    check(contains(clean,L"🇦🇺"),"regional-indicator flag survives sanitizing");
+    check(contains(clean,L"👍🏽"),"skin-tone modifier survives sanitizing");
+    check(contains(clean,L"مرحبا") && contains(clean,L"שלום"),"RTL letters survive sanitizing");
+    check(!hasBidiControl(clean),"bidi isolates and overrides are removed from display text");
+    check(!hasLoneSurrogate(clean),"sanitized text never contains a lone surrogate");
+    check(contains(clean,L"AB") && contains(clean,L"evil"),"isolate/override characters do not leak into words");
+
+    const std::wstring lookup=L"https://unicodecharacter.com/characters/u-2068?utm_source=chatgpt.com";
+    auto lookupMixed=text::sanitize(L"𝐒𝐚𝐦 "+lookup);
+    check(contains(lookupMixed,L"𝐒𝐚𝐦"),"a fancy name remains beside a lookup URL");
+    check(!containsLookup(lookupMixed),"the codepoint lookup URL is stripped before any surface sees it");
+    auto bareLookup=text::sanitize(L"𝐒𝐚𝐦 unicodecharacter.com/characters/u-2068");
+    check(!containsLookup(bareLookup),"a scheme-less codepoint lookup URL is stripped too");
+    auto nestedLookup=text::sanitize(L"https://example.com/?u="+lookup);
+    check(!containsLookup(nestedLookup),"a lookup URL nested in a genuine URL is stripped");
+    auto nestedLink=notices::resolve(nestedLookup,L"",L"",L"");
+    check(nestedLink.kind==notices::Kind::Link && !containsLookup(nestedLink.target),
+          "the genuine outer URL remains clickable after nested lookup removal");
+    auto separatorLookup=text::sanitize(L"q=unicodecharacter.com/characters/u-2068");
+    check(!containsLookup(separatorLookup),"a lookup URL immediately after '=' is stripped");
+    check(text::sanitize(L"unicodecharacter.com/characters/u-2068").empty(),
+          "a bare lookup URL alone cannot become a notification");
+    check(text::sanitize(L"https://unicodecharacter.com/characters").empty(),
+          "the lookup-service root path is stripped");
+    check(text::sanitize(L"https://unicodecharacter.com./characters/u-2068").empty(),
+          "a trailing-dot lookup host is stripped");
+    check(!notices::resolve(L"https://unicodecharacter.com/characters",L"",L"",L"").actionable(),
+          "the lookup-service root is never a clickable target");
+    check(text::sanitize(lookup).empty(),"a lookup-only toast cannot become a displayed URL");
+    check(text::sanitize(L"\u200D\uFE0F").empty(),"a ZWJ/variation-selector-only title is dropped as invisible");
+    check(text::sanitize(L"\u2003\u3000").empty(),"a Unicode-whitespace-only title is dropped as invisible");
+    check(!notices::resolve(lookup,L"",L"",L"").actionable(),"a lookup URL is never a clickable target");
+    auto realLinkText=text::sanitize(L"𝐒𝐚𝐦 https://example.com/path?q=1");
+    check(contains(realLinkText,L"https://example.com/path?q=1"),"a sender's genuine URL remains in display text");
+    auto realLink=notices::resolve(realLinkText,L"",L"",L"");
+    check(realLink.kind==notices::Kind::Link && realLink.target==L"https://example.com/path?q=1",
+          "a genuine URL mixed into a fancy name remains clickable");
+
+    std::wstring controls=L"A\u0001B\u0085C\u200BD";
+    auto controlClean=text::sanitize(controls);
+    check(!contains(controlClean,L"\u200B") && contains(controlClean,L"A B C D"),
+          "C0/C1 controls and zero-width spaces become harmless separators");
+    std::wstring lone;lone+=wchar_t(0xD800);lone+=L"x";lone+=wchar_t(0xDC00);
+    auto loneClean=text::sanitize(lone);
+    check(contains(loneClean,L"\uFFFD") && !hasLoneSurrogate(loneClean),
+          "lone surrogates become the visible replacement character");
+
+    struct FontCase {const char* name;std::wstring sample;};
+    const FontCase fontCases[]={
+        {"mathematical bold",L"𝐒𝐚𝐦"},{"mathematical script",L"𝓢𝓪𝓶"},{"mathematical italic",L"𝑺𝒂𝒎"},
+        {"fullwidth",L"Ｓａｍ"},{"combining",L"A\u0301\u0307\u0323"},{"ZWJ family",family},
+        {"flag",L"🇦🇺"},{"skin tone",L"👍🏽"},{"Arabic",L"مرحبا"},{"Hebrew",L"שלום"},{"enclosed",L"①ⓐ"},
+        {"small caps",L"ꜱᴍᴀʟʟ"}
+    };
+    for(const auto& item:fontCases){
+        auto report=text::fontReport(item.sample,15,true);
+        check(report.glyphRuns>0 && report.missingGlyphs==0 && !report.firstFamily.empty(),item.name);
+    }
+    auto mathReport=text::fontReport(L"𝐒𝐚𝐦",15,true);
+    check(mathReport.firstFamily!=L"Segoe UI","mathematical letters resolve through a fallback face");
+    check(text::measure(L"𝐒𝐚𝐦",15,true)>0,"fallback text has a real measured width");
+
+    const float one= text::measure(family,15,true);
+    const float dots=text::measure(L"…",15,true);
+    const std::wstring tail=L"tailtailtailtailtail";
+    auto cut=text::truncate(family+tail,one+dots+1,15,true);
+    check(cut.compare(0,family.size(),family)==0,"truncation keeps the complete family emoji");
+    check(!cut.empty() && cut.back()==0x2026,"truncation ends with a real ellipsis");
+    check(!contains(cut,L"tail"),"a long emoji word is actually shortened");
+    check(!hasLoneSurrogate(cut),"truncation never leaves a half surrogate");
+    auto exact=text::truncate(family+family+family,one*2+dots+1,15,true);
+    check(exact==family+family+L"…","an emoji at the exact boundary stays intact and is ellipsized");
+    check(!hasLoneSurrogate(exact),"an exact-boundary emoji truncation remains valid UTF-16");
+    std::wstring rtlCutText=L"مرحبا بالعالم";
+    auto rtlCut=text::truncate(rtlCutText,text::measure(rtlCutText,15,true)*0.72f,15,true);
+    check(!rtlCut.empty() && rtlCut.back()==0x2026,"RTL text truncates with a clean ellipsis");
+    check(rtlCut.find(L"مرحبا")==0,"RTL truncation keeps a complete leading word");
+    check(!hasBidiControl(rtlCut) && !hasLoneSurrogate(rtlCut),"RTL truncation keeps bidi and UTF-16 integrity");
+
+    {
+        Bitmap textBitmap(400,80,PixelFormat32bppPARGB);
+        Graphics graphics(&textBitmap);graphics.Clear(Color(0));
+        text::draw(graphics,L"𝐒𝐚𝐦 "+family,8,8,360,50,22,0xffffffff,true,false);
+        check(visiblePixels(textBitmap)>50,"the text layer renders visible pixels");
+    }
+
+    // Item 8: Windows-toast suppression decisions, persistence, per-app allow
+    // list, payload retention, and honest OS-refusal behavior.
+    DeleteFileW(iniPath.c_str());
+    silenceWindowsToasts=false;allowedToastApps.clear();
+    loadPreferences();
+    check(!silenceWindowsToasts,"the Windows-toast toggle is off by default");
+    applyPreference(SilenceOption);
+    check(silenceWindowsToasts,"the settings action enables Windows-toast suppression");
+    loadPreferences();
+    check(silenceWindowsToasts,"the suppression toggle survives a restart");
+    applyPreference(SilenceOption);
+    check(!silenceWindowsToasts,"the settings action disables Windows-toast suppression");
+    loadPreferences();
+    check(!silenceWindowsToasts,"the disabled suppression toggle survives a restart");
+
+    allowedToastApps={L"com.example.one"};
+    saveToastPreferences();
+    allowedToastApps.clear();
+    loadPreferences();
+    check(allowedToastApps.size()==1 && allowedToastApps.count(L"com.example.one"),
+          "a per-app allow entry survives a restart");
+    allowedToastApps={L"com.example.one",L"com.example.two"};
+    saveToastPreferences();
+    allowedToastApps.clear();
+    loadPreferences();
+    check(allowedToastApps.size()==2 && allowedToastApps.count(L"com.example.two"),
+          "the per-app allow list round-trips more than one app");
+    allowedToastApps.clear();
+    saveToastPreferences();
+    loadPreferences();
+    check(allowedToastApps.empty(),"an empty per-app allow list round-trips as empty");
+    check(!toasts::shouldSuppress(true,true,true),"an allowed app keeps its own toast");
+    check(toasts::shouldSuppress(true,false,true),"a non-allowed app is suppressed while the master is on");
+    check(!toasts::shouldSuppress(false,false,true),"suppression is off while the master toggle is off");
+    check(!toasts::shouldSuppress(true,false,false),"the app never claims suppression when Windows is hiding banners");
+    check(!toasts::shouldSuppress(true,true,false),"an allowed app is untouched when Windows is hiding banners");
+    check(settingsRows()[6].label==std::wstring(L"Don't show Windows toasts"),
+          "the Windows-toast master toggle is present in the settings rows");
+    check(textWidth(L"Don't show Windows toasts",13,false)<=220.f,
+          "the Windows-toast toggle label fits the floating settings panel");
+    check(textWidth(L"Don't show Windows toasts",13,false)<=303.f,
+          "the Windows-toast toggle label fits the Island settings card");
+    check(!instruments::noticeStatus().empty(),"the notification status is never blank");
+    check(!instruments::suppressionStatus().empty(),"the suppression status is never blank");
+
+    std::wstring parsedTitle,parsedBody;
+    check(toasts::parsePayload("<toast><visual><binding template=\"ToastGeneric\"><text>Hello</text></binding></visual></toast>",
+                               parsedTitle,parsedBody) && parsedTitle==L"Hello",
+          "the database payload parser retains a toast title");
+    parsedBody.clear();
+    check(toasts::parsePayload("<toast><visual><binding><text>Hello</text><text>Body</text></binding></visual></toast>",
+                               parsedTitle,parsedBody) && parsedTitle==L"Hello" && parsedBody==L"Body",
+          "the database payload parser retains the body while suppression is active");
+    check(toasts::parsePayload("<toast><visual><binding><text>Tom &amp; Jerry</text></binding></visual></toast>",
+                               parsedTitle,parsedBody) && parsedTitle==L"Tom & Jerry",
+          "the database payload parser decodes XML entities");
+    check(toasts::parsePayload("<toast><visual><binding><text><b>Bold</b> title</text></binding></visual></toast>",
+                               parsedTitle,parsedBody) && parsedTitle==L"Bold title",
+          "the database payload parser strips nested formatting tags");
+    check(!toasts::parsePayload("<toast><visual><binding></binding></visual></toast>",parsedTitle,parsedBody),
+          "the database payload parser rejects a toast with no text");
+    check(!toasts::parsePayload("",parsedTitle,parsedBody),
+          "the database payload parser rejects an empty payload");
+    check(toasts::appLabel(L"Microsoft.WindowsCalculator_8wekyb3d8bbwe!App")==
+          L"Microsoft.WindowsCalculator_8wekyb3d8bbwe",
+          "an AUMID label drops its package activation suffix");
+    check(toasts::appLabel(L"")==L"Unknown app","an empty AUMID has an honest fallback label");
+    check(toasts::appLabel(L"AVeryLongApplicationUserModelIdThatCannotFitInTheMenu_123456789!App").size()<=42,
+          "a long AUMID label is bounded for the allow-list menu");
+    check(toasts::parsePayload("<toast><visual><binding><text>Still delivered</text><text>While silenced</text></binding></visual></toast>",
+                               parsedTitle,parsedBody) && toasts::shouldSuppress(true,false,true),
+          "the listener content is parsed even when its popup is suppressed");
+    check(toasts::parsePayload("<toast><visual><binding><text>Allowed app</text></binding></visual></toast>",
+                               parsedTitle,parsedBody) && !toasts::shouldSuppress(true,true,true),
+          "an allowed app's parsed notification is left for Windows to show");
+    allowedToastApps={L"com.example.one"};
+    check(toasts::shouldSuppress(true,allowedToastApps.count(L"com.example.one2")!=0,true),
+          "an allow entry does not prefix-match a different app");
+    silenceWindowsToasts=false;allowedToastApps.clear();instruments::setToastFilter(false,{});
+    check(instruments::suppressionStatus().rfind(L"Off",0)==0,
+          "the settings status says Off when the master toggle is off");
+    silenceWindowsToasts=true;instruments::setToastFilter(true,{});
+    check(instruments::suppressionStatus().rfind(L"On",0)==0,
+          "the settings status says On when the master toggle is on");
+    silenceWindowsToasts=false;instruments::setToastFilter(false,{});
+
+    content::notices.clear();
+    content::notice(L"𝐒𝐚𝐦 "+lookup);
+    check(content::notices.size()==1 && !containsLookup(content::notices.front().title) && contains(content::notices.front().title,L"𝐒𝐚𝐦"),
+          "the content ingestion path strips a lookup URL from a visible title");
+    content::notice(lookup);
+    check(content::notices.size()==1,"a lookup-only notification is dropped instead of shown blank");
+    content::notice(L"\u200D\uFE0F");
+    check(content::notices.size()==1,"an invisible-only notification is dropped instead of shown blank");
+    content::notices.clear();
+
+    ini.clear();
+    DeleteFileW(iniPath.c_str());
+    extraDocks.clear();
+    extraIslands.clear();
+    text::shutdown();
+    GdiplusShutdown(gdiToken);
+    std::printf("item6 harness: %d checks passed, %d failed\n", passed, failed);
+    return failed ? 1 : 0;
+}

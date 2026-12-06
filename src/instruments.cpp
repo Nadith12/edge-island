@@ -4,6 +4,7 @@
 #include <netioapi.h>
 #include "instruments.h"
 #include "content.h"
+#include "toasts.h"
 #include "text.h"
 #include <pdh.h>
 #include <pdhmsg.h>
@@ -72,14 +73,8 @@ void refreshTemperatures(){
         locator.Reset();cpuTemperature=cpu;gpuTemperature=gpu;sensorProviderMissing=!found;sensorBusy=false;CoUninitialize();
     });
 }
-Weather forecast;std::thread weatherWorker,camWorker,noticeWorker;
+Weather forecast;std::thread weatherWorker,camWorker;
 std::shared_ptr<Gdiplus::Bitmap> photo;std::wstring camMessage;bool camBusy{};unsigned camGeneration{};
-std::atomic_bool noticeBusy{};
-std::vector<SystemNotice> windowsNotices;
-std::condition_variable noticeSignal;
-bool endingNotices{},noticeDirty{};
-std::wstring listenerState=L"Allow access";
-const auto noticeStart=winrt::clock::now();
 Calls audio;std::vector<ComPtr<IMMDevice>> captureDevices;
 ULONGLONG meterEnd{};
 HWAVEOUT output{};WAVEHDR sound{};std::vector<short> tone;
@@ -145,107 +140,22 @@ void fetchWeather(HWND w,const std::wstring& city){
         {std::lock_guard lock(dataLock);forecast=std::move(result);}PostMessageW(w,content::Changed,0,0);winrt::uninit_apartment();
     });
 }
-std::wstring noticeStatus(){std::lock_guard lock(dataLock);return listenerState;}
-std::shared_ptr<Gdiplus::Bitmap> noticeLogo(winrt::Windows::ApplicationModel::AppInfo const& app){
-    using namespace winrt::Windows::Storage::Streams;
-    try{
-        if(!app)return {};auto display=app.DisplayInfo();if(!display)return {};
-        auto logo=display.GetLogo({64,64});if(!logo)return {};auto read=logo.OpenReadAsync();if(!read)return {};auto stream=read.get();
-        if(!stream || !stream.Size() || stream.Size()>1024*1024)return {};
-        DataReader reader(stream);uint32_t n=reader.LoadAsync(uint32_t(stream.Size())).get();std::vector<BYTE> data(n);reader.ReadBytes(data);
-        ComPtr<IStream> bytes;bytes.Attach(SHCreateMemStream(data.data(),n));if(!bytes)return {};
-        Gdiplus::Bitmap img(bytes.Get());if(img.GetLastStatus()!=Gdiplus::Ok)return {};
-        auto copy=std::make_shared<Gdiplus::Bitmap>(64,64,PixelFormat32bppPARGB);
-        {Gdiplus::Graphics g(copy.get());g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);g.DrawImage(&img,0,0,64,64);}return copy;
-    }catch(...){return {};}
+std::wstring noticeStatus(){return toasts::status();}
+std::wstring suppressionStatus(){return toasts::suppressionStatus();}
+void connectNotices(HWND w,bool){toasts::start(w);}
+std::vector<SystemNotice> takeNotices(){
+    std::vector<SystemNotice> result;
+    for(auto& event:toasts::take()){
+        SystemNotice item;
+        item.title=std::move(event.title);
+        item.body=std::move(event.body);
+        item.action=notices::resolve(item.title,item.body,event.appName,event.appId);
+        result.push_back(std::move(item));
+    }
+    return result;
 }
-void connectNotices(HWND w,bool requestPermission){
-    using namespace winrt::Windows::UI::Notifications::Management;
-    using namespace winrt::Windows::UI::Notifications;
-    if(noticeBusy.exchange(true))return;
-    if(noticeWorker.joinable())noticeWorker.join();
-    auto status=[w](const wchar_t* label){{std::lock_guard lock(dataLock);listenerState=label;}PostMessageW(w,content::Changed,0,0);};
-    try{
-        auto listener=UserNotificationListener::Current();auto current=listener.GetAccessStatus();
-        if(current==UserNotificationListenerAccessStatus::Denied){status(L"Access is off");noticeBusy=false;return;}
-        HANDLE helper{};
-        if(current!=UserNotificationListenerAccessStatus::Allowed){
-            if(!requestPermission){status(L"Allow access");noticeBusy=false;return;}
-            wchar_t family[PACKAGE_FAMILY_NAME_MAX_LENGTH+1]{};UINT32 length=ARRAYSIZE(family);
-            if(GetCurrentPackageFamilyName(&length,family)!=ERROR_SUCCESS){status(L"Use registered app");noticeBusy=false;return;}
-            // The Windows consent dialog needs a foreground CoreWindow in this package.
-            ComPtr<IApplicationActivationManager> activation;
-            winrt::check_hresult(CoCreateInstance(CLSID_ApplicationActivationManager,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&activation)));
-            CoAllowSetForegroundWindow(activation.Get(),nullptr);DWORD pid{};
-            auto consentApp=std::wstring(family)+L"!NotificationAccess";
-            winrt::check_hresult(activation->ActivateApplication(consentApp.c_str(),nullptr,AO_NONE,&pid));
-            helper=OpenProcess(SYNCHRONIZE,FALSE,pid);status(L"Waiting for Windows");
-        }
-        noticeWorker=std::thread([w,helper,status]{
-            winrt::init_apartment();
-            try{
-                if(helper){
-                    while(WaitForSingleObject(helper,300)==WAIT_TIMEOUT){
-                        std::lock_guard lock(dataLock);if(endingNotices)break;
-                    }
-                    CloseHandle(helper);
-                }
-                auto listener=UserNotificationListener::Current();auto access=listener.GetAccessStatus();
-                if(access!=UserNotificationListenerAccessStatus::Allowed){
-                    status(access==UserNotificationListenerAccessStatus::Denied?L"Access is off":L"Allow access");
-                    noticeBusy=false;winrt::uninit_apartment();return;
-                }
-                status(L"Connected");
-                winrt::event_token token{};bool hooked=false;
-                try{token=listener.NotificationChanged([](auto const&,auto const&){
-                    {std::lock_guard lock(dataLock);noticeDirty=true;}noticeSignal.notify_one();});hooked=true;}catch(...){}
-                std::map<uint32_t,int64_t> seen;std::map<std::wstring,std::shared_ptr<Gdiplus::Bitmap>> logos;
-                for(;;){
-                    {std::lock_guard lock(dataLock);if(endingNotices)break;noticeDirty=false;}
-                    if(listener.GetAccessStatus()!=UserNotificationListenerAccessStatus::Allowed){status(L"Access is off");break;}
-                    try{
-                        std::map<uint32_t,int64_t> current;std::vector<SystemNotice> fresh;
-                        auto list=listener.GetNotificationsAsync(NotificationKinds::Toast).get();
-                        for(auto n:list){
-                            auto created=n.CreationTime();auto id=n.Id();auto stamp=created.time_since_epoch().count();current[id]=stamp;
-                            auto prev=seen.find(id);if(created<noticeStart || (prev!=seen.end() && prev->second==stamp))continue;
-                            auto notification=n.Notification();if(!notification)continue;auto visual=notification.Visual();if(!visual)continue;
-                            auto binding=visual.GetBinding(KnownNotificationBindings::ToastGeneric());
-                            if(!binding)continue;SystemNotice item;
-                            for(auto t:binding.GetTextElements()){
-                                if(t.Text().empty())continue;
-                                if(item.title.empty())item.title=t.Text();else{if(!item.body.empty())item.body+=L" ";item.body+=t.Text();}
-                            }
-                            item.title=text::sanitize(item.title);
-                            item.body=text::sanitize(item.body);
-                            if(item.title.empty())continue;
-                            std::wstring appName,aumid;
-                            try{if(auto app=n.AppInfo()){aumid=std::wstring(app.AppUserModelId());
-                                std::wstring key=aumid;
-                                if(logos.size()>48)logos.clear();auto pair=logos.try_emplace(key);
-                                if(pair.second)pair.first->second=noticeLogo(app);item.logo=pair.first->second;
-                                auto display=app.DisplayInfo();if(display)appName=std::wstring(display.DisplayName());
-                                if(item.body.empty())item.body=text::sanitize(appName);}}catch(...){}
-                            // The listener exposes the notification's own text and owning app,
-                            // never its launch arguments or action buttons. Resolve the safe
-                            // target here, once, while that notification's data is in hand.
-                            item.action=notices::resolve(item.title,item.body,appName,aumid);
-                            fresh.push_back(std::move(item));
-                        }
-                        seen=std::move(current);
-                        if(!fresh.empty()){{std::lock_guard lock(dataLock);for(auto& item:fresh)windowsNotices.push_back(std::move(item));}
-                            PostMessageW(w,content::Changed,0,0);}
-                    }catch(...){}
-                    std::unique_lock lock(dataLock);
-                    noticeSignal.wait_for(lock,std::chrono::seconds(hooked?15:2),[]{return endingNotices || noticeDirty;});
-                }
-                if(hooked)listener.NotificationChanged(token);
-            }catch(winrt::hresult_error const& e){wchar_t reason[48];swprintf_s(reason,L"Windows error 0x%08X",unsigned(e.code()));status(reason);}
-            noticeBusy=false;winrt::uninit_apartment();
-        });
-    }catch(winrt::hresult_error const& e){wchar_t reason[48];swprintf_s(reason,L"Windows error 0x%08X",unsigned(e.code()));status(reason);noticeBusy=false;}
-}
-std::vector<SystemNotice> takeNotices(){std::lock_guard lock(dataLock);return std::exchange(windowsNotices,{});}
+std::vector<toasts::App> toastApps(){return toasts::apps();}
+void setToastFilter(bool silence,const std::set<std::wstring>& allowed){toasts::setFilter(silence,allowed);}
 void enumerateAudio(){
     audio.speakers.clear();audio.mics.clear();captureDevices.clear();
     for(UINT i=0;i<waveOutGetNumDevs();++i){WAVEOUTCAPSW caps{};waveOutGetDevCapsW(i,&caps,sizeof(caps));audio.speakers.push_back(caps.szPname);}
@@ -311,6 +221,6 @@ void cameraCheck(HWND w){
 void clearCamera(){std::lock_guard lock(dataLock);++camGeneration;photo.reset();camMessage.clear();}
 std::shared_ptr<Gdiplus::Bitmap> cameraImage(){std::lock_guard lock(dataLock);return photo;}
 std::wstring cameraStatus(){std::lock_guard lock(dataLock);return camMessage;}
-void stop(){{std::lock_guard lock(dataLock);endingNotices=true;}noticeSignal.notify_all();if(sensorWorker.joinable())sensorWorker.join();if(weatherWorker.joinable())weatherWorker.join();if(camWorker.joinable())camWorker.join();if(noticeWorker.joinable())noticeWorker.join();photo.reset();captureDevices.clear();releaseTone();idleStats();}
+void stop(){toasts::stop();if(sensorWorker.joinable())sensorWorker.join();if(weatherWorker.joinable())weatherWorker.join();if(camWorker.joinable())camWorker.join();photo.reset();captureDevices.clear();releaseTone();idleStats();}
 }
 

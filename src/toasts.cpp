@@ -1,0 +1,407 @@
+#include "toasts.h"
+#include "content.h"
+#include "text.h"
+
+#include <shlobj.h>
+#include <shellapi.h>
+#include <winrt/Windows.UI.Notifications.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <map>
+#include <mutex>
+#include <thread>
+#include <utility>
+
+// winsqlite3.dll is present on supported Windows 10/11 systems. Keeping the
+// exports dynamic avoids a link-time sqlite3 dependency and lets the app report
+// an honest unavailable state on a stripped OS image.
+struct sqlite3;
+struct sqlite3_stmt;
+typedef long long sqlite3_int64;
+typedef int (*SqlOpen16)(const void*, sqlite3**);
+typedef int (*SqlBusy)(sqlite3*, int);
+typedef int (*SqlPrepare)(sqlite3*, const char*, int, sqlite3_stmt**, const char**);
+typedef int (*SqlBindInt64)(sqlite3_stmt*, int, sqlite3_int64);
+typedef int (*SqlStep)(sqlite3_stmt*);
+typedef sqlite3_int64 (*SqlColumnInt64)(sqlite3_stmt*, int);
+typedef const unsigned char* (*SqlColumnText)(sqlite3_stmt*, int);
+typedef const void* (*SqlColumnBlob)(sqlite3_stmt*, int);
+typedef int (*SqlColumnBytes)(sqlite3_stmt*, int);
+typedef int (*SqlFinalize)(sqlite3_stmt*);
+typedef int (*SqlClose)(sqlite3*);
+typedef const char* (*SqlErrmsg)(sqlite3*);
+
+namespace toasts {
+namespace {
+    using namespace winrt::Windows::UI::Notifications;
+
+    struct Sqlite {
+        HMODULE module{};
+        SqlOpen16 open{};
+        SqlBusy busy{};
+        SqlPrepare prepare{};
+        SqlBindInt64 bindInt64{};
+        SqlStep step{};
+        SqlColumnInt64 columnInt64{};
+        SqlColumnText columnText{};
+        SqlColumnBlob columnBlob{};
+        SqlColumnBytes columnBytes{};
+        SqlFinalize finalize{};
+        SqlClose close{};
+        SqlErrmsg errmsg{};
+        sqlite3* db{};
+
+        bool load() {
+            module = LoadLibraryW(L"winsqlite3.dll");
+            if (!module) return false;
+            open = reinterpret_cast<SqlOpen16>(GetProcAddress(module, "sqlite3_open16"));
+            busy = reinterpret_cast<SqlBusy>(GetProcAddress(module, "sqlite3_busy_timeout"));
+            prepare = reinterpret_cast<SqlPrepare>(GetProcAddress(module, "sqlite3_prepare_v2"));
+            bindInt64 = reinterpret_cast<SqlBindInt64>(GetProcAddress(module, "sqlite3_bind_int64"));
+            step = reinterpret_cast<SqlStep>(GetProcAddress(module, "sqlite3_step"));
+            columnInt64 = reinterpret_cast<SqlColumnInt64>(GetProcAddress(module, "sqlite3_column_int64"));
+            columnText = reinterpret_cast<SqlColumnText>(GetProcAddress(module, "sqlite3_column_text"));
+            columnBlob = reinterpret_cast<SqlColumnBlob>(GetProcAddress(module, "sqlite3_column_blob"));
+            columnBytes = reinterpret_cast<SqlColumnBytes>(GetProcAddress(module, "sqlite3_column_bytes"));
+            finalize = reinterpret_cast<SqlFinalize>(GetProcAddress(module, "sqlite3_finalize"));
+            close = reinterpret_cast<SqlClose>(GetProcAddress(module, "sqlite3_close"));
+            errmsg = reinterpret_cast<SqlErrmsg>(GetProcAddress(module, "sqlite3_errmsg"));
+            return open && busy && prepare && bindInt64 && step && columnInt64 && columnText &&
+                   columnBlob && columnBytes && finalize && close && errmsg;
+        }
+        bool connect(const std::wstring& path) {
+            disconnect();
+            if (open(path.c_str(), &db) != 0) {
+                if (db) { close(db); db = nullptr; }
+                return false;
+            }
+            busy(db, 250);
+            return true;
+        }
+        void disconnect() {
+            if (db) { close(db); db = nullptr; }
+        }
+        ~Sqlite() {
+            disconnect();
+            if (module) FreeLibrary(module);
+        }
+    };
+
+    std::mutex lock;
+    std::condition_variable signal;
+    std::thread worker;
+    std::atomic<bool> ending{false};
+    HWND receiver{};
+    std::wstring state = L"Starting";
+    std::wstring filterState = L"Off";
+    std::vector<Event> pending;
+    std::map<std::wstring, App> known;
+    std::set<std::wstring> allowedIds;
+    bool silence{};
+    std::wstring lastSuppress;
+    sqlite3_int64 lastOrder{};
+
+    void setState(const std::wstring& value) {
+        { std::lock_guard guard(lock); state = value; }
+        if (receiver) PostMessageW(receiver, content::Changed, 0, 0);
+    }
+
+    std::wstring widen(const unsigned char* text) {
+        if (!text) return {};
+        int count = MultiByteToWideChar(CP_UTF8, 0, reinterpret_cast<const char*>(text), -1, nullptr, 0);
+        if (count <= 1) return {};
+        std::wstring value(count - 1, 0);
+        MultiByteToWideChar(CP_UTF8, 0, reinterpret_cast<const char*>(text), -1, value.data(), count);
+        return value;
+    }
+
+    std::wstring trim(std::wstring value) {
+        auto whitespace = [](wchar_t c) { return c == L' ' || c == L'\t' || c == L'\r' || c == L'\n'; };
+        while (!value.empty() && whitespace(value.front())) value.erase(value.begin());
+        while (!value.empty() && whitespace(value.back())) value.pop_back();
+        return value;
+    }
+
+    std::wstring decode(std::wstring value) {
+        struct Entity { const wchar_t* name; wchar_t value; };
+        const Entity entities[] = {
+            {L"&amp;", L'&'}, {L"&lt;", L'<'}, {L"&gt;", L'>'},
+            {L"&quot;", L'"'}, {L"&apos;", L'\''}, {L"&#39;", L'\''}
+        };
+        for (const auto& entity : entities) {
+            size_t at = 0;
+            while ((at = value.find(entity.name, at)) != std::wstring::npos) {
+                value.replace(at, wcslen(entity.name), 1, entity.value);
+                ++at;
+            }
+        }
+        return value;
+    }
+
+    std::wstring stripTags(const std::wstring& value) {
+        std::wstring result;
+        bool inside = false;
+        for (wchar_t c : value) {
+            if (c == L'<') { inside = true; continue; }
+            if (c == L'>') { inside = false; continue; }
+            if (!inside) result.push_back(c);
+        }
+        return result;
+    }
+
+    QUERY_USER_NOTIFICATION_STATE notificationState() {
+        QUERY_USER_NOTIFICATION_STATE value{};
+        if (FAILED(SHQueryUserNotificationState(&value))) return QUNS_NOT_PRESENT;
+        return value;
+    }
+    bool acceptsNotifications() { return notificationState() == QUNS_ACCEPTS_NOTIFICATIONS; }
+    const wchar_t* osLabel(QUERY_USER_NOTIFICATION_STATE value) {
+        switch(value) {
+        case QUNS_ACCEPTS_NOTIFICATIONS: return L"";
+        case QUNS_QUIET_TIME: return L"Windows Do Not Disturb is on";
+        case QUNS_BUSY: return L"a full-screen app is hiding banners";
+        case QUNS_RUNNING_D3D_FULL_SCREEN: return L"a full-screen game is hiding banners";
+        case QUNS_PRESENTATION_MODE: return L"presentation mode is hiding banners";
+        case QUNS_NOT_PRESENT: return L"the screen is locked";
+        default: return L"Windows is hiding banners";
+        }
+    }
+    void refreshFilter() {
+        auto os = notificationState();
+        if (!silence) filterState = os == QUNS_ACCEPTS_NOTIFICATIONS ? L"Off" : std::wstring(L"Off · ") + osLabel(os);
+        else if (os != QUNS_ACCEPTS_NOTIFICATIONS) filterState = std::wstring(L"On · ") + osLabel(os);
+        else filterState = lastSuppress.empty() ? L"On" : L"On · " + lastSuppress;
+    }
+
+    bool removeToast(const std::wstring& tag, const std::wstring& group, const std::wstring& appId) {
+        try {
+            ToastNotificationManager::History().Remove(winrt::hstring(tag), winrt::hstring(group), winrt::hstring(appId));
+            return true;
+        } catch (...) {
+            return false;
+        }
+    }
+
+    bool oneInt(Sqlite& sql, const char* query, sqlite3_int64& value) {
+        sqlite3_stmt* statement{};
+        if (sql.prepare(sql.db, query, -1, &statement, nullptr) != 0) return false;
+        bool ok = sql.step(statement) == 100;
+        if (ok) value = sql.columnInt64(statement, 0);
+        sql.finalize(statement);
+        return ok;
+    }
+
+    void loadApps(Sqlite& sql) {
+        sqlite3_stmt* statement{};
+        if (sql.prepare(sql.db, "SELECT DISTINCT PrimaryId FROM NotificationHandler WHERE PrimaryId IS NOT NULL",
+                -1, &statement, nullptr) != 0) return;
+        while (sql.step(statement) == 100) {
+            auto id = widen(sql.columnText(statement, 0));
+            if (!id.empty()) known[id] = App{id, appLabel(id)};
+        }
+        sql.finalize(statement);
+    }
+}
+
+std::wstring appLabel(const std::wstring& aumid) {
+    auto id = aumid;
+    if (auto bang = id.find(L'!'); bang != std::wstring::npos) id.resize(bang);
+    if (id.empty()) return L"Unknown app";
+    if (id.size() > 42) id = id.substr(0, 39) + L"...";
+    return id;
+}
+
+bool shouldSuppress(bool silenceWindows, bool appAllowed, bool osAccepts) {
+    return silenceWindows && !appAllowed && osAccepts;
+}
+
+bool parsePayload(const std::string& utf8, std::wstring& title, std::wstring& body) {
+    title.clear();
+    body.clear();
+    if (utf8.empty()) return false;
+    int count = MultiByteToWideChar(CP_UTF8, 0, utf8.data(), int(utf8.size()), nullptr, 0);
+    if (count <= 0) return false;
+    std::wstring xml(count, 0);
+    MultiByteToWideChar(CP_UTF8, 0, utf8.data(), int(utf8.size()), xml.data(), count);
+    size_t at = 0;
+    while ((at = xml.find(L"<text", at)) != std::wstring::npos) {
+        auto open = xml.find(L'>', at);
+        if (open == std::wstring::npos) break;
+        auto close = xml.find(L"</text>", open + 1);
+        if (close == std::wstring::npos) break;
+        auto value = decode(stripTags(xml.substr(open + 1, close - open - 1)));
+        value = trim(value);
+        if (!value.empty()) {
+            if (title.empty()) title = std::move(value);
+            else {
+                if (!body.empty()) body += L" ";
+                body += std::move(value);
+            }
+        }
+        at = close + 7;
+    }
+    title = text::sanitize(title);
+    body = text::sanitize(body);
+    return !title.empty();
+}
+
+void setFilter(bool silenceWindows, const std::set<std::wstring>& allowedApps) {
+    std::lock_guard guard(lock);
+    silence = silenceWindows;
+    allowedIds = allowedApps;
+    refreshFilter();
+}
+
+std::wstring status() {
+    std::lock_guard guard(lock);
+    return state;
+}
+
+std::wstring suppressionStatus() {
+    std::lock_guard guard(lock);
+    return filterState;
+}
+
+std::vector<Event> take() {
+    std::lock_guard guard(lock);
+    return std::exchange(pending, {});
+}
+
+std::vector<App> apps() {
+    std::lock_guard guard(lock);
+    std::vector<App> result;
+    for (const auto& entry : known) result.push_back(entry.second);
+    std::sort(result.begin(), result.end(), [](const App& a, const App& b) { return a.label < b.label; });
+    return result;
+}
+
+void start(HWND target) {
+    {
+        std::lock_guard guard(lock);
+        if (worker.joinable()) return;
+        receiver = target;
+        ending = false;
+    }
+    worker = std::thread([] {
+        winrt::init_apartment();
+        Sqlite sql;
+        if (!sql.load()) {
+            setState(L"Notification database unavailable");
+            winrt::uninit_apartment();
+            return;
+        }
+        wchar_t* local{};
+        if (FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &local))) {
+            setState(L"Notification database unavailable");
+            winrt::uninit_apartment();
+            return;
+        }
+        auto path = std::wstring(local) + L"\\Microsoft\\Windows\\Notifications\\wpndatabase.db";
+        CoTaskMemFree(local);
+        bool initialized = false;
+        while (!ending) {
+            if (!sql.db) {
+                if (!sql.connect(path)) {
+                    setState(L"Notification database unavailable");
+                    std::unique_lock wait(lock);
+                    signal.wait_for(wait, std::chrono::seconds(2), [] { return ending.load(); });
+                    continue;
+                }
+                loadApps(sql);
+                oneInt(sql, "SELECT COALESCE(MAX([Order]),0) FROM Notification", lastOrder);
+                initialized = true;
+            }
+            if (!initialized) continue;
+            {
+                std::lock_guard read(lock);
+                refreshFilter();
+            }
+            sqlite3_stmt* statement{};
+            if (sql.prepare(sql.db,
+                    "SELECT n.[Order], n.Tag, n.[Group], n.ArrivalTime, n.Payload, h.PrimaryId "
+                    "FROM Notification n LEFT JOIN NotificationHandler h ON h.RecordId=n.HandlerId "
+                    "WHERE n.[Order] > ? AND n.Type='toast' ORDER BY n.[Order] ASC",
+                    -1, &statement, nullptr) != 0) {
+                setState(L"Notification database unavailable");
+                sql.disconnect();
+                initialized = false;
+                continue;
+            }
+            sql.bindInt64(statement, 1, lastOrder);
+            while (!ending && sql.step(statement) == 100) {
+                auto order = sql.columnInt64(statement, 0);
+                auto tag = widen(sql.columnText(statement, 1));
+                auto group = widen(sql.columnText(statement, 2));
+                auto arrival = sql.columnInt64(statement, 3);
+                const auto* payload = static_cast<const char*>(sql.columnBlob(statement, 4));
+                auto payloadBytes = sql.columnBytes(statement, 4);
+                auto appId = widen(sql.columnText(statement, 5));
+                lastOrder = std::max(lastOrder, order);
+                if (!payload || payloadBytes <= 0) continue;
+                std::string xml(payload, payload + payloadBytes);
+                std::wstring title, body;
+                if (!parsePayload(xml, title, body)) continue;
+                Event event;
+                event.title = std::move(title);
+                event.body = std::move(body);
+                event.appId = appId;
+                event.appName = appLabel(appId);
+                event.tag = tag;
+                event.group = group;
+                event.arrival = ULONGLONG(arrival / 10000 - 11644473600000ull);
+                bool allowed = false;
+                bool silenceNow = false;
+                {
+                    std::lock_guard read(lock);
+                    known[appId] = App{appId, event.appName};
+                    allowed = allowedIds.count(appId) != 0;
+                    silenceNow = silence;
+                }
+                if (shouldSuppress(silenceNow, allowed, acceptsNotifications())) {
+                    auto started = GetTickCount64();
+                    bool removed = removeToast(tag, group, appId);
+                    auto elapsed = GetTickCount64() - started;
+                    auto age = event.arrival ? GetTickCount64() - event.arrival : 0;
+                    std::lock_guard write(lock);
+                    if (removed) {
+                        lastSuppress = L"dismissed " + std::to_wstring(age) + L" ms after arrival (" +
+                                       std::to_wstring(elapsed) + L" ms in the API)";
+                        refreshFilter();
+                    } else {
+                        filterState = L"On · dismissal was refused";
+                    }
+                }
+                {
+                    std::lock_guard write(lock);
+                    pending.push_back(std::move(event));
+                }
+                if (receiver) PostMessageW(receiver, content::Changed, 0, 0);
+            }
+            sql.finalize(statement);
+            if (!ending) {
+                auto os = notificationState();
+                std::lock_guard read(lock);
+                if (os == QUNS_ACCEPTS_NOTIFICATIONS) state = L"Connected";
+                else state = std::wstring(L"Connected · ") + osLabel(os);
+            }
+            std::unique_lock wait(lock);
+            signal.wait_for(wait, std::chrono::milliseconds(250), [] { return ending.load(); });
+        }
+        sql.disconnect();
+        winrt::uninit_apartment();
+        setState(L"Stopped");
+    });
+}
+
+void stop() {
+    {
+        std::lock_guard guard(lock);
+        ending = true;
+    }
+    signal.notify_all();
+    if (worker.joinable()) worker.join();
+}
+}

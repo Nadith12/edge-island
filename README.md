@@ -12,25 +12,25 @@ Edge Island is a Windows shell replacement that turns the taskbar into a rounded
 
 ## Install
 
-1. Download **`EdgeIsland-1.3.3-win64.zip`** from the release.
+1. Download **`EdgeIsland-1.3.4-win64.zip`** from the release.
 2. Extract **`EdgeIslandSetup.exe`** anywhere and run it.
 3. Edge Island opens on the taskbar. That is the whole install.
 
-The zip contains only the setup executable. Setup carries the app, the notification helper and all artwork inside itself. It installs for the current Windows account under **`%LOCALAPPDATA%\Programs\Edge Island`**, creates an **Edge Island** shortcut on the desktop, and starts the app.
+The zip contains only the setup executable. Setup carries the app and all artwork inside itself. It installs for the current Windows account under **`%LOCALAPPDATA%\Programs\Edge Island`**, creates an **Edge Island** shortcut on the desktop, and starts the app.
 
-There is **no administrator prompt**, no Visual C++ redistributable to download, no PATH change and no manual DLL copy. The executable is linked against the static C++ runtime (`/MT`); its imports are Windows system DLLs only.
+There is **no administrator prompt**, no notification identity package, no Visual C++ redistributable to download, no PATH change and no manual DLL copy. The executable is linked against the static C++ runtime (`/MT`); its imports are Windows system DLLs only.
 
 Windows may show **“Windows protected your PC”** because this community build is not signed by a commercial certificate authority. Choose **More info → Run anyway**, or use the **Unblock** checkbox in the file's Properties before running it.
 
 ### Upgrade
 
-Download the newer release, run its **`EdgeIslandSetup.exe`**, and let it replace the installed copy. Setup stops the running copy, stages the complete new installation next to it, swaps it into place, and starts the new version. Settings live in **`%LOCALAPPDATA%\EdgeIsland\settings.ini`** and survive upgrades.
+Download the newer release, run its **`EdgeIslandSetup.exe`**, and let it replace the installed copy. Setup stops the running copy, stages the complete new installation next to it, swaps it into place, removes any legacy notification identity from 1.3.3 or earlier, and starts the new version. Settings live in **`%LOCALAPPDATA%\EdgeIsland\settings.ini`** and survive upgrades.
 
 ### Uninstall
 
-Run **`EdgeIslandSetup.exe --uninstall`** (the same setup executable). It stops Edge Island, removes any registered Edge Island notification identity, removes the desktop shortcut, removes the per-user startup entry and deletes the installed folder. It does not need administrator rights. This removes the app and its registration, but leaves saved settings in **`%LOCALAPPDATA%\EdgeIsland`**; delete that folder if you also want to erase settings.
+Run **`EdgeIslandSetup.exe --uninstall`** (the same setup executable). It stops Edge Island, removes any legacy Edge Island notification identity, removes the desktop shortcut, removes the per-user startup entry and deletes the installed folder. It does not need administrator rights. It leaves saved settings in **`%LOCALAPPDATA%\EdgeIsland`**; delete that folder if you also want to erase settings.
 
-If the setup executable is already gone, re-download it and run `--uninstall` if a notification identity may have been registered; deleting the install folder by hand does not remove that registration. If you never enabled notification access, turn off **Start at sign-in**, delete the **Edge Island** desktop shortcut, and delete **`%LOCALAPPDATA%\Programs\Edge Island`**. Delete **`%LOCALAPPDATA%\EdgeIsland`** too if you also want to erase saved settings and clipboard/shelf history.
+If the setup executable is already gone, re-download it and run `--uninstall`; deleting the install folder by hand does not remove an old 1.3.3 identity. Otherwise turn off **Start at sign-in**, delete the **Edge Island** desktop shortcut, and delete **`%LOCALAPPDATA%\Programs\Edge Island`**. Delete **`%LOCALAPPDATA%\EdgeIsland`** too if you also want to erase saved settings and clipboard/shelf history.
 
 ## Optional features
 
@@ -38,24 +38,41 @@ Open **Island settings** from the island's gear button, the dock's right-click m
 
 | Feature | Where to turn it on | What it does |
 | --- | --- | --- |
-| Island opens on hover | **Island settings → Open island on hover** (on by default) | Opens the top island when the pointer reaches the top centre. Turn it off if you only want the click/touch gesture. |
+| Island opens on hover | **Island settings → Top-center hover** (on by default) | Opens the top island when the pointer reaches the top centre. Turn it off if you only want the click/touch gesture. |
 | Island on all displays | **Island settings → Top island on all displays** | Gives every display its own independently opening island. Off by default. |
 | Per-display brightness | **Controls** tab → brightness slider | Changes the display that owns the open island, the settings panel or the quick-controls panel. |
 | Replace the Windows taskbar | **Island settings → Replace Windows taskbar** (on by default) | Hides the Windows taskbar and draws Edge Island's dock on every display. The helper restores the Windows taskbar if Edge Island closes or crashes. |
 | Start at sign-in | **Island settings → Start at sign-in** | Adds or removes the current user's startup entry. |
 | 24-hour clock | **Island settings → 24-hour clock** | Switches the dock clock and date. |
-| Dock magnification | **Island settings → Magnify taskbar icons** | Magnifies dock icons around the pointer. |
+| Dock magnification | **Island settings → Magnify dock icons** | Magnifies dock icons around the pointer. |
+| No Windows toast popups | **Island settings → Don't show Windows toasts** (off by default) | Edge Island reads the toast, then removes it from Windows' history with the documented `History.Remove` call. The notification still appears in Edge Island's Notices card; use **Allowed apps → Choose** to let a chosen app keep its own banner. This is a post-hoc dismissal, not a pre-display filter. |
 
-### Notification access, plainly
+### Notifications, plainly
 
-**Windows notification-listener access is not available in this unsigned release.** Windows grants that access only to an app with a trusted package identity. Setup creates a per-user sparse identity package and signs it with a locally generated certificate. A clean Windows account does not trust that certificate's root, and adding a root certificate requires administrator rights, so Setup does not change the machine trust store. Windows therefore refuses the identity with error `0x800B0109`; Setup records that reason in **`%LOCALAPPDATA%\Programs\Edge Island\notification-access.txt`** and continues. **Edge Island still installs, runs and draws its island and dock**; the Notices tab keeps showing island activity, but Windows toasts are not read. A future build signed by a certificate chain Windows already trusts can enable the listener without this limitation.
+**Edge Island no longer asks for a package identity, and notification reading needs no administrator rights.** On a normal per-user install, Windows exposes no documented notification-read API to an unpackaged application, and the old `UserNotificationListener` route still returns `0x800B0109` without a trusted package identity. This release reads the current user's toast store (`%LOCALAPPDATA%\Microsoft\Windows\Notifications\wpndatabase.db`) through Windows' own `winsqlite3.dll`, converts each new toast's payload into the Notices card, and never requests notification access.
 
-Windows never exposes a notification's inline buttons or reply arguments through the listener API. Edge Island does not invent those; use the source app or Windows' own Notification Center for them.
+That database is an internal Windows schema, not a public compatibility contract. It is working and verified on this Windows build (Windows 11, `winsqlite3.dll` 3.53.4), but a future Windows update could change the schema. If the database or library is unavailable, the Notices card says **Notification database unavailable** instead of silently pretending to work. A future trusted signed build could use the public listener again.
+
+Windows never exposes a notification's inline buttons or reply arguments through the toast store either. Edge Island resolves a safe launch target from the text (URL, existing file/folder, or the owning app's AUMID) and does not invent buttons.
+
+### Suppressing Windows' own toast banners
+
+The setting **Don't show Windows toasts** is off by default. When it is on, Edge Island still reads every new toast first, so nothing is lost from the Notices card. For each new toast whose app is not in the allow list, it calls the documented WinRT method:
+
+```text
+Windows.UI.Notifications.ToastNotificationManager.History.Remove(tag, group, appId)
+```
+
+This is a **post-hoc dismissal**, not a pre-display filter. Windows 10/11 does not expose a documented per-app "do not draw this toast but still deliver it" API to unpackaged apps. A toast can therefore be visible briefly before Edge Island's database poll notices it; polling is every 250 ms, and the removal call itself is measured and shown in the panel status as **On · dismissed N ms after arrival (M ms in the API)**. In testing, `History.Remove` deleted the matching `Notification` row from the toast database. The call removes the notification from Windows' history; it does not prevent the banner from having been drawn, so a short flash is possible. An app with no tag or group cannot be targeted by `History.Remove`; Edge Island reports **On · dismissal was refused** rather than claiming success.
+
+The settings panel reads **`SHQueryUserNotificationState`** every poll and states when Windows itself is hiding banners: **Windows Do Not Disturb is on**, **the screen is locked**, **a full-screen app is hiding banners**, or **presentation mode is hiding banners**. In those states Edge Island does not claim to have suppressed anything and does not fight the OS.
+
+The allow list stores exact AUMIDs under `[Notifications]` in `settings.ini`; it is not a prefix match. The **Allowed apps** menu lists apps that have actually produced a notification on this account.
 
 ## Permissions
 
 - **No administrator rights** are needed to install, upgrade, run or uninstall Edge Island.
-- **Notification listener access** is not available in this unsigned release; see **Notification access, plainly** above.
+- **Notifications** are read from the current user's own toast database, not through a package identity or notification-listener permission. No root certificate or trusted package is installed.
 - **Camera and microphone** are used only when you choose **Check camera**, **Test speaker** or the microphone meter.
 - **Network access** is used for the optional weather widget (Open-Meteo) and for album artwork supplied by the active media session.
 - **Screen capture and recording** read the selected display and system audio locally. Files are written only to your chosen Screenshots and Capture folders.
@@ -64,11 +81,11 @@ Windows never exposes a notification's inline buttons or reply arguments through
 
 | File | Contents |
 | --- | --- |
-| `EdgeIsland-1.3.3-win64.zip` | **`EdgeIslandSetup.exe`** only. This is the complete per-user installer. |
-| `EdgeIsland-1.3.3-source.zip` | Source, package assets, build scripts and this README. |
+| `EdgeIsland-1.3.4-win64.zip` | **`EdgeIslandSetup.exe`** only. This is the complete per-user installer. |
+| `EdgeIsland-1.3.4-source.zip` | Source, tests, package assets, build scripts and this README. |
 | `SHA256SUMS.txt` | SHA-256 of both release archives. |
 
-The app reports its version in **Island settings** (next to the title) and in the tray icon tooltip: **Edge Island 1.3.3**. Setup reports **1.3.3** in its file properties.
+The app reports its version in **Island settings** (next to the title) and in the tray icon tooltip: **Edge Island 1.3.4**. Setup reports **1.3.4** in its file properties.
 
 ## Build from source
 
@@ -76,7 +93,7 @@ Requirements:
 
 - Windows 10 2004 or later, x64.
 - Visual Studio 2022 (or newer) with the **Desktop development with C++** workload.
-- A Windows 10/11 SDK, including **MakeAppx.exe** and **SignTool.exe** (installed with the SDK).
+- A Windows 10/11 SDK.
 - PowerShell 5.1 or later.
 
 From a source checkout:
@@ -85,7 +102,7 @@ From a source checkout:
 build.cmd
 ```
 
-This produces **`bin\EdgeIsland.exe`** and **`bin\NotificationAccess.exe`**. The app is compiled with **`/MT`**, so it has no Visual C++ redistributable dependency.
+This produces **`bin\EdgeIsland.exe`**. The app is compiled with **`/MT`**, so it has no Visual C++ redistributable dependency. It also builds **`bin\NotificationAccess.exe`**, which is retained only for the local full-MSIX experiment in `package.cmd`; the distributed setup does not install it.
 
 Then build the one-step installer:
 
@@ -93,7 +110,7 @@ Then build the one-step installer:
 powershell -NoProfile -ExecutionPolicy Bypass -File desktop-setup.ps1
 ```
 
-This packs the sparse identity package, signs it with a locally generated code-signing certificate, and embeds the app, helper, artwork and identity package into **`bin\EdgeIslandSetup.exe`**. The certificate's private key remains in the build folder and is not part of the release.
+This embeds the app and artwork into **`bin\EdgeIslandSetup.exe`**. It does not create, sign or install an identity package.
 
 To build the release archives and `SHA256SUMS.txt` from the finished binaries:
 
@@ -103,7 +120,26 @@ powershell -NoProfile -ExecutionPolicy Bypass -File release.ps1
 
 `release.ps1` builds the app and installer first, so the hashes always describe the files that are actually shipped.
 
-The source archive excludes build output, `.obj` files, logs, `release/` and the private signing key. The full MSIX packaging path in **`package.cmd`** is for local testing only; the distributed installer uses the signed sparse identity package described above.
+The source archive includes `tests/`, including the harness. The full MSIX packaging path in **`package.cmd`** is for local testing only; the distributed installer is the plain per-user setup.
+
+### Tests
+
+The harness includes the production `main.cpp`, so its settings and layout checks run against the real code. It has **221 checks** (the 189 checks that existed in 1.3.3 plus 32 new notification/suppression assertions):
+
+```bat
+tests\build_harness.cmd
+work\island_harness8.exe
+```
+
+It reports **221 checks passed, 0 failed** on this machine. The harness covers:
+
+- notification delivery while suppression is active (payload retention),
+- per-app allow-list decisions and exact AUMID matching,
+- the master toggle's default, persistence, and reload behavior,
+- the OS-refuses case (Windows hiding banners or locking the screen),
+- payload parsing, app labels, settings label fit, and status honesty.
+
+The source archive ships `tests/island_harness.cpp` and `tests/build_harness.cmd`; the binary is not shipped.
 
 ## Troubleshooting
 
@@ -115,7 +151,9 @@ The source archive excludes build output, `.obj` files, logs, `release/` and the
 
 **The Windows taskbar is missing after Edge Island exits.** Start Edge Island again; its helper restores the Windows taskbar when the app exits normally. If the helper was also killed, sign out and back in, or restart **explorer.exe** from Task Manager.
 
-**No notifications appear in Notices.** This unsigned release cannot enable the Windows notification listener; see **Notification access, plainly** above and **`%LOCALAPPDATA%\Programs\Edge Island\notification-access.txt`**. The rest of Edge Island is unaffected.
+**No notifications appear in Notices.** The panel reports **Notification database unavailable** if `winsqlite3.dll` or `wpndatabase.db` cannot be opened. This would also happen on a future Windows build that changes the internal toast schema; the rest of Edge Island is unaffected. The app does not need notification-listener permission.
+
+**A Windows toast pops even when “Don't show Windows toasts” is on.** That app is in the allow list, or Windows is hiding banners anyway (Do Not Disturb, lock screen, full-screen app), or the toast has no tag/group for `History.Remove`. The panel status names the case. This is a post-hoc dismissal; a brief flash is possible.
 
 **Edge Island does not start on Windows N.** Install the Media Feature Pack. The executable imports the system Media Foundation components (`MFPlat.dll`, `MFReadWrite.dll` and `MF.dll`) and does not bundle a media runtime; Windows loads imports before the app starts.
 
@@ -125,11 +163,12 @@ The source archive excludes build output, `.obj` files, logs, `release/` and the
 
 ## Source layout
 
-- `src/` — the app (`main.cpp`, dock, island, cards, content, clipboard, capture, text and system integration).
-- `package/` — `NotificationAccess.cpp`, the sparse identity manifest and artwork.
-- `build.cmd` — app and notification-helper build.
-- `desktop-setup.ps1` — signed sparse package and one-step setup build.
-- `package.cmd` — full MSIX build for local testing.
+- `src/` — the app (`main.cpp`, dock, island, cards, content, clipboard, capture, text and system integration). `src/toasts.cpp` is the toast database reader and suppression filter.
+- `tests/` — the 221-check harness and its build script.
+- `package/` — legacy `NotificationAccess.cpp`, sparse identity manifest and artwork (not used by the distributed setup).
+- `build.cmd` — app and legacy notification-helper build.
+- `desktop-setup.ps1` — one-step per-user setup build.
+- `package.cmd` — full MSIX build for local testing only.
 - `release.ps1` — app-only and source release archives plus checksums.
 - `docs/` — README screenshots.
 
