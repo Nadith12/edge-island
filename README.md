@@ -11,11 +11,12 @@ Edge Island is a Windows shell replacement that turns the taskbar into a rounded
   build 26300 with the Windows 10 branches simulated. See
   `docs/audit.md` §12 for the exact matrix and the remaining real-10 smoke test.
 - **x64 only.** There is no 32-bit or ARM64 build.
+- **Brave must already be installed** for the Music page. Edge Island never bundles, downloads or silently installs a browser; if Brave is missing, the page shows a **Get Brave** link.
 - Windows **N** editions need the [Media Feature Pack](https://support.microsoft.com/windows/media-feature-pack-for-windows-10-n-editions) before starting Edge Island. The executable imports the Windows Media Foundation libraries (`MFPlat.dll`, `MFReadWrite.dll` and `MF.dll`), which the N editions omit.
 
 ## Install
 
-1. Download **`EdgeIsland-1.4.0-win64.zip`** from the release.
+1. Download **`EdgeIsland-1.5.0-win64.zip`** from the release.
 2. Extract **`EdgeIslandSetup.exe`** anywhere and run it.
 3. Edge Island opens on the taskbar. That is the whole install.
 
@@ -34,6 +35,38 @@ Download the newer release, run its **`EdgeIslandSetup.exe`**, and let it replac
 Run **`EdgeIslandSetup.exe --uninstall`** (the same setup executable). It stops Edge Island, stops and removes the retired standalone music app, removes any legacy Edge Island notification identity, removes the desktop shortcut, removes the per-user startup entry and deletes the installed folder. It does not need administrator rights. It leaves saved settings and the music profile in **`%LOCALAPPDATA%\EdgeIsland`**; delete that folder if you also want to erase settings and the Brave profile.
 
 If the setup executable is already gone, re-download it and run `--uninstall`; deleting the install folder by hand does not remove an old 1.3.3 identity. Otherwise turn off **Start at sign-in**, delete the **Edge Island** desktop shortcut, and delete **`%LOCALAPPDATA%\Programs\Edge Island`**. Delete **`%LOCALAPPDATA%\EdgeIsland`** too if you also want to erase saved settings, the Brave music profile and the cached playlist list. Clipboard and shelf contents are session-only and are gone when Edge Island exits.
+
+## First run: a short tour
+
+1. Run **`EdgeIslandSetup.exe`**. The dock appears at the bottom and the quiet
+   island strip appears at the top centre. No administrator prompt is needed.
+2. Move the pointer to the top centre (or click the quiet strip) to open the
+   island. The icon row switches between Music, system media, notices, files,
+   clipboard, widgets, quick controls, capture, camera/audio checks and settings.
+3. The dock's **bell** opens Windows' notification centre (Win+A on Windows 10,
+   Win+N on Windows 11). **Shift-click** it for Edge Island's own Notices.
+   Right-click the bell, clock or tray icon for the small menu containing
+   **Island settings**, **Quick controls**, **Music**, notices and **Exit**.
+4. Open the **Music** page from the island's globe tab, the dock cover tile or
+   the bell/clock **Music** row. On first use, choose **Sign in to YouTube Music**;
+   the Brave panel opens so you can type your own credentials. YouTube and
+   YouTube Music are separate origins: sign in to each one you want to use,
+   then close the panel and choose **Sync** to read the libraries.
+5. The Brave panel is not drawn during ordinary listening. Open it on demand
+   with the player page's pane button for sign-in, playlist editing or browser
+   work. The window has its own small Edge Island caption strip; use **–** to
+   hide it or **Quit browser** on the page to close the process group.
+6. **Island settings** is on the gear tab, the bell/clock right-click menu and
+   the tray icon. Use it to turn the stock taskbar replacement, hover opening,
+   start at sign-in, 24-hour time, magnification and toast cleanup on or off.
+
+Plan for roughly **600–750 MB** of private memory while a video/player session
+is running. With the pane hidden and audio only, the measured probe was lower
+(415–582 MB); video quality, long sessions and browser activity can use more.
+Settings live in **`%LOCALAPPDATA%\EdgeIsland\settings.ini`**. The Brave
+profile, cached libraries and `music.ini` live in
+**`%LOCALAPPDATA%\EdgeIsland\music`**. Neither is deleted by uninstall unless
+you remove that folder.
 
 ## Optional features
 
@@ -68,7 +101,7 @@ The page is 400 px wide and **376 px tall**, down from 430 px. It fits a 140 px 
 
 A cold row click starts the pane itself, restores the saved `music.ini` volume before pressing the list's own Play header, waits for a track that belongs to the requested `list=`, and hides the pane without a browser step or second click. Chromium does not start a never-shown app window's media pipeline, so the switch first shows that one pane as a 1/255-alpha layered tool window for about a second, then restores normal opacity and hides it; the person sees no browser flash, and the page says **Starting player…** while a slow start is in progress. A failure reports the concrete page error instead of leaving a dead row. The silent probe measured the first `currentTime > 0.5 s` after the row call in final runs at **4.7–4.8 s cold**, **2.9–4.4 s warm** and **4.3–4.8 s after Quit browser** (the latest was 4.8 / 2.9 / 4.8; network timing varies), with the saved volume read back as **37**, one Brave app process, one hidden Brave tool window (the control strip is hidden too) and no change to the Windows endpoint. The layout probe on the 1920×1080 primary measured the island at 752–1168: the panel was **1176,0–1920,1072** beside it; moving the island to x=40 moved the panel to **464,0–1744,1072**; a right-edge island with no room chose **left at 132,0–1412,1072**; and a full-width island chose **below at 320,408–1600,1072**; a manual bottom-edge resize then reached **320,408–1600,1080**, the full work-area bottom. There is one display here, so the laptop-panel case is the same primary and the 31 secondary-display checks are skipped (synthetic placement checks cover a second monitor's coordinates and 150% DPI).
 
-The volume slider sets YouTube's own player volume (never the Windows endpoint or the per-app mixer), reads the value back from the page after each change, and stores it as `Volume` in `music.ini`; a launch restores that saved value before playback. If YouTube refuses a scripted player-volume change, the page drives YouTube Music's own volume slider instead. After a playlist switch the player sends Chromium a memory-pressure hint; a hidden pane also reloads its document at a track end or after a minute paused, never mid-track and never while the Brave pane is visible. The reload keeps the same URL, signed-in profile and list queue, and the measured probe went from **586 MB** to **347 MB** across a reload with a simulated long-session heap. The cold-play probe reported **415–582 MB** private bytes for the pane group after its first track advanced (latest final run 473 MB); the layout probe's Quit path ended at **0 browser processes** before a fresh cold start.
+The volume slider sets YouTube's own player volume (never the Windows endpoint or the per-app mixer), reads the value back from the page after each change, and stores it as `Volume` in `music.ini`; a launch restores that saved value before playback. If YouTube refuses a scripted player-volume change, the page drives YouTube Music's own volume slider instead. After a playlist switch the player sends Chromium a memory-pressure hint; a hidden pane also reloads its document at a track end or after a minute paused, never mid-track and never while the Brave pane is visible. The reload keeps the same URL, signed-in profile and list queue, and the measured probe went from **586 MB** to **347 MB** across a reload with a simulated long-session heap. The cold-play probe reported **415–582 MB** private bytes for the pane group after its first track advanced (latest final run 473 MB); plan for **600–750 MB** while a video/player session is running, because video quality, browser work and long sessions add memory. The layout probe's Quit path ended at **0 browser processes** before a fresh cold start.
 
 The standalone `EdgeIslandMusic.exe` is retired. Setup stops and removes it (and its Start-menu shortcut) on upgrade; `%LOCALAPPDATA%\EdgeIsland\music` (the Brave profile, cached libraries and `music.ini`) is kept.
 
@@ -136,11 +169,11 @@ The allow list stores exact AUMIDs under `[Notifications]` in `settings.ini`; it
 
 | File | Contents |
 | --- | --- |
-| `EdgeIsland-1.4.0-win64.zip` | **`EdgeIslandSetup.exe`** only. This is the complete per-user installer. |
-| `EdgeIsland-1.4.0-source.zip` | Source, tests, package assets, build scripts and this README. |
+| `EdgeIsland-1.5.0-win64.zip` | **`EdgeIslandSetup.exe`** only. This is the complete per-user installer. |
+| `EdgeIsland-1.5.0-source.zip` | Source, tests, package assets, build scripts, LICENSE and this README. |
 | `SHA256SUMS.txt` | SHA-256 of both release archives. |
 
-The app reports its version in **Island settings** (next to the title) and in the tray icon tooltip: **Edge Island 1.4.0**. Setup reports **1.4.0** in its file properties.
+The app reports its version in **Island settings** (next to the title) and in the tray icon tooltip: **Edge Island 1.5.0**. Setup and the app executable report **1.5.0** in their Windows file properties.
 
 ## Build from source
 
@@ -222,6 +255,48 @@ The source archive ships `tests/island_harness.cpp` and `tests/build_harness.cmd
 **The brightness slider says “No control”.** The selected display exposes neither the internal-panel brightness API nor DDC/CI. Check the monitor's own menu for a DDC/CI switch; Edge Island will not redirect the change to another display.
 
 **A recording has no sound.** Recording captures the current default output device. Switch the default output to the device that is actually playing, then record again.
+
+## Known limitations
+
+- **Windows 10 is runtime-gated, not hardware-tested in this release.** The
+  build was verified on Windows 11 build 26300; Windows 10 branches were
+  exercised with the test-only fake-OS harness. A real Windows 10 smoke test
+  is still recommended.
+- **A Windows 10 taskbar moved to the top or side** is hidden, but the Edge
+  Island dock stays at the bottom. The island is always top-centre.
+- **Windows N editions** need the Media Feature Pack before Edge Island can
+  start; Media Foundation is a hard import.
+- **The Brave video pane is not shown during ordinary listening.** It opens on
+  demand for sign-in, playlist editing or browser work. Expect roughly
+  600–750 MB while a video/player session is running; hidden audio-only
+  sessions can be lower.
+- **Ad-free playback is best effort.** It relies on the Brave profile's own
+  ad-block lists. Edge Island does not add a second blocker and cannot
+  guarantee that every ad or sponsor segment is removed.
+- **Notifications** read Windows' internal toast database. A future Windows
+  update can change that schema; a missing database is reported instead of
+  pretending to work. Toast suppression is post-hoc.
+- **Windows 11 does not expose third-party taskbar pinning**, so the app menu
+  does not offer Pin/Unpin.
+- **The release is not commercially code-signed**, so Windows may show
+  **Windows protected your PC** on first run.
+
+## Report a problem
+
+Open an issue at **https://github.com/Nadith12/edge-island/issues**. Include:
+
+- the Edge Island version shown in **Island settings** or the tray tooltip;
+- your Windows edition and build (`winver`);
+- whether Brave is installed and whether the problem happens with the pane
+  hidden or visible;
+- the exact steps, and a screenshot if it is a visual problem.
+
+The setup log, if setup itself failed, is at **`%TEMP%\EdgeIslandSetup.log`**.
+Do not paste account passwords, cookies or access tokens into an issue.
+
+## License
+
+Edge Island is released under the **MIT License**. See [LICENSE](LICENSE).
 
 ## Source layout
 

@@ -1,7 +1,7 @@
 $ErrorActionPreference = 'Stop'
 Set-Location -LiteralPath $PSScriptRoot
 
-$Version = '1.4.0'
+$Version = '1.5.0'
 $Release = Join-Path $PSScriptRoot 'release'
 $AppZip = Join-Path $Release "EdgeIsland-$Version-win64.zip"
 $SourceZip = Join-Path $Release "EdgeIsland-$Version-source.zip"
@@ -14,10 +14,12 @@ if ($dirty) { throw "Commit source changes before building the release`n$dirty" 
 $header = Get-Content 'src/version.h' -Raw
 $manifest = Get-Content 'package/AppxManifest.xml' -Raw
 $packageScript = Get-Content 'package/DesktopSetup.cs' -Raw
+$resourceScript = Get-Content 'src/version.rc' -Raw
 if ($header -notmatch ('EDGE_ISLAND_VERSION L"' + [regex]::Escape($Version) + '"')) { throw "src/version.h does not report $Version" }
 if ($header -notmatch ('EDGE_ISLAND_VERSION_4 L"' + [regex]::Escape($Version) + '\.0"')) { throw "src/version.h does not report $Version.0" }
 if ($manifest -notmatch ('Version="' + [regex]::Escape($Version) + '\.0"')) { throw "AppxManifest.xml does not use $Version.0" }
 if ($packageScript -notmatch ('AssemblyInformationalVersion\("' + [regex]::Escape($Version) + '"\)')) { throw "DesktopSetup.cs does not report $Version" }
+if ($resourceScript -notmatch ('FILEVERSION\s+' + [regex]::Escape(($Version -replace '\.', ',')))) { throw "version.rc does not report $Version" }
 
 # Always build from the current tree. The hashes below are calculated from the
 # archives that contain these exact binaries, not from an earlier build.

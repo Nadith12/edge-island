@@ -1,8 +1,9 @@
-# Edge Island 1.4.0 — product audit
+# Edge Island 1.5.0 — product audit
 
-Audited 2026-12-07 against the tree on top of piece 4 (`f52db98`). This document
-describes the program as it actually is after the piece-5 repairs, not the
-version that existed before them. It is written for a reader who has never seen
+Audited 2026-12-07 against the tree on top of piece 5 (`175065d`), with the
+piece-6 release packaging/version bump included. This document describes the
+program as it actually is after the piece-5 repairs, not the version that
+existed before them. It is written for a reader who has never seen
 the source.
 
 The audit was done on the only available Windows session (real Windows 11,
@@ -265,7 +266,7 @@ attempted, deliberately.
 ## 3. File map
 
 This is every file under `src/` at the time of this audit. Counts are real
-`wc -l` counts, not estimates. Total: **44 files, 15,613 lines**.
+`wc -l` counts, not estimates. Total: **45 files, 15,642 lines**.
 
 | File | Lines | Owns / draws / talks to |
 | --- | ---: | --- |
@@ -312,7 +313,8 @@ This is every file under `src/` at the time of this audit. Counts are real
 | `toasts.h` | 33 | Toast poller start/stop, apps, state and pending events |
 | `trim.cpp` | 194 | Centred trim-recording window, range handles, one-worker Media Foundation trim job and completion/failure status |
 | `trim.h` | 7 | `trim::open` / `close` / `shutdown` contract |
-| `version.h` | 4 | `EDGE_ISLAND_VERSION` string (`1.4.0`) |
+| `version.h` | 4 | `EDGE_ISLAND_VERSION` string (`1.5.0`) |
+| `version.rc` | 29 | Windows file/product version resource (`1.5.0.0`) |
 
 `src/cards.inl` and `src/card-actions.inl` are included by `main.cpp` and compile
 into the same translation unit. The music files are compiled into
