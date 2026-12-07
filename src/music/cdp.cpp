@@ -684,6 +684,33 @@ bool Session::evaluateIn(const std::wstring& sessionId, const std::wstring& expr
     return true;
 }
 
+bool Session::callIn(const std::wstring& sessionId, const std::wstring& method, const std::wstring& params,
+                     std::wstring& error, int timeoutMs) {
+    if (!impl_ || !impl_->alive) {
+        error = L"DevTools is not connected";
+        return false;
+    }
+    Node result;
+    return impl_->callRaw(toUtf8(method), toUtf8(params), sessionId, &result, error, timeoutMs);
+}
+
+std::vector<std::wstring> Session::pageTargets() {
+    std::vector<std::wstring> out;
+    if (!impl_ || !impl_->alive) return out;
+    Node result;
+    std::wstring error;
+    if (!impl_->callRaw("Target.getTargets", "{}", L"", &result, error, 5000)) return out;
+    const Node* list = result.find("targetInfos");
+    if (!list || list->kind != Node::Kind::Array) return out;
+    for (const auto& target : list->items) {
+        const Node* type = target.find("type");
+        if (!type || type->kind != Node::Kind::String || type->text != "page") continue;
+        const Node* url = target.find("url");
+        out.push_back(url && url->kind == Node::Kind::String ? fromUtf8(url->text) : std::wstring());
+    }
+    return out;
+}
+
 bool Session::closeTarget(const std::wstring& targetId) {
     if (!impl_ || !impl_->alive) return false;
     std::string params = "{\"targetId\":" + jsonString(targetId) + "}";

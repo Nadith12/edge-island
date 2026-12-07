@@ -38,7 +38,7 @@ constexpr float ListBottom = ListTop + RowHeight * VisibleRows;
 enum Action : int {
     None = 0,
     PlayPause, NextTrack, PrevTrack, SyncNow, PaneToggle, ShowPane, HidePane, ClosePane, StartPane,
-    OpenBrave, Quit,
+    OpenBrave, SignInYouTube, Quit,
     PlaylistFirst = 100,
     MenuFirst = 1000,
     MenuShowPanel = MenuFirst, MenuPlayPause, MenuNext, MenuPrev, MenuShowPane, MenuHidePane,
@@ -224,6 +224,13 @@ void perform(int action) {
     case MenuClosePane: closePaneNow(); break;
     case StartPane: startPaneNow(true); break;
     case OpenBrave: ShellExecuteW(nullptr, L"open", braveDownloadUrl().c_str(), nullptr, nullptr, SW_SHOWNORMAL); break;
+    case SignInYouTube:
+        // YouTube and YouTube Music keep separate libraries, so the pane can be
+        // signed in to one and not the other. This opens the origin that is
+        // missing in the pane itself, which is where the sign-in has to happen.
+        say(L"Opening YouTube in the pane…");
+        std::thread([]() { runtime::openUrl(L"https://www.youtube.com/", mute_, true); }).detach();
+        break;
     case MenuShowPanel: show(true); break;
     case MenuQuit:
     case Quit:
@@ -320,6 +327,20 @@ void paintPaneCard(paint::Canvas& c) {
     drawPill(c, 340, 246, 64, 28, L"Close", ClosePane, up);
 }
 
+// The YouTube side of the library, when it needs attention. A merged list looks
+// complete either way, so the page's own signed-in marker decides what the
+// panel says: an empty YouTube read is reported as "not signed in here", not as
+// "this account has no YouTube playlists".
+int youtubeAttention(const library::Store& store) {
+    const OriginRead* read = store.read(L"video");
+    if (!store.everSynced || !read) return 0;
+    if (read->marker == L"out") return 1;   // signed out on www.youtube.com
+    if (!read->ok) return 2;                // the page never rendered
+    return 0;
+}
+
+int visibleRows(const library::Store& store) { return VisibleRows - (youtubeAttention(store) ? 1 : 0); }
+
 void paintList(paint::Canvas& c) {
     auto store = library::snapshot();
     c.text(L"Playlists", 20, 302, 160, 22, 12.5f, paint::white, true);
@@ -346,11 +367,28 @@ void paintList(paint::Canvas& c) {
         return;
     }
 
-    scroll_ = std::clamp(scroll_, 0, (std::max)(0, total - VisibleRows));
-    for (int row = 0; row < VisibleRows; ++row) {
+    float top = ListTop;
+    int shown = VisibleRows;
+    const int attention = youtubeAttention(store);
+    if (attention) {
+        const int action = attention == 1 ? SignInYouTube : SyncNow;
+        const std::wstring label = attention == 1 ? L"YouTube is not signed in here"
+                                                  : L"YouTube library could not be read";
+        const std::wstring tag = attention == 1 ? L"Sign in" : L"Retry";
+        if (hover_ == action) c.box(16, top, 392, 32, 12, 0xff232326);
+        c.text(label, 30, top + 5, 250, 22, 11.f, 0xffe0a33a, true);
+        float width = std::min(60.f, text::measure(tag, 10.f) + 6.f);
+        c.text(tag, 400 - width, top + 6, width, 18, 10.f, paint::accent, true);
+        hit(16, top, 392, 32, action);
+        top += RowHeight - 2;
+        shown -= 1;
+    }
+
+    scroll_ = std::clamp(scroll_, 0, (std::max)(0, total - shown));
+    for (int row = 0; row < shown; ++row) {
         const int index = scroll_ + row;
         if (index >= total) break;
-        const float y = ListTop + row * RowHeight;
+        const float y = top + row * RowHeight;
         const auto& playlist = store.lists[index];
         if (hover_ == PlaylistFirst + index) c.box(16, y, 392, 32, 12, 0xff232326);
         c.text(playlist.title, 30, y + 5, 292, 22, 11.5f, paint::white);
@@ -587,6 +625,10 @@ void refresh() {
                                     sizeof(counters)))
             ownBytes_ = counters.PrivateUsage;
     }
+    // A browser can reset its window styles; a taskbar button reappearing later
+    // is exactly what this pane must never do.
+    if (tick_ % 8 == 0) pane.maintain();
+    if (tick_ % 2 == 0) runtime::maintainSession();
     if (tick_ % 2 == 0) track_ = runtime::paneTrack();
     Track current = track_;
     auto store = library::snapshot();
@@ -598,6 +640,8 @@ void refresh() {
                paneProcesses_, int(store.lists.size()), scroll_, int(store.busy), store.status.c_str(),
                runtime::filters().version.c_str(), store.syncedAt.c_str());
     std::wstring next = buffer;
+    if (const OriginRead* video = store.read(L"video")) next += L"|y" + video->marker;
+    else next += L"|y-";
     if (notice_.empty() || GetTickCount64() >= noticeUntil_) next += L"|n";
     else next += L"|" + notice_;
     if (next != signature_) {
@@ -689,7 +733,7 @@ LRESULT CALLBACK panelProc(HWND window, UINT message, WPARAM wparam, LPARAM lpar
     case WM_MOUSEWHEEL: {
         int delta = GET_WHEEL_DELTA_WPARAM(wparam);
         auto store = library::snapshot();
-        int maxScroll = (std::max)(0, int(store.lists.size()) - VisibleRows);
+        int maxScroll = (std::max)(0, int(store.lists.size()) - visibleRows(store));
         scroll_ = std::clamp(scroll_ - (delta > 0 ? 1 : -1), 0, maxScroll);
         InvalidateRect(window_, nullptr, FALSE);
         return 0;

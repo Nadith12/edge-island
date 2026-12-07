@@ -18,6 +18,24 @@ struct Playlist {
     std::wstring id;
     std::wstring origin;   // L"music" (music.youtube.com) or L"video" (www.youtube.com)
     bool both{false};
+    // Measurement runs only: an explicit page to open for this entry.
+    std::wstring url;
+};
+
+// What one library page actually returned. Kept so the panel can say "YouTube
+// is signed out in this pane" instead of showing a list that looks complete:
+// YouTube and YouTube Music each have their own library, so an empty read has
+// to be distinguishable from an account that genuinely has nothing there.
+struct OriginRead {
+    std::wstring origin;   // L"music" or L"video"
+    std::wstring host;     // music.youtube.com or www.youtube.com
+    std::wstring url;      // where the page actually ended up (a redirect is evidence)
+    std::wstring title;
+    std::wstring marker;   // L"in", L"out" or L"unknown" (the page's own LOGGED_IN)
+    std::wstring note;     // one short phrase for the UI
+    int links{};           // a[href*=list=] found on the page
+    int lists{};           // distinct playlists parsed from this origin
+    bool ok{};
 };
 
 struct Track {
@@ -122,6 +140,14 @@ public:
     const std::wstring& profileDir() const { return profile_; }
     const std::wstring& exeVersion() const { return version_; }
     std::wstring error() const { return error_; }
+    // The pane is a surface of the island, not a launched app: no taskbar
+    // button, no Alt+Tab entry, placed under the island and keeping the
+    // island's topmost relationship. adopt() applies the styles once,
+    // maintain() re-applies them if the browser resets them.
+    void adopt();
+    void maintain();
+    bool toolWindow();
+    HWND owner() const;
     unsigned long long privateBytes();
     // Kernel + user time of the whole group, in 100 ns units.
     unsigned long long cpuTime();
@@ -138,6 +164,10 @@ private:
     int port_{};
     bool mute_{};
 };
+
+// The island's own window (class EdgeIsland.Native), largest visible one, or
+// nullptr when the island is not running. Read-only: nothing here edits it.
+HWND islandWindow();
 
 std::mutex& cdpGate();
 
@@ -175,7 +205,12 @@ public:
     bool attach(const std::wstring& targetId, std::wstring& sessionId, std::wstring& error);
     bool evaluateIn(const std::wstring& sessionId, const std::wstring& expression, std::wstring* text,
                     std::wstring& error, int timeoutMs = 15000);
+    // A method sent on one page's session (Page.navigate needs this).
+    bool callIn(const std::wstring& sessionId, const std::wstring& method, const std::wstring& params,
+                std::wstring& error, int timeoutMs = 8000);
     bool closeTarget(const std::wstring& targetId);
+    // Names of the open page targets, so a leak shows up as a growing list.
+    std::vector<std::wstring> pageTargets();
 
     int dialogsDismissed() const;
 
@@ -191,11 +226,18 @@ enum class Transport { Toggle, Next, Previous };
 namespace library {
 struct Store {
     std::vector<Playlist> lists;
+    std::vector<OriginRead> reads;
     std::wstring syncedAt;
     std::wstring status;
     bool busy{};
     bool signedOut{};
     bool everSynced{};
+
+    const OriginRead* read(const std::wstring& origin) const {
+        for (const auto& entry : reads)
+            if (entry.origin == origin) return &entry;
+        return nullptr;
+    }
 };
 
 Store& store();
@@ -228,7 +270,19 @@ int freePort();
 Track paneTrack();
 // Transport drives the pane's own controls, the same ones a click reaches.
 bool transport(Transport command, std::wstring& note);
+// One queue, one navigation at a time: a second click replaces the pending one
+// instead of starting another page load, so clicking through playlists cannot
+// accumulate renderers, windows or history entries.
 void playPlaylistAsync(const Playlist& playlist, bool mute);
+void openPlaylist(const Playlist& playlist, bool mute);
+// Opens an arbitrary page in the pane (used by the YouTube sign-in row).
+void openUrl(const std::wstring& url, bool mute, bool show);
+// Step trace for measurement runs only (EDGEISLAND_MUSIC_TRACE=1).
+void trace(const wchar_t* step);
+// Called from the panel's timer. A page that stops answering DevTools must not
+// hold a click forever: past the deadline the session is dropped and reopened on
+// the next use. Nothing else about playback changes.
+void maintainSession();
 } // namespace runtime
 
 } // namespace music

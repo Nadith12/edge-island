@@ -391,6 +391,241 @@ std::wstring environmentText(const wchar_t* name) {
     return length && length < buffer.size() ? std::wstring(buffer.data(), length) : std::wstring();
 }
 
+// Support tool: attaches to the pane that is already running, on the port the
+// installed app saved, and reads both libraries without launching, navigating
+// or closing anything the listener can see or hear. It records what each origin
+// actually answered: the page it ended up on, whether that page says it is
+// signed in, how many playlist links existed and how many were read. YouTube and
+// YouTube Music keep separate libraries, so this is how "my list looks complete
+// but YouTube's playlists are missing" is settled with evidence.
+int runDiag() {
+    std::wstring path = music::appDataDir() + L"\\diag.txt";
+    if (_wfopen_s(&g_log, path.c_str(), L"w") != 0) return 2;
+    auto& settings = music::runtime::settings();
+    settings = music::loadSettings();
+    music::runtime::install() = music::detectBrave();
+    log(L"diag.brave=%ls", music::runtime::install().version.c_str());
+    log(L"diag.port=%d", settings.debugPort);
+    log(L"diag.profile=%ls", settings.profileDir.c_str());
+
+    music::cdp::Session attached;
+    music::cdp::Session* session = nullptr;
+    std::wstring error;
+    bool started = false;
+    if (attached.open(settings.debugPort, error)) {
+        log(L"diag.attach=the running pane");
+        session = &attached;
+    } else {
+        // Nothing is listening: the panel is closed. Read the same profile by
+        // starting the pane silently for the length of this check, then close
+        // it again, so the diagnosis never leaves a browser behind.
+        log(L"diag.attach=no-pane (%ls)", error.c_str());
+        if (!music::runtime::ensurePane(true, error, false)) {
+            log(L"diag.start=failed %ls", error.c_str());
+            log(L"result=no-pane");
+            fclose(g_log);
+            g_log = nullptr;
+            return 1;
+        }
+        started = true;
+        session = &music::runtime::session();
+    }
+    bool ok = false;
+    {
+        std::lock_guard<std::mutex> gate(music::cdpGate());
+        ok = music::library::syncFromPane(*session, error);
+    }
+    if (started) {
+        std::wstring how;
+        music::runtime::stopPane(&how);
+        log(L"diag.pane_closed=%ls", how.c_str());
+    } else {
+        attached.close();
+    }
+
+    auto store = music::library::snapshot();
+    log(L"diag.sync=%d", ok ? 1 : 0);
+    log(L"diag.status=%ls", store.status.c_str());
+    for (const auto& read : store.reads) {
+        log(L"origin=%ls host=%ls ok=%d marker=%ls links=%d lists=%d", read.origin.c_str(),
+            read.host.c_str(), read.ok ? 1 : 0, read.marker.c_str(), read.links, read.lists);
+        log(L"  url=%ls", read.url.c_str());
+        log(L"  title=%ls", read.title.c_str());
+        log(L"  note=%ls", read.note.c_str());
+    }
+    log(L"diag.lists=%d", int(store.lists.size()));
+    for (size_t i = 0; i < store.lists.size() && i < 40; ++i) {
+        const auto& item = store.lists[i];
+        log(L"list.%02d=%ls | %ls | both=%d", int(i), item.title.c_str(), item.origin.c_str(),
+            item.both ? 1 : 0);
+    }
+    log(L"result=ok");
+    fclose(g_log);
+    g_log = nullptr;
+    return 0;
+}
+
+namespace {
+
+struct WindowTally {
+    DWORD pid{};
+    int count{};
+};
+
+BOOL CALLBACK tallyWindow(HWND window, LPARAM param) {
+    auto* tally = reinterpret_cast<WindowTally*>(param);
+    DWORD pid = 0;
+    GetWindowThreadProcessId(window, &pid);
+    if (pid == tally->pid) ++tally->count;
+    return TRUE;
+}
+
+} // namespace
+
+// The browsing-session growth curve he measured (400 MB at the start, 900 MB
+// after some playlists, 600 MB after a restart), measured on the product's own
+// switch path: N switches in one pane, sampling the counts that duplication
+// would move - processes, windows, page targets, history entries - and the
+// per-type memory after each one. A count that climbs is a leak; flat is the
+// requirement, not a lower cap.
+int runSwitchBench(bool mute, int rounds) {
+    if (rounds <= 0) rounds = 12;
+    std::wstring path = music::appDataDir() + L"\\switch.txt";
+    if (_wfopen_s(&g_log, path.c_str(), L"w") != 0) return 2;
+
+    auto& settings = music::runtime::settings();
+    settings = music::loadSettings();
+    const std::wstring profileOverride = environmentText(L"EDGEISLAND_MUSIC_PROFILE");
+    if (!profileOverride.empty()) settings.profileDir = profileOverride;
+    settings.paneVisible = true;
+    auto install = music::detectBrave();
+    music::runtime::install() = install;
+    if (!install.found()) {
+        log(L"result=brave-missing");
+        fclose(g_log);
+        g_log = nullptr;
+        return 1;
+    }
+    log(L"switch.rounds=%d", rounds);
+    log(L"switch.profile=%ls", settings.profileDir.c_str());
+    log(L"switch.muted=%d", mute ? 1 : 0);
+
+    std::wstring error;
+    if (!music::runtime::ensurePane(true, error, true)) {
+        log(L"pane.error=%ls", error.c_str());
+        log(L"result=pane-failed");
+        fclose(g_log);
+        g_log = nullptr;
+        return 1;
+    }
+    auto& pane = music::runtime::pane();
+    auto& session = music::runtime::session();
+    const unsigned long pid = pane.pid();
+    log(L"pane.pid=%lu", pid);
+
+    const bool gcTest = [] {
+        wchar_t value[4]{};
+        DWORD length = GetEnvironmentVariableW(L"EDGEISLAND_MUSIC_GC", value, ARRAYSIZE(value));
+        return length && length < ARRAYSIZE(value) && value[0] == L'1';
+    }();
+
+    auto sample = [&](const wchar_t* label, int round) {
+        unsigned long long total = pane.privateBytes();
+        unsigned long long renderer = 0, browser = 0, gpu = 0, utility = 0;
+        for (const auto& part : pane.memoryDetail()) {
+            if (part.name == L"browser") browser += part.privateBytes;
+            else if (part.name == L"renderer") renderer += part.privateBytes;
+            else if (part.name.rfind(L"gpu", 0) == 0) gpu += part.privateBytes;
+            else utility += part.privateBytes;
+        }
+        WindowTally tally;
+        tally.pid = pane.pid();
+        EnumWindows(tallyWindow, reinterpret_cast<LPARAM>(&tally));
+        int pages = 0, history = 0;
+        double heap = 0;
+        {
+            std::lock_guard<std::mutex> gate(music::cdpGate());
+            if (session.isOpen() && gcTest) {
+                // Measurement hook: is the retained memory releasable garbage or
+                // a real leak? Only this run sets EDGEISLAND_MUSIC_GC.
+                std::wstring scratch;
+                session.call(L"HeapProfiler.collectGarbage", L"{}", nullptr, scratch, 8000);
+            }
+            if (session.isOpen()) {
+                pages = int(session.pageTargets().size());
+                std::wstring value, scratch;
+                if (session.evaluate(L"String(history.length)", &value, scratch, 3000))
+                    history = _wtoi(value.c_str());
+                if (session.evaluate(L"String(performance.memory?performance.memory.usedJSHeapSize:0)", &value,
+                                     scratch, 3000))
+                    heap = _wtof(value.c_str()) / (1024.0 * 1024.0);
+            }
+        }
+        log(L"%ls.round=%02d private_mb=%.0f renderer_mb=%.0f browser_mb=%.0f utility_mb=%.0f gpu_mb=%.0f "
+            L"processes=%d windows=%d pages=%d history=%d heap_mb=%.0f",
+            label, round, double(total) / (1024.0 * 1024.0), double(renderer) / (1024.0 * 1024.0),
+            double(browser) / (1024.0 * 1024.0), double(utility) / (1024.0 * 1024.0),
+            double(gpu) / (1024.0 * 1024.0), pane.processCount(), tally.count, pages, history, heap);
+    };
+
+    Sleep(4000);
+    sample(L"switch", 0);
+
+    // Public pages on the same site the panel switches to: each one is a full
+    // document load of the player, which is what a playlist click does.
+    static const wchar_t* ids[] = {L"dQw4w9WgXcQ", L"kJQP7kiw5Fk", L"9bZkp7q19f0",
+                                   L"RgKAFK5djSk", L"OPf0YbXqDm0", L"60ItHLz5WEA"};
+    const int count = ARRAYSIZE(ids);
+    for (int round = 1; round <= rounds; ++round) {
+        music::Playlist playlist;
+        playlist.origin = L"music";
+        playlist.id = ids[(round - 1) % count];
+        playlist.title = L"bench";
+        playlist.url = L"https://music.youtube.com/watch?v=" + playlist.id + L"&list=RDAMVM" + playlist.id;
+        const ULONGLONG opened = GetTickCount64();
+        music::runtime::openPlaylist(playlist, mute);
+        log(L"switch.open_ms=%llu round=%02d", GetTickCount64() - opened, round);
+        Sleep(6500);
+        sample(L"switch", round);
+    }
+
+    pane.hide();
+    Sleep(1500);
+    sample(L"hidden", rounds);
+    pane.show(true);
+    Sleep(1500);
+    sample(L"shown", rounds);
+
+    // One pane: a second ensure (what a second Show or a second click does) must
+    // not start another browser.
+    music::runtime::ensurePane(mute, error, true);
+    log(L"pane.second_start_same_pid=%d pid=%lu", pane.pid() == pid ? 1 : 0, pane.pid());
+
+    HWND window = pane.window();
+    HWND island = music::islandWindow();
+    LONG_PTR style = window ? GetWindowLongPtrW(window, GWL_EXSTYLE) : 0;
+    log(L"surface.toolwindow=%d appwindow=%d topmost=%d owner=%p", pane.toolWindow() ? 1 : 0,
+        (style & WS_EX_APPWINDOW) ? 1 : 0, (style & WS_EX_TOPMOST) ? 1 : 0, (void*)pane.owner());
+    RECT paneRect{}, islandRect{};
+    if (window) GetWindowRect(window, &paneRect);
+    if (island) GetWindowRect(island, &islandRect);
+    log(L"surface.island=%p rect=%ld,%ld,%ld,%ld", (void*)island, islandRect.left, islandRect.top,
+        islandRect.right, islandRect.bottom);
+    log(L"surface.pane_rect=%ld,%ld,%ld,%ld", paneRect.left, paneRect.top, paneRect.right, paneRect.bottom);
+    log(L"surface.below_island=%d", island && paneRect.top >= islandRect.bottom ? 1 : 0);
+
+    auto closeStart = GetTickCount64();
+    std::wstring how;
+    pane.shutdown(&how);
+    log(L"close.ms=%llu", GetTickCount64() - closeStart);
+    log(L"close.how=%ls", how.c_str());
+    log(L"close.leftover=%d", pane.processCount());
+    log(L"result=ok");
+    fclose(g_log);
+    g_log = nullptr;
+    return 0;
+}
+
 // One configuration, measured the same way every time: load, play a playlist in
 // the normal pane, show what the per-process split is, hide, show the split
 // again, close. Everything goes through the product's own runtime.
@@ -612,6 +847,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     bool selftest = false;
     bool bench = false;
     bool probe = false;
+    bool diag = false;
+    int switchRounds = 0;
     bool quit = false;
     bool mute = mutedByEnvironment();
     std::wstring probeUrl = L"https://music.youtube.com/";
@@ -625,6 +862,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
             else if (_wcsicmp(argv[i], L"--bench") == 0) bench = true;
             else if (_wcsicmp(argv[i], L"--mute") == 0) mute = true;
             else if (_wcsicmp(argv[i], L"--quit") == 0) quit = true;
+            else if (_wcsicmp(argv[i], L"--diag") == 0) diag = true;
+            else if (_wcsicmp(argv[i], L"--bench-switch") == 0) switchRounds = (i + 1 < argc) ? _wtoi(argv[++i]) : 12;
             else if (_wcsicmp(argv[i], L"--probe") == 0) {
                 probe = true;
                 if (i + 1 < argc) probeUrl = argv[++i];
@@ -641,6 +880,22 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
 
     if (probe) {
         int result = runProbe(probeUrl, probeScript, probeWait, probePre);
+        text::shutdown();
+        GdiplusShutdown(token);
+        CoUninitialize();
+        return result;
+    }
+
+    if (diag) {
+        int result = runDiag();
+        text::shutdown();
+        GdiplusShutdown(token);
+        CoUninitialize();
+        return result;
+    }
+
+    if (switchRounds != 0) {
+        int result = runSwitchBench(mute, switchRounds);
         text::shutdown();
         GdiplusShutdown(token);
         CoUninitialize();

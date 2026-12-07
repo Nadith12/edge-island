@@ -187,6 +187,49 @@ std::mutex& cdpGate() {
     return gate;
 }
 
+namespace {
+
+struct IslandSearch {
+    HWND best{};
+    long long area{};
+};
+
+// The island is a WS_POPUP window of class EdgeIsland.Native. The same class is
+// also used for its Music window, so the title is checked as well.
+BOOL CALLBACK findIsland(HWND window, LPARAM param) {
+    auto* search = reinterpret_cast<IslandSearch*>(param);
+    wchar_t class_name[64]{};
+    if (!GetClassNameW(window, class_name, ARRAYSIZE(class_name))) return TRUE;
+    if (wcscmp(class_name, L"EdgeIsland.Native") != 0) return TRUE;
+    if (!IsWindowVisible(window)) return TRUE;
+    wchar_t title[128]{};
+    if (GetWindowTextW(window, title, ARRAYSIZE(title)) && wcscmp(title, L"Edge Island Music") == 0)
+        return TRUE;
+    RECT rect{};
+    if (!GetWindowRect(window, &rect)) return TRUE;
+    long long area = (long long)(rect.right - rect.left) * (rect.bottom - rect.top);
+    if (!(GetWindowLongPtrW(window, GWL_STYLE) & WS_MINIMIZE)) {
+        if (area > search->area) {
+            search->area = area;
+            search->best = window;
+        }
+    }
+    return TRUE;
+}
+
+int gapFor(HWND island) {
+    UINT dpi = island ? GetDpiForWindow(island) : 96;
+    return int(8 * dpi / 96);
+}
+
+} // namespace
+
+HWND islandWindow() {
+    IslandSearch search;
+    EnumWindows(findIsland, reinterpret_cast<LPARAM>(&search));
+    return search.best;
+}
+
 BraveInstall detectBrave() {
     BraveInstall install;
     std::vector<std::pair<std::wstring, std::wstring>> candidates;
@@ -428,6 +471,9 @@ bool Pane::start(const PaneOptions& options) {
         return false;
     }
     if (mute_) setMuted(true);
+    // Before the first show, so the pane never puts a Brave button in the
+    // taskbar even for one frame.
+    adopt();
     return true;
 }
 
@@ -458,9 +504,101 @@ bool Pane::visible() {
     return window && IsWindowVisible(window);
 }
 
+bool Pane::toolWindow() {
+    HWND window = ensureWindow() ? hwnd_ : nullptr;
+    if (!window) return false;
+    LONG_PTR style = GetWindowLongPtrW(window, GWL_EXSTYLE);
+    return (style & WS_EX_TOOLWINDOW) != 0 && (style & WS_EX_APPWINDOW) == 0;
+}
+
+HWND Pane::owner() const {
+    HWND window = const_cast<Pane*>(this)->ensureWindow() ? hwnd_ : nullptr;
+    return window ? GetWindow(window, GW_OWNER) : nullptr;
+}
+
+// A surface of the island, not a launched app: a tool window carries no
+// taskbar button and no Alt+Tab entry, it takes the island's topmost
+// relationship so it does not fall behind ordinary windows, and it sits
+// directly under the island. Deliberately not a hard owned window: Windows
+// destroys a window when its owner is destroyed, and the island is restarted
+// independently of what is playing, so ownership would cut a track.
+void Pane::adopt() {
+    HWND window = ensureWindow() ? hwnd_ : nullptr;
+    if (!window) return;
+    HWND island = islandWindow();
+    LONG_PTR style = GetWindowLongPtrW(window, GWL_EXSTYLE);
+    LONG_PTR wanted = (style | WS_EX_TOOLWINDOW) & ~WS_EX_APPWINDOW;
+    // The WS_EX_TOPMOST bit is a mirror, not a switch: topmost is set with
+    // SetWindowPos, so the pane keeps the island's z-order band only that way.
+    const bool topmost = island && (GetWindowLongPtrW(island, GWL_EXSTYLE) & WS_EX_TOPMOST);
+    if (topmost)
+        SetWindowPos(window, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    else if (style & WS_EX_TOPMOST)
+        SetWindowPos(window, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    if (wanted != style) {
+        const bool shown = IsWindowVisible(window) != 0;
+        SetWindowLongPtrW(window, GWL_EXSTYLE, wanted);
+        // The shell re-evaluates a window's taskbar button when it is shown.
+        if (shown) {
+            ShowWindow(window, SW_HIDE);
+            ShowWindow(window, SW_SHOWNOACTIVATE);
+        }
+    }
+    if (!island) return;
+    RECT islandRect{};
+    GetWindowRect(island, &islandRect);
+    const int islandWidth = islandRect.right - islandRect.left;
+    const int islandHeight = islandRect.bottom - islandRect.top;
+    // A collapsed or 1x1 island has no meaningful place to hang a panel from.
+    if (islandWidth < 200 || islandHeight < 32) return;
+    RECT pane{};
+    GetWindowRect(window, &pane);
+    const int height = pane.bottom - pane.top;
+    int width = int((std::max)(long long(pane.right - pane.left), long long(islandWidth)));
+    MONITORINFO info{sizeof(MONITORINFO)};
+    GetMonitorInfoW(MonitorFromWindow(island, MONITOR_DEFAULTTONEAREST), &info);
+    width = (std::min)(width, int(info.rcWork.right - info.rcWork.left));
+    int x = islandRect.left;
+    int y = islandRect.bottom + gapFor(island);
+    if (x + width > info.rcWork.right) x = info.rcWork.right - width;
+    if (x < info.rcWork.left) x = info.rcWork.left;
+    // Directly under the island; when the island sits at the bottom of the
+    // screen (a dock), the panel goes directly above it instead of being
+    // clamped somewhere unrelated.
+    if (y + height > info.rcWork.bottom) {
+        const int above = islandRect.top - height - gapFor(island);
+        y = above >= info.rcWork.top ? above : info.rcWork.bottom - height;
+    }
+    if (y < info.rcWork.top) y = info.rcWork.top;
+    if (pane.left == x && pane.top == y && pane.right - pane.left == width) return;
+    SetWindowPos(window, nullptr, x, y, width, height, SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+// Called from the panel's timer: the browser can reset its window styles on a
+// theme change or a restore, and a taskbar button appearing later is exactly
+// what this must not do. Never repositions while open.
+void Pane::maintain() {
+    HWND window = ensureWindow() ? hwnd_ : nullptr;
+    if (!window) return;
+    HWND island = islandWindow();
+    if (island && (GetWindowLongPtrW(island, GWL_EXSTYLE) & WS_EX_TOPMOST) &&
+        !(GetWindowLongPtrW(window, GWL_EXSTYLE) & WS_EX_TOPMOST))
+        SetWindowPos(window, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    LONG_PTR style = GetWindowLongPtrW(window, GWL_EXSTYLE);
+    LONG_PTR wanted = (style | WS_EX_TOOLWINDOW) & ~WS_EX_APPWINDOW;
+    if (wanted == style) return;
+    const bool shown = IsWindowVisible(window) != 0;
+    SetWindowLongPtrW(window, GWL_EXSTYLE, wanted);
+    if (shown) {
+        ShowWindow(window, SW_HIDE);
+        ShowWindow(window, SW_SHOWNOACTIVATE);
+    }
+}
+
 bool Pane::show(bool foreground) {
     HWND window = ensureWindow() ? hwnd_ : nullptr;
     if (!window) return false;
+    adopt();
     if (IsIconic(window)) ShowWindow(window, SW_RESTORE);
     ShowWindow(window, SW_SHOW);
     if (foreground) {
@@ -683,8 +821,16 @@ void Pane::shutdown(std::wstring* how) {
             // screen at the same size. Done here rather than in the caller so
             // every close path (tray Quit, the panel's Close button, a script)
             // remembers it.
+            // A measurement run uses its own profile and must never write the
+            // installed app's settings; the pane geometry in particular, since
+            // that is where the person's pane reopens.
+            const bool measurement = [] {
+                wchar_t value[8]{};
+                return GetEnvironmentVariableW(L"EDGEISLAND_MUSIC_PROFILE", value, ARRAYSIZE(value)) > 0;
+            }();
             RECT rect{};
-            if (GetWindowRect(window, &rect) && rect.right > rect.left + 640 && rect.bottom > rect.top + 480) {
+            if (!measurement && GetWindowRect(window, &rect) && rect.right > rect.left + 640 &&
+                rect.bottom > rect.top + 480) {
                 Settings saved = loadSettings();
                 saved.paneRect = rect;
                 saved.hasPaneRect = true;
