@@ -48,7 +48,26 @@ in, and the decisions that must not be re-litigated.
    title is the video title, which is right, but the artist field is often
    empty; use the channel name from the player's `getVideoData()` as a fallback.
 
-## Stage 2 — make it feel finished with a real account
+## Stage 2 — the memory gap (done, see `music-stage-2.md`)
+
+The GPU process was 231–473 MB of the 827–871 MB. `--disable-gpu` (default, with
+`GpuAccel=1` as the escape hatch), `--renderer-process-limit=2` and a small
+set of overhead-feature switches bring it to 458 MB at 1080p and 382 MB with the
+video pane closed, with 0 dropped frames in 259–274.
+
+Rejected with numbers, do not re-try without new evidence:
+`--enable-low-end-device-mode` (GPU process grew), video-quality caps (no saving;
+GPU growth tracked session time, not stream size), and
+`--disable-accelerated-video-decode` (above the band, same CPU cost).
+
+The open item from this stage is CPU: software decode costs 22% of a core while
+hidden against 7.8% with hardware rendering. If that ever needs fixing, the
+right move is to decode the audio-only stream (see stage 3, item 1) rather than
+to give the memory back.
+
+Everything below was the original stage 2 list and is still worth doing:
+
+## Stage 2b — make it feel finished with a real account
 
 1. Verify against Nadith's own account: both libraries listed, a playlist that
    exists on both sites merged once and tagged *Both*, private playlists visible
@@ -70,6 +89,10 @@ in, and the decisions that must not be re-litigated.
 1. Video pane optional and **off by default**, loaded only when asked for, and
    its process group released when the window is closed (stage 1 already ends
    the job on close; this stage adds the "not loaded at all" state).
+   Related and now the top candidate: play the **audio-only stream** so the
+   software decoder has no video to decode. That would take the 22%-of-a-core
+   cost away without giving back the 310 MB. It needs the pane to prefer the
+   audio adaptation set, which is a player-level change, not a browser switch.
 2. Real media keys / SMTC. Chromium registers every browser under the AUMID
    `Chrome`, so the OS session cannot be attributed to this pane. Only adopt it
    if the pane can be verified as the owner (for example by comparing the

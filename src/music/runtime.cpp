@@ -79,9 +79,21 @@ bool ensurePane(bool mute, std::wstring& error, bool show) {
     options.url = L"https://music.youtube.com/";
     options.debugPort = port;
     options.mute = mute;
+    options.gpuAccel = currentSettings.gpuAccel;
+    std::vector<wchar_t> gpu(8);
+    DWORD gpuLength = GetEnvironmentVariableW(L"EDGEISLAND_MUSIC_GPU", gpu.data(), DWORD(gpu.size()));
+    if (gpuLength && gpuLength < gpu.size()) options.gpuAccel = gpu.data()[0] == L'1';
     wchar_t size[32]{};
     DWORD length = GetEnvironmentVariableW(L"EDGEISLAND_MUSIC_WINDOW", size, ARRAYSIZE(size));
     if (length && length < ARRAYSIZE(size)) options.windowSize = size;
+    // Measurement runs only: a separate profile and extra switches, so a
+    // benchmark never touches the profile a person is signed in to.
+    std::vector<wchar_t> buffer(32768);
+    DWORD got = GetEnvironmentVariableW(L"EDGEISLAND_MUSIC_PROFILE", buffer.data(), DWORD(buffer.size()));
+    if (got && got < buffer.size()) options.profileDir = buffer.data();
+    std::vector<wchar_t> flags(2048);
+    DWORD flagLength = GetEnvironmentVariableW(L"EDGEISLAND_MUSIC_FLAGS", flags.data(), DWORD(flags.size()));
+    if (flagLength && flagLength < flags.size()) options.extraArgs = flags.data();
     if (!currentPane.start(options)) {
         error = currentPane.error();
         return false;

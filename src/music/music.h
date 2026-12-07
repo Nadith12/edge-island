@@ -48,6 +48,10 @@ struct Settings {
     int debugPort{};
     bool paneVisible{true};
     bool panelShown{true};
+    // Off by default: the measured cost of the GPU process in this pane was
+    // 231-473 MB, against 21-23 MB without it, with no dropped video frames at
+    // 1080p. Set GpuAccel=1 in music.ini to put hardware rendering back.
+    bool gpuAccel{false};
 };
 Settings loadSettings();
 void saveSettings(const Settings& value);
@@ -71,8 +75,18 @@ struct PaneOptions {
     std::wstring profileDir;
     std::wstring url;
     std::wstring windowSize{L"1280,900"};
+    std::wstring extraArgs;   // measurement runs only: extra Brave switches
+    bool gpuAccel{false};
     int debugPort{};
     bool mute{};
+};
+
+// One process of the pane's group, labelled by Chromium's own --type switch so
+// a memory report can say which part grew.
+struct ProcessMemory {
+    std::wstring name;        // "browser", "renderer", "gpu-process", "utility:audio"...
+    DWORD pid{};
+    unsigned long long privateBytes{};
 };
 
 // The Brave app-mode window plus its process group. Hiding keeps playback;
@@ -101,6 +115,9 @@ public:
     const std::wstring& exeVersion() const { return version_; }
     std::wstring error() const { return error_; }
     unsigned long long privateBytes();
+    // Kernel + user time of the whole group, in 100 ns units.
+    unsigned long long cpuTime();
+    std::vector<ProcessMemory> memoryDetail();
     int processCount();
     std::vector<DWORD> processes();
 

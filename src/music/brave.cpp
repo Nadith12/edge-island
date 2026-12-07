@@ -242,6 +242,7 @@ Settings loadSettings() {
     value.debugPort = GetPrivateProfileIntW(L"Music", L"DebugPort", 0, ini.c_str());
     value.paneVisible = GetPrivateProfileIntW(L"Music", L"PaneVisible", 1, ini.c_str()) != 0;
     value.panelShown = GetPrivateProfileIntW(L"Music", L"PanelShown", 1, ini.c_str()) != 0;
+    value.gpuAccel = GetPrivateProfileIntW(L"Music", L"GpuAccel", 0, ini.c_str()) != 0;
     if (value.profileDir.empty()) value.profileDir = defaultProfileDir();
     return value;
 }
@@ -254,6 +255,7 @@ void saveSettings(const Settings& value) {
     WritePrivateProfileStringW(L"Music", L"DebugPort", port, ini.c_str());
     WritePrivateProfileStringW(L"Music", L"PaneVisible", value.paneVisible ? L"1" : L"0", ini.c_str());
     WritePrivateProfileStringW(L"Music", L"PanelShown", value.panelShown ? L"1" : L"0", ini.c_str());
+    WritePrivateProfileStringW(L"Music", L"GpuAccel", value.gpuAccel ? L"1" : L"0", ini.c_str());
 }
 
 FilterStatus filterStatus(const std::wstring& profileDir) {
@@ -340,11 +342,27 @@ bool Pane::start(const PaneOptions& options) {
     std::wstring command = L"\"" + exe_ + L"\" --app=\"" + url_ + L"\" --user-data-dir=\"" + profile_ + L"\"" +
                            L" --profile-directory=Default --no-first-run --no-default-browser-check" +
                            L" --disable-session-crashed-bubble --hide-crash-restore-bubble --force-dark-mode" +
-                           L" --window-size=" + options.windowSize;
+                           L" --window-size=" + options.windowSize +
+                           // Measured in stage 2: the GPU process was the single
+                           // largest part of the pane (231-473 MB against 21-23 MB
+                           // without it) and it kept its buffers while the pane was
+                           // hidden. Software rendering dropped no video frames at
+                           // 1080p, so it is the default; GpuAccel=1 puts it back.
+                           L" --disable-gpu --renderer-process-limit=2 --no-service-autorun" +
+                           L" --metrics-recording-only" +
+                           L" --disable-features=MediaRouter,Translate,OptimizationHints," +
+                           L"AutofillServerCommunication,InterestFeedContentSuggestions";
+    if (options.gpuAccel) {
+        const std::wstring disabled = L" --disable-gpu";
+        auto at = command.find(disabled);
+        if (at != std::wstring::npos) command.erase(at, disabled.size());
+    }
     if (port_ > 0) command += L" --remote-debugging-port=" + std::to_wstring(port_);
     // Verification runs only: the flag silences output without telling the page
     // its media is muted, so Chromium keeps its normal playback path.
     if (mute_) command += L" --mute-audio";
+    // Measurement runs append switches here; the normal launch never sets this.
+    if (!options.extraArgs.empty()) command += L" " + options.extraArgs;
 
     STARTUPINFOW startup{sizeof(STARTUPINFOW)};
     PROCESS_INFORMATION process{};
@@ -505,6 +523,122 @@ unsigned long long Pane::privateBytes() {
         CloseHandle(process);
     }
     return total;
+}
+
+namespace {
+
+// Reads a child's own command line so a process can be named by the switch
+// Chromium launched it with. Best effort: any failure leaves the name empty and
+// the report falls back to the image name.
+std::wstring commandLineOf(HANDLE process) {
+#if defined(_M_X64)
+    using QueryFn = NTSTATUS(NTAPI*)(HANDLE, ULONG, PVOID, ULONG, PULONG);
+    static QueryFn query = reinterpret_cast<QueryFn>(
+        reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationProcess")));
+    if (!query) return {};
+    struct ProcessInfo {
+        PVOID reserved1;
+        PVOID peb;
+        PVOID reserved2[2];
+        ULONG_PTR pid;
+        PVOID reserved3;
+    } info{};
+    ULONG length = 0;
+    if (query(process, 0, &info, sizeof(info), &length) != 0 || !info.peb) return {};
+    ULONG_PTR parameters = 0;
+    if (!ReadProcessMemory(process, reinterpret_cast<BYTE*>(info.peb) + 0x20, &parameters, sizeof(parameters),
+                           nullptr) ||
+        !parameters)
+        return {};
+    struct CommandLineField {
+        USHORT length;
+        USHORT maximum;
+        ULONG_PTR buffer;
+    } field{};
+    if (!ReadProcessMemory(process, reinterpret_cast<BYTE*>(parameters) + 0x70, &field, sizeof(field), nullptr) ||
+        !field.buffer || !field.length)
+        return {};
+    std::wstring text(field.length / sizeof(wchar_t), L'\0');
+    if (!ReadProcessMemory(process, reinterpret_cast<LPCVOID>(field.buffer), text.data(), field.length, nullptr))
+        return {};
+    return text;
+#else
+    (void)process;
+    return {};
+#endif
+}
+
+std::wstring labelFor(const std::wstring& commandLine, const std::wstring& image) {
+    if (commandLine.empty()) return image.empty() ? L"?" : image;
+    auto valueOf = [&](const wchar_t* key) -> std::wstring {
+        size_t at = commandLine.find(key);
+        if (at == std::wstring::npos) return {};
+        at += wcslen(key);
+        size_t end = commandLine.find(L' ', at);
+        return commandLine.substr(at, end == std::wstring::npos ? std::wstring::npos : end - at);
+    };
+    std::wstring type = valueOf(L"--type=");
+    if (type.empty()) return L"browser";
+    if (type == L"renderer") return L"renderer";
+    if (type == L"gpu-process") return L"gpu-process";
+    if (type == L"utility") {
+        std::wstring sub = valueOf(L"--utility-sub-type=");
+        if (sub.empty()) return L"utility";
+        auto dot = sub.find_last_of(L'.');
+        if (dot != std::wstring::npos) sub = sub.substr(dot + 1);
+        return L"utility:" + sub;
+    }
+    return type;
+}
+
+} // namespace
+
+unsigned long long Pane::cpuTime() {
+    unsigned long long total = 0;
+    for (DWORD pid : processes()) {
+        HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+        if (!process) continue;
+        FILETIME created{}, exited{}, kernel{}, user{};
+        if (GetProcessTimes(process, &created, &exited, &kernel, &user)) {
+            auto ticks = [](const FILETIME& value) {
+                return (static_cast<unsigned long long>(value.dwHighDateTime) << 32) |
+                       static_cast<unsigned long long>(value.dwLowDateTime);
+            };
+            total += ticks(kernel) + ticks(user);
+        }
+        CloseHandle(process);
+    }
+    return total;
+}
+
+std::vector<ProcessMemory> Pane::memoryDetail() {
+    std::vector<ProcessMemory> result;
+    for (DWORD pid : processes()) {
+        // VM_READ is what lets the command-line read below name the process by
+        // its Chromium --type switch; without it every part reports "brave.exe".
+        HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, FALSE, pid);
+        if (!process) continue;
+        ProcessMemory item;
+        item.pid = pid;
+        PROCESS_MEMORY_COUNTERS_EX counters{};
+        counters.cb = sizeof(counters);
+        if (K32GetProcessMemoryInfo(process, reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&counters), sizeof(counters)))
+            item.privateBytes = counters.PrivateUsage;
+        wchar_t path[1024]{};
+        DWORD size = ARRAYSIZE(path);
+        std::wstring image;
+        if (QueryFullProcessImageNameW(process, 0, path, &size)) {
+            image.assign(path, size);
+            auto at = image.find_last_of(L'\\');
+            if (at != std::wstring::npos) image = image.substr(at + 1);
+        }
+        item.name = labelFor(commandLineOf(process), image);
+        CloseHandle(process);
+        result.push_back(item);
+    }
+    std::sort(result.begin(), result.end(),
+              [](const ProcessMemory& a, const ProcessMemory& b) { return a.privateBytes > b.privateBytes; });
+    return result;
 }
 
 void Pane::shutdown(std::wstring* how) {
