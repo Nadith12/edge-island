@@ -54,8 +54,8 @@ Open **Island settings** from the island's gear button, the dock's right-click m
 Right-clicking an app in the dock opens Edge Island's own menu, drawn with the island's type, colours, hover, spacing and rounded corners rather than a native Win32 popup. It contains only entries it can actually perform:
 
 - **Recent** — up to six destinations from Windows' documented `IApplicationDocumentLists` store for that app's exact AUMID. Windows records these itself; Edge Island does not read browser history.
-- **Windows** — one row per live window. The title switches to that window; the **×** on the row closes that one window with `WM_CLOSE`.
-- **Close window** / **Close all windows** — `WM_CLOSE` to each live window, never `TerminateProcess`, so an app keeps the right to show its unsaved-work prompt.
+- **Windows** — up to eight live-window rows (fewer when the menu has to fit a short display). The title switches to that window; the **×** on the row closes that one window with `WM_CLOSE`.
+- **Close window** / **Close all windows** — `WM_CLOSE` to each live window, never `TerminateProcess`, so an app keeps the right to show its unsaved-work prompt. If a listed window closes while the menu is open, the menu removes itself rather than offering a dead Close.
 - **Keyboard** — Up/Down, Home/End, Enter, Delete (close the selected window) and Escape. Clicking outside or pressing Escape dismisses it. The menu is created with `WS_EX_NOACTIVATE` and never takes the foreground, so the window you right-clicked keeps focus. It is clamped inside the display's work area, so it never runs off an edge; a tall menu sheds window rows first, then recent rows, so the note and **Close all windows** still fit a short or zoomed display.
 
 ### What it deliberately does not show
@@ -153,14 +153,14 @@ The source archive includes `tests/`, including the harness. The full MSIX packa
 
 ### Tests
 
-The harness includes the production `main.cpp`, so its settings, layout and menu-placement checks run against the real code. It reports **263 checks**. Measured on this machine, the 1.3.4 tree's harness reports **252**; this release adds **11** checks (menu placement at all four work-area edges, placement at the work-area height budget, and six keyboard mappings). The **221** figure in the 1.3.4 notes did not match the harness that was actually shipped: that tests folder already contained 31 more assertions than the note claimed, and none were removed. The count below is measured, not asserted.
+The harness includes the production `main.cpp`, so its settings, layout and menu-placement checks run against the real code. It reports **268 checks**. Measured on this machine, the 1.3.4 tree's harness reports **252**; this release adds **16** checks (menu placement at all four work-area edges, placement at the work-area height budget, six keyboard mappings, and five hook-pass-through cases for Alt/Win/Ctrl shortcuts). The **221** figure in the 1.3.4 notes did not match the harness that was actually shipped: that tests folder already contained 31 more assertions than the note claimed, and none were removed. The count below is measured, not asserted.
 
 ```bat
 tests\build_harness.cmd
 work\island_harness8.exe
 ```
 
-It reports **263 checks passed, 0 failed** on this machine. The harness covers:
+It reports **268 checks passed, 0 failed** on this machine. The harness covers:
 
 - notification delivery while suppression is active (payload retention),
 - per-app allow-list decisions and exact AUMID matching,

@@ -175,11 +175,15 @@ void layout() {
     }
     if (windows.size() == 1) {
         addRowElem(Elem::Kind::CloseRow);
-    } else     if (windows.size() > 1) {
+    } else if (windows.size() > 1) {
         int shown = 0;
         for (auto& row : rows) if (row.kind == Row::Kind::Window) ++shown;
-        addSection(L"WINDOWS");
-        for (int i = 0; i < shown; ++i) addRowElem(Elem::Kind::WindowRow);
+        // A very short display can shed every window row; do not leave an empty
+        // heading above Close all windows.
+        if (shown) {
+            addSection(L"WINDOWS");
+            for (int i = 0; i < shown; ++i) addRowElem(Elem::Kind::WindowRow);
+        }
         addRowElem(Elem::Kind::CloseRow);
     }
     if (rows.empty()) {
@@ -333,7 +337,12 @@ void invoke(int index,bool closeWindow=false) {
     case Row::Kind::Window:
         if (closeWindow) {
             if (IsWindow(row.window)) PostMessageW(row.window, WM_CLOSE, 0, 0);
-        } else activate(row.window);
+        } else if (!activate(row.window)) {
+            // Windows refused the foreground change. Flash the taskbar button so
+            // the click still has a visible result rather than doing nothing.
+            FLASHWINFO flash{sizeof(flash), row.window, FLASHW_ALL, 3, 0};
+            FlashWindowEx(&flash);
+        }
         break;
     case Row::Kind::CloseAll:
         // WM_CLOSE is the graceful route: the app keeps the right to show its
@@ -355,9 +364,9 @@ LRESULT CALLBACK keyProc(int code, WPARAM message, LPARAM data) {
     if (code < 0) return CallNextHookEx(nullptr, code, message, data);
     if (message == WM_KEYDOWN || message == WM_SYSKEYDOWN) {
         auto vk = WORD(reinterpret_cast<KBDLLHOOKSTRUCT*>(data)->vkCode);
-        bool handled = vk == VK_ESCAPE || vk == VK_UP || vk == VK_DOWN || vk == VK_RETURN ||
-                       vk == VK_HOME || vk == VK_END || vk == VK_TAB;
-        if (handled) {
+        bool ctrl = GetAsyncKeyState(VK_CONTROL) < 0, alt = GetAsyncKeyState(VK_MENU) < 0;
+        bool win = GetAsyncKeyState(VK_LWIN) < 0 || GetAsyncKeyState(VK_RWIN) < 0;
+        if (hookHandles(vk, ctrl, alt, win)) {
             if (window) PostMessageW(window, MenuKey, vk, 0);
             return 1;
         }
@@ -481,6 +490,13 @@ Key keyCommand(WORD vk) {
     return Key::None;
 }
 
+bool hookHandles(int vk, bool ctrl, bool alt, bool win) {
+    // Never steal a system shortcut: Alt+Tab, Win+Tab, Ctrl+Escape and friends
+    // must reach the shell, and the menu closes when the foreground changes.
+    if (ctrl || alt || win) return false;
+    return keyCommand(WORD(vk)) != Key::None;
+}
+
 int heightBudget(const RECT& work, float dpiScale, int gap) {
     int available = int(work.bottom - work.top);
     return std::max(0, int(available / std::max(.25f, dpiScale)) - gap * 2);
@@ -538,8 +554,11 @@ bool show(HWND owner, POINT anchor, const DockApp& app) {
     render();
     ShowWindow(window, SW_SHOWNOACTIVATE);
     SetCapture(window);
-    SetTimer(window, Watch, 250, nullptr);
     keyHook = SetWindowsHookExW(WH_KEYBOARD_LL, keyProc, GetModuleHandleW(nullptr), 0);
+    // A menu that cannot receive keys or lose the mouse on an outside click is
+    // not the navigable, dismissible surface it claims to be. Do not show it.
+    if (GetCapture() != window || !keyHook) { close(); return false; }
+    SetTimer(window, Watch, 250, nullptr);
     return true;
 }
 }

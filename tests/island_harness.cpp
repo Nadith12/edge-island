@@ -817,6 +817,11 @@ int main() {
         check(appmenu::keyCommand(VK_RETURN) == appmenu::Key::Invoke, "Enter invokes the selected app menu entry");
         check(appmenu::keyCommand(VK_DELETE) == appmenu::Key::Remove, "Delete closes the selected window row");
         check(appmenu::keyCommand(VK_F5) == appmenu::Key::None, "unrelated keys pass through the app menu");
+        check(appmenu::hookHandles(VK_TAB, false, false, false), "the menu hook takes Tab");
+        check(appmenu::hookHandles(VK_DELETE, false, false, false), "the menu hook takes Delete");
+        check(!appmenu::hookHandles(VK_TAB, false, true, false), "Alt+Tab is left to Windows");
+        check(!appmenu::hookHandles(VK_TAB, false, false, true), "Win+Tab is left to Windows");
+        check(!appmenu::hookHandles(VK_ESCAPE, true, false, false), "Ctrl+Escape is left to Windows");
     }
 
     ini.clear();

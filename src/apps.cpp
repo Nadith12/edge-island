@@ -196,10 +196,16 @@ bool notificationCentreVisible() {
     HWND front = GetForegroundWindow();
     if (!front) return false;
     wchar_t cls[128]{}; GetClassNameW(front,cls,128);
-    // The flyout's host class is stable across Windows 10 and 11 even when its
-    // title is localised; only trust it when the owning process is a shell host.
-    if (wcscmp(cls,L"Windows.UI.Core.CoreWindow") && wcscmp(cls,L"XamlExplorerHostIslandWindow"))
-        return false;
+    bool classic=!wcscmp(cls,L"Windows.UI.Core.CoreWindow");
+    bool island=!wcscmp(cls,L"XamlExplorerHostIslandWindow");
+    if (!classic && !island) return false;
+    if (island) {
+        // That class also hosts the widgets board. Only accept it when the window
+        // names itself as the notification centre; a localised title falls through
+        // to the documented URI fallback rather than reporting a false success.
+        wchar_t title[160]{}; GetWindowTextW(front,title,160);
+        if (!wcsstr(title,L"Notification")) return false;
+    }
     DWORD pid{}; GetWindowThreadProcessId(front,&pid);
     HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,FALSE,pid);
     if (!process) return false;
@@ -215,14 +221,17 @@ NoticeRoute openNotificationCentre() {
     bool wasOpen = notificationCentreVisible();
     bool wanted = !wasOpen;
     shellKeys(VK_LWIN,'N');
-    for (int i=0;i<10;++i) {
+    for (int i=0;i<16;++i) {
         Sleep(30);
         if (notificationCentreVisible()==wanted) return NoticeRoute::Shortcut;
     }
+    // A slow shell can open after the poll's budget. Re-check before the fallback,
+    // or the URI would toggle an already-open flyout back shut.
+    if (notificationCentreVisible()==wanted) return NoticeRoute::Shortcut;
     // The documented shortcut was refused (a filter or a shell policy). The URI
     // is the graceful second route on Windows 10 1809+ and Windows 11.
     if ((INT_PTR)ShellExecuteW(nullptr,L"open",L"ms-actioncenter:",nullptr,nullptr,SW_SHOWNORMAL)>32) {
-        for (int i=0;i<10;++i) {
+        for (int i=0;i<12;++i) {
             Sleep(30);
             if (notificationCentreVisible()) return NoticeRoute::Uri;
         }

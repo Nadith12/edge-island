@@ -11,6 +11,9 @@ namespace appmenu {
 constexpr UINT Closed = WM_APP + 63;
 enum class Key { None, Close, Next, Previous, First, Last, Invoke, Remove };
 Key keyCommand(WORD vk);
+// Whether the low-level hook should swallow this key. System shortcuts such as
+// Alt+Tab, Win+Tab and Ctrl+Escape always pass through to Windows.
+bool hookHandles(int vk, bool ctrl, bool alt, bool win);
 void close();
 bool show(HWND owner, POINT anchor, const DockApp& app);
 // Logical pixels available for the menu between the work-area edges.
