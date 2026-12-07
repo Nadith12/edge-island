@@ -856,6 +856,8 @@ int main() {
             check(probeView.at(820, 220) == Action::None, "the raw screen point would have missed the bell");
             POINT keyboard = contextClientPoint(probeWindow, MAKELPARAM(-1, -1));
             check(keyboard.x == -1 && keyboard.y == -1, "the keyboard menu sentinel is not converted");
+            POINT leftEdge = contextClientPoint(probeWindow, MAKELPARAM(-1, 500));
+            check(leftEdge.x == -301 && leftEdge.y == 300, "a real screen x=-1 is converted, not treated as a keyboard menu");
             if (probeWindow) DestroyWindow(probeWindow);
         }
 
