@@ -77,14 +77,19 @@ void startPoll() {
         while (!pollQuit) {
             for (int i = 0; i < 15 && !pollQuit; ++i) Sleep(100);
             if (pollQuit) break;
+            // Session audio follows the launch mode even when the island page is
+            // hidden (a shown pane can start playback on its own). A normal pane
+            // clears a remembered mute exactly once, then leaves the Windows
+            // volume mixer alone so a mute chosen there stays the person's own.
+            const bool alive = runtime::paneAlive();
+            if (alive) runtime::maintainMute(mutedByEnvironment());
             // Only read the pane while a Network page is actually on screen; the
             // page's timer refreshes this lease. Hidden pages do not repaint or
             // keep a CDP session busy.
             if (GetTickCount64() >= pollActiveUntil.load()) continue;
             const Track track = runtime::paneTrack();
             const auto flags = runtime::playerFlags();
-            const bool alive = runtime::pane().alive();
-            const bool visible = alive && runtime::pane().visible();
+            const bool visible = alive && runtime::paneVisible();
             {
                 std::lock_guard<std::mutex> lock(stateGate);
                 current.track = track;
@@ -96,7 +101,7 @@ void startPoll() {
             }
             ++polls;
             if (polls % 4 == 0) runtime::maintainSession();
-            if (polls % 8 == 0) runtime::pane().maintain();
+            if (polls % 8 == 0) runtime::maintainPane();
             postChanged();
         }
     });
@@ -143,7 +148,7 @@ void startPane(bool showAfter) {
         const bool ok = runtime::ensurePane(mutedByEnvironment(), error, showAfter);
         // ensurePane may show the browser while it is being adopted. Playback
         // belongs behind the island page, so the hidden path hides it again.
-        if (ok && !showAfter) runtime::pane().hide();
+        if (ok && !showAfter) runtime::hidePane();
         if (!ok) setNotice(error.empty() ? L"Brave did not start." : error);
         starting = false;
         postChanged();
@@ -171,7 +176,7 @@ void beginSync() {
             setNotice(error.empty() ? L"Brave did not start." : error);
             return;
         }
-        runtime::pane().hide();
+        runtime::hidePane();
         std::wstring detail;
         bool ok = false;
         {
@@ -284,7 +289,7 @@ void open() {
             std::lock_guard<std::mutex> lock(stateGate);
             current.library = library::snapshot();
         }
-        if (runtime::install().found() && !runtime::pane().alive()) startPane(false);
+        if (runtime::install().found() && !runtime::paneAlive()) startPane(false);
     }
     tick();
 }
@@ -296,8 +301,8 @@ void tick() {
     if (!initialized || quitting) return;
     pollActiveUntil = GetTickCount64() + 3000;
     std::lock_guard<std::mutex> lock(stateGate);
-    current.paneAlive = runtime::pane().alive();
-    current.paneVisible = current.paneAlive && runtime::pane().visible();
+    current.paneAlive = runtime::paneAlive();
+    current.paneVisible = runtime::paneVisible();
     current.starting = starting.load();
     current.syncing = syncing.load();
     current.library = library::snapshot();
@@ -393,17 +398,16 @@ void togglePane() {
         return;
     }
 #endif
-    auto& pane = runtime::pane();
-    if (!pane.alive()) {
+    if (!runtime::paneAlive()) {
         startPane(true);
         return;
     }
-    if (pane.visible()) pane.hide();
-    else pane.show(true);
+    if (runtime::paneVisible()) runtime::hidePane();
+    else runtime::showPane();
     {
         std::lock_guard<std::mutex> lock(stateGate);
-        current.paneAlive = pane.alive();
-        current.paneVisible = pane.visible();
+        current.paneAlive = runtime::paneAlive();
+        current.paneVisible = runtime::paneVisible();
     }
 }
 

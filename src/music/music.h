@@ -135,6 +135,10 @@ public:
     bool show(bool foreground = true);
     bool hide();
     bool setMuted(bool mute);
+    // True when the running pane was launched with Chromium's process-wide
+    // --mute-audio. That switch cannot be undone for a live process, so a
+    // normal (audible) start must never adopt such a pane.
+    bool mutedLaunch();
     // Dismiss button prompts, ask the window to close, then make sure the whole
     // process group is gone. Reports which path was taken in *how.
     void shutdown(std::wstring* how = nullptr);
@@ -274,7 +278,19 @@ void refreshFilters();
 
 Pane& pane();
 cdp::Session& session();
+// Pane state reads and maintenance for worker threads, serialized with pane
+// start/stop so a poll tick cannot touch a handle that is being replaced.
+bool paneAlive();
+bool paneVisible();
+void showPane();
+void hidePane();
+void maintainPane();
 bool ensurePane(bool mute, std::wstring& error, bool show);
+// Keeps the pane's Windows audio session aligned with the launch mode, under
+// the same gate as pane start/stop. Probes stay muted for the pane's whole life;
+// a normal pane clears a remembered per-app mute once, when its first session
+// appears, and never again for that pane.
+void maintainMute(bool probe);
 void stopPane(std::wstring* how);
 // Island exit: drop the DevTools socket and our process handles, leaving the
 // browser and its playback running for the next launch.

@@ -8,6 +8,7 @@
 #include <psapi.h>
 #include <shellapi.h>
 #include <shlobj.h>
+#include <tlhelp32.h>
 #include <wrl/client.h>
 
 #include <algorithm>
@@ -92,6 +93,70 @@ BOOL CALLBACK findWindow(HWND window, LPARAM param) {
         search->any = window;
     }
     return TRUE;
+}
+
+// The command line the running process was actually started with. Chromium's
+// --mute-audio is process-wide and cannot be undone at runtime, so the only
+// way to know whether a pane can ever be audible is to read its launch line.
+std::wstring processCommandLine(DWORD pid) {
+    using QueryProcess = LONG(NTAPI*)(HANDLE, ULONG, PVOID, ULONG, PULONG);
+    static QueryProcess query = []() -> QueryProcess {
+        HMODULE module = GetModuleHandleW(L"ntdll.dll");
+        return module ? reinterpret_cast<QueryProcess>(GetProcAddress(module, "NtQueryInformationProcess"))
+                      : nullptr;
+    }();
+    if (!query || !pid) return {};
+    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!process) return {};
+    struct CommandLine {
+        USHORT length;
+        USHORT maximum;
+        PWSTR buffer;
+    };
+    constexpr ULONG kProcessCommandLineInformation = 60;
+    ULONG size = 0;
+    query(process, kProcessCommandLineInformation, nullptr, 0, &size);
+    std::wstring result;
+    if (size > sizeof(CommandLine) && size < 65536) {
+        std::vector<unsigned char> buffer(size + sizeof(wchar_t), 0);
+        ULONG needed = 0;
+        if (query(process, kProcessCommandLineInformation, buffer.data(), size, &needed) >= 0) {
+            auto* text = reinterpret_cast<CommandLine*>(buffer.data());
+            if (text->buffer && text->length) result.assign(text->buffer, text->length / sizeof(wchar_t));
+        }
+    }
+    CloseHandle(process);
+    return result;
+}
+
+// Every descendant of the pane's root process. An attached pane has no job
+// handle, so this is how its Chromium children (including the audio service)
+// are found for session muting.
+std::vector<DWORD> descendantProcesses(DWORD root) {
+    std::vector<DWORD> children;
+    std::vector<std::pair<DWORD, DWORD>> links;
+    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snapshot != INVALID_HANDLE_VALUE) {
+        PROCESSENTRY32W entry{sizeof(PROCESSENTRY32W)};
+        if (Process32FirstW(snapshot, &entry)) {
+            do {
+                links.emplace_back(entry.th32ProcessID, entry.th32ParentProcessID);
+            } while (Process32NextW(snapshot, &entry));
+        }
+        CloseHandle(snapshot);
+    }
+    std::vector<DWORD> pending{root};
+    while (!pending.empty()) {
+        const DWORD parent = pending.back();
+        pending.pop_back();
+        for (const auto& [pid, ppid] : links) {
+            if (ppid != parent) continue;
+            if (std::find(children.begin(), children.end(), pid) != children.end()) continue;
+            children.push_back(pid);
+            pending.push_back(pid);
+        }
+    }
+    return children;
 }
 
 struct ComponentInfo {
@@ -680,11 +745,31 @@ bool Pane::show(bool foreground) {
     return true;
 }
 
+bool Pane::mutedLaunch() {
+    const std::wstring command = processCommandLine(pid_);
+    const std::wstring flag = L"--mute-audio";
+    for (size_t at = command.find(flag); at != std::wstring::npos; at = command.find(flag, at + 1)) {
+        const bool start = at == 0 || command[at - 1] == L' ' || command[at - 1] == L'"';
+        const size_t end = at + flag.size();
+        const bool stop = end == command.size() || command[end] == L' ' || command[end] == L'"';
+        if (start && stop) return true;
+    }
+    return false;
+}
+
 bool Pane::setMuted(bool mute) {
     // Both layers: the launch flag silences the output, and this silences the
     // process' own audio session in case the flag is ever dropped. An attached
     // pane may predate this island process, so the launch flag is not a gate.
-    return muteProcessAudio(processes(), mute);
+    std::vector<DWORD> pids = processes();
+    if (pid_) {
+        // Chromium's audio service is a child process; without the job handle
+        // an attached pane would otherwise mute only the browser process.
+        for (DWORD child : descendantProcesses(pid_)) {
+            if (std::find(pids.begin(), pids.end(), child) == pids.end()) pids.push_back(child);
+        }
+    }
+    return muteProcessAudio(pids, mute);
 }
 
 bool muteProcessAudio(const std::vector<DWORD>& pids, bool mute) {
@@ -886,6 +971,7 @@ std::vector<ProcessMemory> Pane::memoryDetail() {
 void Pane::shutdown(std::wstring* how) {
     std::wstring report;
     bool graceful = false;
+    bool ended = false;
     // A measurement run uses its own profile and must never write the installed
     // app's settings; the pane geometry in particular, since that is where the
     // person's pane reopens.
@@ -915,6 +1001,7 @@ void Pane::shutdown(std::wstring* how) {
         }
         if (WaitForSingleObject(process_, 2600) == WAIT_OBJECT_0) {
             graceful = true;
+            ended = true;
             report = L"the browser closed by itself";
         } else {
             report = L"the browser did not exit in 2.6 s; the process group was ended";
@@ -925,10 +1012,31 @@ void Pane::shutdown(std::wstring* how) {
         // GPU process is left behind, which is the measured requirement.
         TerminateJobObject(job_, 0);
     } else if (process_) {
-        TerminateProcess(process_, 0);
+        // Termination is a separate, on-demand right: an adopted pane should
+        // still be usable read-only when its ACL does not allow killing it.
+        HANDLE terminate = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pid_);
+        if (terminate) {
+            TerminateProcess(terminate, 0);
+            ended = WaitForSingleObject(terminate, 5000) == WAIT_OBJECT_0;
+            CloseHandle(terminate);
+        }
+        // An attached pane has no job handle, so its renderer and audio service
+        // would otherwise hold the profile open and block the replacement.
+        std::vector<HANDLE> children;
+        for (DWORD child : descendantProcesses(pid_)) {
+            HANDLE handle = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, child);
+            if (!handle) continue;
+            TerminateProcess(handle, 0);
+            children.push_back(handle);
+        }
+        // Wait for the whole tree before a replacement opens the same profile.
+        for (HANDLE handle : children) {
+            WaitForSingleObject(handle, 2000);
+            CloseHandle(handle);
+        }
     }
     if (process_) {
-        WaitForSingleObject(process_, 3000);
+        if (WaitForSingleObject(process_, 3000) == WAIT_OBJECT_0) ended = true;
         CloseHandle(process_);
         process_ = nullptr;
     }
@@ -936,9 +1044,10 @@ void Pane::shutdown(std::wstring* how) {
         CloseHandle(job_);
         job_ = nullptr;
     }
-    if (!measurement && pid_ && saved.panePid == pid_) {
-        // An explicit close is the one path that should forget the pane. A
-        // detach leaves PanePid in place for the next island to attach.
+    if (!measurement && ended && pid_ && saved.panePid == pid_) {
+        // An explicit close is the one path that should forget the pane, and
+        // only once its process is really gone; otherwise the next launch still
+        // needs the pid to attach or retry instead of starting a locked profile.
         saved.panePid = 0;
         saved.debugPort = 0;
         savedChanged = true;

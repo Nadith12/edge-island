@@ -121,6 +121,8 @@ std::wstring documentScriptId;
 // When the current DevTools operation started, in ms; 0 when nothing is in
 // flight. A switch must never be able to wait on a page indefinitely.
 std::atomic<unsigned long long> operationStarted{};
+// The pane whose remembered Windows mute has already been cleared once.
+std::atomic<DWORD> audioClearedPid{};
 constexpr unsigned long long OperationDeadlineMs = 20000;
 
 bool armDocumentScript(bool force) {
@@ -210,9 +212,38 @@ int freePort() {
 
 bool ensurePane(bool mute, std::wstring& error, bool show) {
     std::lock_guard<std::recursive_mutex> operation(operationGate);
+    // A pane left by a muted verification run carries Chromium's process-wide
+    // --mute-audio for its whole life. Adopting it would make the product play
+    // into a silenced process while the page still reports "playing", so a
+    // normal start ends that pane and starts a clean one instead.
+    auto silencedLeftover = [&] { return !mute && currentPane.alive() && currentPane.mutedLaunch(); };
+    // A muted pane we cannot end must not be followed by a second browser on
+    // the same locked profile; report it instead of a generic start failure.
+    auto leftoverRunning = [](DWORD pid) {
+        if (!pid) return false;
+        HANDLE handle = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+        if (!handle) return false;
+        const bool running = WaitForSingleObject(handle, 0) == WAIT_TIMEOUT;
+        CloseHandle(handle);
+        return running;
+    };
+    bool replacing = false;
     if (currentPane.alive() && currentSession.isOpen()) {
-        if (show) currentPane.show(true); else currentPane.hide();
-        return true;
+        if (silencedLeftover()) {
+            documentArmed = false;
+            documentScriptId.clear();
+            currentSession.close();
+            const DWORD old = currentSettings.panePid;
+            currentPane.shutdown(nullptr);
+            if (leftoverRunning(old)) {
+                error = L"The silent test player could not be closed. Close it in Task Manager and open the player again.";
+                return false;
+            }
+            replacing = true;
+        } else {
+            if (show) currentPane.show(true); else currentPane.hide();
+            return true;
+        }
     }
     if (!braveInstall.found()) braveInstall = detectBrave();
     if (!braveInstall.found()) {
@@ -225,11 +256,23 @@ bool ensurePane(bool mute, std::wstring& error, bool show) {
         documentArmed = false;
         documentScriptId.clear();
         if (currentSession.open(currentPane.debugPort(), error)) {
-            armDocumentScript(false);
-            if (show) currentPane.show(true); else currentPane.hide();
-            return true;
+            if (silencedLeftover()) {
+                currentSession.close();
+                const DWORD old = currentSettings.panePid;
+                currentPane.shutdown(nullptr);
+                if (leftoverRunning(old)) {
+                    error = L"The silent test player could not be closed. Close it in Task Manager and open the player again.";
+                    return false;
+                }
+                replacing = true;
+            } else {
+                armDocumentScript(false);
+                if (show) currentPane.show(true); else currentPane.hide();
+                return true;
+            }
+        } else {
+            currentSession.close();
         }
-        currentSession.close();
     }
     // Attach to the pane a previous island process left playing. Same profile,
     // same page, same DevTools port; this is what makes playback survive an
@@ -237,20 +280,31 @@ bool ensurePane(bool mute, std::wstring& error, bool show) {
     if (!currentPane.alive() && currentSettings.panePid && currentSettings.debugPort > 0) {
         if (currentPane.attachExisting(currentSettings.panePid, currentSettings.debugPort,
                                        currentSettings.profileDir)) {
-            if (currentSession.open(currentPane.debugPort(), error)) {
+            if (silencedLeftover()) {
+                // The pane predates this island and was started for a muted run.
+                // Chromium's flag cannot be lifted, so end it and start fresh.
+                const DWORD old = currentSettings.panePid;
+                currentPane.shutdown(nullptr);
+                if (leftoverRunning(old)) {
+                    error = L"The silent test player could not be closed. Close it in Task Manager and open the player again.";
+                    return false;
+                }
+                replacing = true;
+            } else if (currentSession.open(currentPane.debugPort(), error)) {
                 started = true;
                 documentArmed = false;
                 documentScriptId.clear();
                 armDocumentScript(false);
-                if (mute) currentPane.setMuted(true);
                 if (show) currentPane.show(true); else currentPane.hide();
                 refreshFilters();
                 return true;
+            } else {
+                // The browser outlived its DevTools port and cannot be controlled.
+                // End it before a fresh start so the profile is not left locked.
+                currentSession.close();
+                currentPane.shutdown(nullptr);
+                replacing = true;
             }
-            // The browser outlived its DevTools port and cannot be controlled.
-            // End it before a fresh start so the profile is not left locked.
-            currentSession.close();
-            currentPane.shutdown(nullptr);
         }
     }
     const int port = freePort();
@@ -278,7 +332,16 @@ bool ensurePane(bool mute, std::wstring& error, bool show) {
     std::vector<wchar_t> flags(2048);
     DWORD flagLength = GetEnvironmentVariableW(L"EDGEISLAND_MUSIC_FLAGS", flags.data(), DWORD(flags.size()));
     if (flagLength && flagLength < flags.size()) options.extraArgs = flags.data();
-    if (!currentPane.start(options)) {
+    bool startedPane = currentPane.start(options);
+    if (!startedPane && replacing) {
+        // The replacement follows a pane we just ended. Its children can still
+        // hold the profile for a moment, so one bounded retry is what turns
+        // "no player" into sound after a muted leftover is replaced.
+        trace(L"pane.retry");
+        std::this_thread::sleep_for(std::chrono::milliseconds(600));
+        startedPane = currentPane.start(options);
+    }
+    if (!startedPane) {
         error = currentPane.error();
         return false;
     }
@@ -301,10 +364,53 @@ bool ensurePane(bool mute, std::wstring& error, bool show) {
         currentSettings.panePid = currentPane.pid();
         saveSettings(currentSettings);
     }
-    if (mute) currentPane.setMuted(true);
     if (show) currentPane.show(true); else currentPane.hide();
     refreshFilters();
     return true;
+}
+
+bool paneAlive() {
+    std::lock_guard<std::recursive_mutex> operation(operationGate);
+    return currentPane.alive();
+}
+
+bool paneVisible() {
+    std::lock_guard<std::recursive_mutex> operation(operationGate);
+    return currentPane.alive() && currentPane.visible();
+}
+
+void showPane() {
+    std::lock_guard<std::recursive_mutex> operation(operationGate);
+    currentPane.show(true);
+}
+
+void hidePane() {
+    std::lock_guard<std::recursive_mutex> operation(operationGate);
+    currentPane.hide();
+}
+
+void maintainPane() {
+    std::lock_guard<std::recursive_mutex> operation(operationGate);
+    currentPane.maintain();
+}
+
+void maintainMute(bool probe) {
+    // Called from the page poller: the same gate as start/stop means a pane
+    // cannot be replaced while its job handle or pid is being read here.
+    std::lock_guard<std::recursive_mutex> operation(operationGate);
+    if (!currentPane.alive()) return;
+    if (probe) {
+        // A verification pane is silent by contract, including an audio session
+        // the page opens after the pane started.
+        currentPane.setMuted(true);
+        return;
+    }
+    const DWORD pid = currentPane.pid();
+    if (!pid || audioClearedPid.load() == pid) return;
+    if (currentPane.mutedLaunch()) return;
+    if (!currentPane.setMuted(false)) return;   // no audio session yet
+    audioClearedPid = pid;
+    trace(L"audio.unmuted");
 }
 
 void stopPane(std::wstring* how) {
