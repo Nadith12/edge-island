@@ -976,6 +976,10 @@ ContextTarget contextTarget(Surface kind,int action,size_t appIndex,size_t appCo
     return ContextTarget::None;
 }
 
+// These two are not Action values; reusing 1/2 would collide with Start and
+// Music and make the Music row open Windows settings.
+constexpr int NotificationsPage=2001, WindowsNotificationSettings=2002;
+
 // The dock's bell/clock menu is now the only place the four island commands
 // live, apart from the tray icon, which is Exit's second home.
 HMENU buildNotificationMenu(){
@@ -984,8 +988,8 @@ HMENU buildNotificationMenu(){
     AppendMenuW(m,MF_STRING,Quick,L"Quick controls");
     AppendMenuW(m,MF_STRING,Music,L"Music");
     AppendMenuW(m,MF_SEPARATOR,0,nullptr);
-    AppendMenuW(m,MF_STRING,1,L"Edge Island notifications");
-    AppendMenuW(m,MF_STRING,2,L"Windows notification settings");
+    AppendMenuW(m,MF_STRING,NotificationsPage,L"Edge Island notifications");
+    AppendMenuW(m,MF_STRING,WindowsNotificationSettings,L"Windows notification settings");
     AppendMenuW(m,MF_SEPARATOR,0,nullptr);
     AppendMenuW(m,MF_STRING,Quit,L"Exit Edge Island");
     return m;
@@ -995,8 +999,8 @@ void showNotificationMenu(){
     POINT p{};GetCursorPos(&p);SetForegroundWindow(dock.hwnd);menuOpen=true;
     int id=TrackPopupMenu(m,TPM_RETURNCMD|TPM_RIGHTBUTTON,p.x,p.y,0,dock.hwnd,nullptr);
     menuOpen=false;DestroyMenu(m);
-    if(id==1)selectPage(Page::Notices);
-    else if(id==2)openUri(L"ms-settings:notifications");
+    if(id==NotificationsPage)selectPage(Page::Notices);
+    else if(id==WindowsNotificationSettings)openUri(L"ms-settings:notifications");
     else if(id)invoke(dock,id,0,0);
 }
 void showToastAllowMenu(){

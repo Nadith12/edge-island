@@ -843,16 +843,17 @@ int main() {
 
         HMENU m = buildNotificationMenu();
         wchar_t text[80]{};
-        auto item = [&](int i, UINT id, const wchar_t* label) {
-            return GetMenuItemID(m, i) == int(id) && GetMenuStringW(m, i, text, 80, MF_BYPOSITION) > 0 && !wcscmp(text, label);
+        auto item = [&](int i, int id, const wchar_t* label) {
+            return GetMenuItemID(m, i) == UINT(id) && GetMenuStringW(m, i, text, 80, MF_BYPOSITION) > 0 && !wcscmp(text, label);
         };
         check(GetMenuItemCount(m) == 8, "the bell menu holds the four island commands plus separators");
         check(item(0, Options, L"Island settings"), "the bell menu still opens Island settings");
         check(item(1, Quick, L"Quick controls"), "the bell menu still opens Quick controls");
         check(item(2, Music, L"Music"), "the bell menu still opens Music");
-        check(item(4, 1, L"Edge Island notifications"), "the bell menu still opens Island notifications");
-        check(item(5, 2, L"Windows notification settings"), "the bell menu still opens Windows notification settings");
+        check(item(4, NotificationsPage, L"Edge Island notifications"), "the bell menu still opens Island notifications");
+        check(item(5, WindowsNotificationSettings, L"Windows notification settings"), "the bell menu still opens Windows notification settings");
         check(item(7, Quit, L"Exit Edge Island"), "the bell menu still exits Edge Island");
+        check(Music != WindowsNotificationSettings, "the Music row cannot collide with Windows settings");
         DestroyMenu(m);
     }
 
