@@ -962,7 +962,7 @@ void applyPreference(int action){
     }
     renderDocks(); renderIslands(); render(panel);
 }
-void showBellMenu(){
+void showNotificationMenu(){
     HMENU m=CreatePopupMenu();
     AppendMenuW(m,MF_STRING,1,L"Edge Island notifications");
     AppendMenuW(m,MF_STRING,2,L"Windows notification settings");
@@ -1740,7 +1740,7 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
             if(!appmenu::show(hwnd,point,apps[size_t(action-AppFirst)]))menuOpen=false;
             return 0;
         }
-        if(v->kind==Surface::Dock && action==Bell){showBellMenu();return 0;}
+        if(v->kind==Surface::Dock && (action==Bell || action==Clock)){showNotificationMenu();return 0;}
         if(v->kind==Surface::Island && page==Page::Capture && v->hot>=SlotFirst && v->hot<SlotFirst+6){auto i=v->hot-SlotFirst;slots[i].clear();saveCardValue(L"Shortcuts",std::to_wstring(i),L"");render(*v);}else menu(hwnd,*v);
         return 0;}
     case WM_ACTIVATE:if(v==&panel && LOWORD(wp)==WA_INACTIVE && !menuOpen && !modalCard) dismiss();return 0;

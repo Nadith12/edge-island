@@ -9,11 +9,12 @@
 // switch to a window, or close windows gracefully with WM_CLOSE.
 namespace appmenu {
 constexpr UINT Closed = WM_APP + 63;
-enum class Key { None, Close, Next, Previous, First, Last, Invoke };
+enum class Key { None, Close, Next, Previous, First, Last, Invoke, Remove };
 Key keyCommand(WORD vk);
-bool open();
 void close();
 bool show(HWND owner, POINT anchor, const DockApp& app);
+// Logical pixels available for the menu between the work-area edges.
+int heightBudget(const RECT& work, float scale, int gap = 8);
 // Pure placement, also used by the harness: the whole menu stays inside work.
 POINT placedAt(POINT anchor, SIZE size, const RECT& work, int gap = 8);
 }

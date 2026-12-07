@@ -56,18 +56,18 @@ Right-clicking an app in the dock opens Edge Island's own menu, drawn with the i
 - **Recent** — up to six destinations from Windows' documented `IApplicationDocumentLists` store for that app's exact AUMID. Windows records these itself; Edge Island does not read browser history.
 - **Windows** — one row per live window. The title switches to that window; the **×** on the row closes that one window with `WM_CLOSE`.
 - **Close window** / **Close all windows** — `WM_CLOSE` to each live window, never `TerminateProcess`, so an app keeps the right to show its unsaved-work prompt.
-- **Keyboard** — Up/Down, Home/End, Enter and Escape. Clicking outside or pressing Escape dismisses it. The menu is created with `WS_EX_NOACTIVATE` and never takes the foreground, so the window you right-clicked keeps focus. It is clamped inside the display's work area, so it never runs off an edge.
+- **Keyboard** — Up/Down, Home/End, Enter, Delete (close the selected window) and Escape. Clicking outside or pressing Escape dismisses it. The menu is created with `WS_EX_NOACTIVATE` and never takes the foreground, so the window you right-clicked keeps focus. It is clamped inside the display's work area, so it never runs off an edge; a tall menu sheds window rows first, then recent rows, so the note and **Close all windows** still fit a short or zoomed display.
 
 ### What it deliberately does not show
 
 Windows exposes no documented way for a third-party taskbar to read another application's jump list. The custom categories a browser writes — Chrome's **Most visited**, **Recently closed** and its own **Tasks** — live in a private compound-file format under `%APPDATA%\Microsoft\Windows\Recent\CustomDestinations`. Edge Island does not parse that format and does not hook Explorer's taskband, so it cannot reproduce those categories.
 
-Pin and unpin are absent for the same reason. Windows 11 no longer honours the shell `taskbarpin` and `taskbarunpin` verbs for third-party callers: on the verification machine `ShellExecuteEx("taskbarpin")` returned success but merely ran the app, and no pin appeared. `Windows.UI.Shell.TaskbarManager` only lets an app request a pin for **itself**, and the one remaining route writes Explorer's private `Taskband` binary blob — patching Explorer's storage, which this project does not do. The menu states **“Windows doesn't expose pinning or app tasks to other apps.”** instead of showing an entry that does nothing. The favourite star on individual jump-list entries is out of scope for the same reason. Pin and unpin still work normally from Windows' own menu and survive an Explorer restart because they are Explorer's real pins; Edge Island simply cannot perform them.
+Pin and unpin are absent for the same reason. Windows 11 no longer honours the shell `taskbarpin` and `taskbarunpin` verbs for third-party callers: on the verification machine `ShellExecuteEx("taskbarpin")` returned success but merely ran the app, and no pin appeared. `Windows.UI.Shell.TaskbarManager` only lets an app request a pin for **itself**. The routes that remain are unsupported — writing Explorer's private `Taskband` binary blob, or automating Explorer's own taskbar menu — and this project does neither. The menu states **“Windows doesn't expose pinning or app tasks to other apps.”** instead of showing an entry that does nothing. The favourite star on individual jump-list entries is out of scope for the same reason. Pin and unpin still work normally from Windows' own menu and survive an Explorer restart because they are Explorer's real pins; Edge Island simply cannot perform them.
 
 ## The notification button
 
 - **Left-click** the dock's bell, or the clock: Windows' own notification centre. Edge Island sends the documented **Win+N** shortcut, waits for the shell's flyout to own the foreground, and falls back to `ms-actioncenter:` if the key was refused. If the centre is already open, the same click closes it. If both routes are refused, Edge Island posts a notice saying so rather than pretending it opened.
-- **Right-click** the bell: a small menu with **Edge Island notifications** and **Windows notification settings**.
+- **Right-click** the bell or the clock: a small menu with **Edge Island notifications** and **Windows notification settings**.
 - **Shift-click** the bell: Edge Island's own Notices page.
 - The **bell tab inside the island** still opens Edge Island's Notices page, and clicking a notification banner still opens that notification. The click-to-open behaviour that the Notices card relies on is unchanged.
 
@@ -153,14 +153,14 @@ The source archive includes `tests/`, including the harness. The full MSIX packa
 
 ### Tests
 
-The harness includes the production `main.cpp`, so its settings, layout and menu-placement checks run against the real code. It reports **262 checks**. Measured on this machine, the 1.3.4 tree's harness reports **252**; this release adds **10** checks (menu placement at all four work-area edges, an oversized menu, and the five keyboard mappings). The **221** figure in the 1.3.4 notes did not match the harness that was actually shipped: that tests folder already contained 31 more assertions than the note claimed, and none were removed. The count below is measured, not asserted.
+The harness includes the production `main.cpp`, so its settings, layout and menu-placement checks run against the real code. It reports **263 checks**. Measured on this machine, the 1.3.4 tree's harness reports **252**; this release adds **11** checks (menu placement at all four work-area edges, placement at the work-area height budget, and six keyboard mappings). The **221** figure in the 1.3.4 notes did not match the harness that was actually shipped: that tests folder already contained 31 more assertions than the note claimed, and none were removed. The count below is measured, not asserted.
 
 ```bat
 tests\build_harness.cmd
 work\island_harness8.exe
 ```
 
-It reports **262 checks passed, 0 failed** on this machine. The harness covers:
+It reports **263 checks passed, 0 failed** on this machine. The harness covers:
 
 - notification delivery while suppression is active (payload retention),
 - per-app allow-list decisions and exact AUMID matching,

@@ -4,7 +4,9 @@
 #include <shobjidl.h>
 #include <shlobj.h>
 #include <shlwapi.h>
+#include <shellscalingapi.h>
 #include <windowsx.h>
+#pragma comment(lib,"shcore.lib")
 #include <wrl/client.h>
 #include <algorithm>
 #include <cmath>
@@ -24,7 +26,6 @@ constexpr int MaxRecent = 6, MaxWindowRows = 8;
 struct Recent {
     std::wstring label, full;
     std::vector<BYTE> id;
-    bool link{};
 };
 struct Row {
     enum class Kind { Recent, Window, CloseAll } kind{Kind::Recent};
@@ -43,7 +44,7 @@ struct Elem {
 HWND window{}, ownerWindow{}, foregroundAtOpen{};
 HHOOK keyHook{};
 bool closing{};
-float width{300}, height{100}, scale{1};
+float width{300}, height{100}, scale{1}, widthLimit{4096};
 int hot{-1};
 std::shared_ptr<Bitmap> icon;
 std::wstring title, subtitle, note;
@@ -61,9 +62,9 @@ bool isLink(const std::wstring& path) {
            lower.find(L"://") != std::wstring::npos || lower.rfind(L"microsoft-edge:", 0) == 0;
 }
 
-std::vector<Recent> recentFor(const std::wstring& aumid) {
+std::vector<Recent> recentFor(const std::wstring& aumid, int limit) {
     std::vector<Recent> found;
-    if (aumid.empty()) return found;
+    if (aumid.empty() || limit <= 0) return found;
     ComPtr<IApplicationDocumentLists> lists;
     if (FAILED(CoCreateInstance(CLSID_ApplicationDocumentLists, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&lists))))
         return found;
@@ -74,7 +75,7 @@ std::vector<Recent> recentFor(const std::wstring& aumid) {
     UINT count{};
     if (FAILED(array->GetCount(&count))) return found;
     std::vector<std::wstring> seen;
-    for (UINT i = 0; i < count && int(found.size()) < MaxRecent; ++i) {
+    for (UINT i = 0; i < count && int(found.size()) < limit; ++i) {
         ComPtr<IShellItem> item;
         if (FAILED(array->GetAt(i, IID_PPV_ARGS(&item)))) continue;
         PWSTR name{}, path{};
@@ -89,7 +90,7 @@ std::vector<Recent> recentFor(const std::wstring& aumid) {
         PIDLIST_ABSOLUTE id{};
         if (FAILED(SHGetIDListFromObject(item.Get(), &id)) || !id) continue;
         auto bytes = reinterpret_cast<BYTE*>(id);
-        found.push_back({label, full, std::vector<BYTE>(bytes, bytes + ILGetSize(id)), isLink(full)});
+        found.push_back({label, full, std::vector<BYTE>(bytes, bytes + ILGetSize(id))});
         CoTaskMemFree(id);
         seen.push_back(full);
     }
@@ -105,11 +106,7 @@ std::wstring windowTitle(HWND w) {
 
 void addRow(Row row) { rows.push_back(std::move(row)); }
 
-void buildModel(const DockApp& app) {
-    rows.clear();
-    elems.clear();
-    rowRects.clear();
-    hot = -1;
+void prepare(const DockApp& app) {
     title = text::sanitize(app.label);
     if (title.empty()) title = L"App";
     auto executable = std::filesystem::path(app.exe.empty() ? app.shortcut : app.exe).filename().wstring();
@@ -119,18 +116,27 @@ void buildModel(const DockApp& app) {
         if (!IsWindow(w)) continue;
         if (std::find(windows.begin(), windows.end(), w) == windows.end()) windows.push_back(w);
     }
-    // Windows' own recent/frequent store is the only documented cross-app list.
-    recent = recentFor(app.aumid);
+    // Windows' own recent store is the only documented cross-app list.
+    recent = recentFor(app.aumid, MaxRecent);
+}
+
+// Rebuilt with smaller caps when the menu would not fit the display.
+void buildRows(int recentCap, int windowCap) {
+    rows.clear();
+    elems.clear();
+    rowRects.clear();
+    hot = -1;
     for (auto& entry : recent) {
+        if (int(rows.size()) >= recentCap) break;
         Row row; row.kind = Row::Kind::Recent; row.label = entry.label; row.id = entry.id;
-        row.target = entry.full; row.link = entry.link;
+        row.target = entry.full; row.link = isLink(entry.full);
         addRow(std::move(row));
     }
     if (windows.size() == 1) {
         Row row; row.kind = Row::Kind::CloseAll; row.label = L"Close window";
         addRow(std::move(row));
     } else if (windows.size() > 1) {
-        for (size_t i = 0; i < windows.size() && int(i) < MaxWindowRows; ++i) {
+        for (size_t i = 0; i < windows.size() && int(i) < windowCap; ++i) {
             Row row; row.kind = Row::Kind::Window; row.label = windowTitle(windows[i]); row.window = windows[i];
             addRow(std::move(row));
         }
@@ -146,7 +152,7 @@ void layout() {
         float extra = row.kind == Row::Kind::Window ? 26.f : 0.f;
         wanted = std::max(wanted, text::measure(row.label, 12.4f) + 46.f + extra + PadX);
     }
-    width = std::min(wanted, 360.f);
+    width = std::min({wanted, 360.f, widthLimit});
     elems.clear();
     rowRects.assign(rows.size(), RectF());
     float y = 0.f;
@@ -169,9 +175,11 @@ void layout() {
     }
     if (windows.size() == 1) {
         addRowElem(Elem::Kind::CloseRow);
-    } else if (windows.size() > 1) {
+    } else     if (windows.size() > 1) {
+        int shown = 0;
+        for (auto& row : rows) if (row.kind == Row::Kind::Window) ++shown;
         addSection(L"WINDOWS");
-        for (size_t i = 0; i < windows.size() && int(i) < MaxWindowRows; ++i) addRowElem(Elem::Kind::WindowRow);
+        for (int i = 0; i < shown; ++i) addRowElem(Elem::Kind::WindowRow);
         addRowElem(Elem::Kind::CloseRow);
     }
     if (rows.empty()) {
@@ -365,11 +373,14 @@ LRESULT CALLBACK procedure(HWND w, UINT message, WPARAM wp, LPARAM lp) {
     case MenuKey: {
         switch (keyCommand(WORD(wp))) {
         case Key::Close: close(); break;
-        case Key::Next: moveSelection(-(GetKeyState(VK_SHIFT) < 0 ? 1 : -1)); break;
+        case Key::Next: moveSelection(GetKeyState(VK_SHIFT) < 0 ? -1 : 1); break;
         case Key::Previous: moveSelection(-1); break;
         case Key::First: hot = rows.empty() ? -1 : 0; render(); break;
         case Key::Last: hot = rows.empty() ? -1 : int(rows.size()) - 1; render(); break;
         case Key::Invoke: if (hot < 0 && !rows.empty()) hot = 0; invoke(hot); break;
+        case Key::Remove:
+            if (hot >= 0 && size_t(hot) < rows.size() && rows[size_t(hot)].kind == Row::Kind::Window) invoke(hot, true);
+            break;
         case Key::None: break;
         }
         return 0;
@@ -400,10 +411,18 @@ LRESULT CALLBACK procedure(HWND w, UINT message, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_TIMER:
         if (wp == Watch) {
+            // A window that closed under the menu would leave a Close row that can
+            // no longer do anything; take the whole menu away instead.
+            bool stale = false;
+            for (auto& row : rows)
+                if (row.kind == Row::Kind::Window && !IsWindow(row.window)) { stale = true; break; }
+            if (!stale && !windows.empty() &&
+                std::none_of(windows.begin(), windows.end(), [](HWND w) { return IsWindow(w) != 0; }))
+                stale = true;
             // Alt+Tab or a shell transition moves the foreground; the menu belongs
             // to whatever was in front when it opened.
             HWND current = GetForegroundWindow();
-            if (current && foregroundAtOpen && current != foregroundAtOpen) close();
+            if (stale || (current && foregroundAtOpen && current != foregroundAtOpen)) close();
         }
         return 0;
     case WM_CLOSE: close(); return 0;
@@ -428,8 +447,6 @@ void uninstallHook() {
     if (keyHook) { UnhookWindowsHookEx(keyHook); keyHook = nullptr; }
 }
 }
-
-bool open() { return window && IsWindowVisible(window); }
 
 void close() {
     if (!window) return;
@@ -459,8 +476,14 @@ Key keyCommand(WORD vk) {
     case VK_HOME: return Key::First;
     case VK_END: return Key::Last;
     case VK_RETURN: return Key::Invoke;
+    case VK_DELETE: return Key::Remove;
     }
     return Key::None;
+}
+
+int heightBudget(const RECT& work, float dpiScale, int gap) {
+    int available = int(work.bottom - work.top);
+    return std::max(0, int(available / std::max(.25f, dpiScale)) - gap * 2);
 }
 
 POINT placedAt(POINT anchor, SIZE size, const RECT& work, int gap) {
@@ -480,14 +503,28 @@ bool show(HWND owner, POINT anchor, const DockApp& app) {
     ensureClass();
     ownerWindow = owner;
     icon = app.icon;
-    buildModel(app);
-    layout();
-    scale = std::max(.75f, float(GetDpiForWindow(owner)) / 96.f);
+    HMONITOR monitor = MonitorFromPoint(anchor, MONITOR_DEFAULTTONEAREST);
     MONITORINFO info{sizeof(info)};
-    if (!GetMonitorInfoW(MonitorFromPoint(anchor, MONITOR_DEFAULTTONEAREST), &info)) return false;
-    float room = float(info.rcWork.right - info.rcWork.left) / scale - 16.f;
-    width = std::min(width, std::max(240.f, room));
-    layout();
+    if (!GetMonitorInfoW(monitor, &info)) return false;
+    // The menu is drawn on the pointer's display, not necessarily the dock's.
+    UINT dpiX = 96, dpiY = 96;
+    float dpiScale = 1.f;
+    if (SUCCEEDED(GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &dpiX, &dpiY)) && dpiX) dpiScale = float(dpiX) / 96.f;
+    scale = std::max(.75f, dpiScale);
+    widthLimit = std::max(240.f, float(info.rcWork.right - info.rcWork.left) / scale - 16.f);
+    int budget = heightBudget(info.rcWork, scale);
+    prepare(app);
+    // Drop window rows first, then recent rows, until the whole menu fits. The
+    // honesty note and Close all windows are the last things to go.
+    int recentCap = MaxRecent, windowCap = MaxWindowRows;
+    for (;;) {
+        buildRows(recentCap, windowCap);
+        layout();
+        if (height <= float(budget)) break;
+        if (windowCap > 0 && windows.size() > 1) { --windowCap; continue; }
+        if (recentCap > 0) { --recentCap; continue; }
+        break;
+    }
     int px = int(std::ceil(width * scale)), py = int(std::ceil(height * scale));
     if (!window) {
         window = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
