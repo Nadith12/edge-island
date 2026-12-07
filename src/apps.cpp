@@ -1,6 +1,9 @@
 #include "apps.h"
 #include <dwmapi.h>
 #include <shlobj.h>
+#include <shlwapi.h>
+#include <propkey.h>
+#include <propsys.h>
 #include <wrl/client.h>
 #include <algorithm>
 #include <filesystem>
@@ -43,6 +46,25 @@ std::wstring exe(HWND w) {
     bool ok = QueryFullProcessImageNameW(proc,0,path,&n);
     CloseHandle(proc); return ok ? std::wstring(path,n) : L"";
 }
+std::wstring aumidForShortcut(const std::wstring& path) {
+    Microsoft::WRL::ComPtr<IShellItem2> item;
+    PWSTR value{};
+    if (SUCCEEDED(SHCreateItemFromParsingName(path.c_str(),nullptr,IID_PPV_ARGS(&item))) &&
+        SUCCEEDED(item->GetString(PKEY_AppUserModel_ID,&value)) && value) {
+        std::wstring id(value);
+        CoTaskMemFree(value);
+        return id;
+    }
+    return {};
+}
+
+bool notificationHost(const wchar_t* process) {
+    if (!process) return false;
+    auto file = std::filesystem::path(process).filename().wstring();
+    return !_wcsicmp(file.c_str(),L"ShellExperienceHost.exe") ||
+           !_wcsicmp(file.c_str(),L"ShellHost.exe");
+}
+
 std::shared_ptr<Gdiplus::Bitmap> iconFor(std::wstring const& path,HWND window,std::wstring const& shortcut) {
     // Request a shell image at hover size on a high-DPI display. Preserve its premultiplied alpha.
     const auto& target=shortcut.empty()?path:shortcut;
@@ -122,7 +144,7 @@ std::vector<DockApp> listApps(std::vector<DockApp> const& previous) {
                 if(lower(fs::path(expanded).filename()) == L"explorer.exe") wcscpy_s(target,expanded);
             }
             auto key = lower(*target ? std::wstring(target) : p.wstring());
-            apps.push_back({key,p.stem().wstring(),p.wstring(),{},{}});
+            apps.push_back({key,p.stem().wstring(),p.wstring(),target,aumidForShortcut(p.wstring()),{},{}});
         }
     }
     std::sort(apps.begin(),apps.end(),[](auto const& a,auto const& b){return a.shortcut < b.shortcut;});
@@ -131,7 +153,7 @@ std::vector<DockApp> listApps(std::vector<DockApp> const& previous) {
     for (auto& w : windows) {
         auto key = lower(w.path);
         auto app = std::find_if(apps.begin(),apps.end(),[&](auto& a){return a.key == key;});
-        if (app == apps.end()) apps.push_back({key,w.label,L"",{w.window},{}});
+        if (app == apps.end()) apps.push_back({key,w.label,L"",w.path,L"",{w.window},{}});
         else app->windows.push_back(w.window);
     }
     auto rank = [&](auto const& a) {
@@ -168,4 +190,42 @@ void shellKeys(WORD modifier,WORD key) {
     add(key,false); add(key,true);
     if (modifier) add(modifier,true);
     SendInput(n,inputs,sizeof(INPUT));
+}
+
+bool notificationCentreVisible() {
+    HWND front = GetForegroundWindow();
+    if (!front) return false;
+    wchar_t cls[128]{}; GetClassNameW(front,cls,128);
+    // The flyout's host class is stable across Windows 10 and 11 even when its
+    // title is localised; only trust it when the owning process is a shell host.
+    if (wcscmp(cls,L"Windows.UI.Core.CoreWindow") && wcscmp(cls,L"XamlExplorerHostIslandWindow"))
+        return false;
+    DWORD pid{}; GetWindowThreadProcessId(front,&pid);
+    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,FALSE,pid);
+    if (!process) return false;
+    wchar_t path[32768]{}; DWORD size = 32768;
+    bool named = QueryFullProcessImageNameW(process,0,path,&size)!=0;
+    CloseHandle(process);
+    return named && notificationHost(path);
+}
+
+NoticeRoute openNotificationCentre() {
+    // Win+N is Microsoft's documented shortcut for the notification centre on
+    // both Windows 10 and 11. If it is already open, the same key closes it.
+    bool wasOpen = notificationCentreVisible();
+    bool wanted = !wasOpen;
+    shellKeys(VK_LWIN,'N');
+    for (int i=0;i<10;++i) {
+        Sleep(30);
+        if (notificationCentreVisible()==wanted) return NoticeRoute::Shortcut;
+    }
+    // The documented shortcut was refused (a filter or a shell policy). The URI
+    // is the graceful second route on Windows 10 1809+ and Windows 11.
+    if ((INT_PTR)ShellExecuteW(nullptr,L"open",L"ms-actioncenter:",nullptr,nullptr,SW_SHOWNORMAL)>32) {
+        for (int i=0;i<10;++i) {
+            Sleep(30);
+            if (notificationCentreVisible()) return NoticeRoute::Uri;
+        }
+    }
+    return NoticeRoute::None;
 }

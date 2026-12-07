@@ -70,7 +70,100 @@ void setBrightnessTarget(const std::wstring& source) {
     harnessBrightnessTarget = source;
 }
 
-int main() {
+int encoderClsid(const wchar_t* mime, CLSID* clsid) {
+    UINT count{}, bytes{};
+    GetImageEncodersSize(&count, &bytes);
+    if (!bytes) return -1;
+    auto info = static_cast<ImageCodecInfo*>(malloc(bytes));
+    if (!info) return -1;
+    GetImageEncoders(count, bytes, info);
+    int found = -1;
+    for (UINT i = 0; i < count; ++i)
+        if (!wcscmp(info[i].MimeType, mime)) { *clsid = info[i].Clsid; found = int(i); break; }
+    free(info);
+    return found;
+}
+
+void saveWindow(HWND w, const wchar_t* path) {
+    RECT r{}; GetWindowRect(w, &r);
+    int width = r.right - r.left, height = r.bottom - r.top;
+    if (width <= 0 || height <= 0) return;
+    HDC dc = GetDC(nullptr);
+    HDC memory = CreateCompatibleDC(dc);
+    BITMAPINFO bi{};
+    bi.bmiHeader = {sizeof(BITMAPINFOHEADER), width, -height, 1, 32, BI_RGB};
+    void* pixels{};
+    HBITMAP dib = CreateDIBSection(memory, &bi, DIB_RGB_COLORS, &pixels, nullptr, 0);
+    if (pixels && dib) {
+        auto old = SelectObject(memory, dib);
+        BOOL ok = PrintWindow(w, memory, PW_RENDERFULLCONTENT);
+        GdiFlush();
+        auto p = static_cast<DWORD*>(pixels);
+        int opaque = 0;
+        for (int i = 0; i < width * height; ++i) if ((p[i] >> 24) != 0) ++opaque;
+        std::printf("printwindow=%d opaque=%d of %d\n", ok ? 1 : 0, opaque, width * height);
+        Bitmap shot(width, height, width * 4, PixelFormat32bppPARGB, static_cast<BYTE*>(pixels));
+        CLSID png{};
+        if (encoderClsid(L"image/png", &png) >= 0) shot.Save(path, &png);
+        SelectObject(memory, old);
+    }
+    if (dib) DeleteObject(dib);
+    DeleteDC(memory);
+    ReleaseDC(nullptr, dc);
+}
+
+void saveScreen(const wchar_t* path) {
+    int x = GetSystemMetrics(SM_XVIRTUALSCREEN), y = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    int w = GetSystemMetrics(SM_CXVIRTUALSCREEN), h = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    HDC screen = GetDC(nullptr);
+    HDC memory = CreateCompatibleDC(screen);
+    BITMAPINFO bi{};
+    bi.bmiHeader = {sizeof(BITMAPINFOHEADER), w, -h, 1, 32, BI_RGB};
+    void* pixels{};
+    HBITMAP dib = CreateDIBSection(memory, &bi, DIB_RGB_COLORS, &pixels, nullptr, 0);
+    if (pixels && dib) {
+        auto old = SelectObject(memory, dib);
+        // CAPTUREBLT includes the layered Edge Island surfaces; plain SRCCOPY
+        // can skip them on some composited desktops.
+        BitBlt(memory, 0, 0, w, h, screen, x, y, SRCCOPY | CAPTUREBLT);
+        GdiFlush();
+        Bitmap shot(w, h, w * 4, PixelFormat32bppPARGB, static_cast<BYTE*>(pixels));
+        CLSID png{};
+        if (encoderClsid(L"image/png", &png) >= 0) shot.Save(path, &png);
+        SelectObject(memory, old);
+    }
+    if (dib) DeleteObject(dib);
+    DeleteDC(memory);
+    ReleaseDC(nullptr, screen);
+}
+
+// Two throwaway windows with neutral titles so the preview never captures the
+// user's real documents from the documented recent-destinations list.
+void previewMenu(bool twoWindows) {
+    HWND first = CreateWindowExW(0, L"STATIC", L"Quarterly report", WS_POPUP | WS_VISIBLE, -4000, -4000, 200, 60, nullptr, nullptr, instance, nullptr);
+    HWND second = CreateWindowExW(0, L"STATIC", L"Invoices", WS_POPUP | WS_VISIBLE, -4000, -4000, 200, 60, nullptr, nullptr, instance, nullptr);
+    DockApp demo;
+    demo.key = L"preview.exe"; demo.label = L"Google Chrome"; demo.exe = L"C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe";
+    demo.windows.push_back(first);
+    if (twoWindows) demo.windows.push_back(second);
+    RECT work{}; SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+    POINT anchor{(work.left + work.right) / 2, work.bottom - 10};
+    if (!appmenu::show(GetDesktopWindow(), anchor, demo)) { std::printf("menu preview failed\n"); return; }
+    Sleep(350);
+    HWND menu = FindWindowW(L"EdgeIsland.AppMenu", nullptr);
+    RECT mr{};
+    if (menu) GetWindowRect(menu, &mr);
+    std::printf("menu hwnd=%p visible=%d rect=%ld,%ld,%ld,%ld anchor=%ld,%ld dpi=%u work=%ld,%ld,%ld,%ld\n",
+                (void*)menu, menu ? IsWindowVisible(menu) : 0, mr.left, mr.top, mr.right, mr.bottom,
+                anchor.x, anchor.y, GetDpiForWindow(GetDesktopWindow()),
+                work.left, work.top, work.right, work.bottom);
+    saveScreen(twoWindows ? L"work\\menu-preview.png" : L"work\\menu-preview-single.png");
+    if (menu) saveWindow(menu, twoWindows ? L"work\\menu-window.png" : L"work\\menu-window-single.png");
+    appmenu::close();
+    DestroyWindow(first); DestroyWindow(second);
+}
+
+int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     std::printf("start\n");
     GdiplusStartupInput gdiInput;
@@ -794,6 +887,32 @@ int main() {
     content::notice(L"\u200D\uFE0F");
     check(content::notices.size()==1,"an invisible-only notification is dropped instead of shown blank");
     content::notices.clear();
+
+    // Item 10: the menu's screen placement and keyboard mapping are pure functions
+    // of the work area, so they are checked without a real right-click.
+    {
+        RECT work{100, 50, 1380, 900};
+        POINT right = appmenu::placedAt(POINT{1380, 900}, SIZE{300, 400}, work);
+        check(right.x + 300 <= work.right - 8, "the app menu never runs off the right edge");
+        POINT left = appmenu::placedAt(POINT{100, 900}, SIZE{300, 400}, work);
+        check(left.x >= work.left + 8, "the app menu never runs off the left edge");
+        POINT bottom = appmenu::placedAt(POINT{600, 900}, SIZE{300, 400}, work);
+        check(bottom.y + 400 <= work.bottom - 8, "the app menu never runs off the bottom edge");
+        POINT top = appmenu::placedAt(POINT{600, 60}, SIZE{300, 400}, work);
+        check(top.y >= work.top + 8 && top.y >= 60, "a menu with no room above opens below the anchor");
+        POINT huge = appmenu::placedAt(POINT{600, 900}, SIZE{300, 2000}, work);
+        check(huge.y >= work.top + 8, "an oversized menu is still pinned inside the work area");
+        check(appmenu::keyCommand(VK_ESCAPE) == appmenu::Key::Close, "Escape closes the app menu");
+        check(appmenu::keyCommand(VK_DOWN) == appmenu::Key::Next, "Down moves the app menu selection");
+        check(appmenu::keyCommand(VK_UP) == appmenu::Key::Previous, "Up moves the app menu selection");
+        check(appmenu::keyCommand(VK_RETURN) == appmenu::Key::Invoke, "Enter invokes the selected app menu entry");
+        check(appmenu::keyCommand(VK_F5) == appmenu::Key::None, "unrelated keys pass through the app menu");
+    }
+    if (argc > 1 && !strcmp(argv[1], "--preview")) {
+        previewMenu(true);
+        previewMenu(false);
+        std::printf("menu previews saved\n");
+    }
 
     ini.clear();
     DeleteFileW(iniPath.c_str());

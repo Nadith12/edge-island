@@ -1,6 +1,6 @@
 # Edge Island
 
-Edge Island is a Windows shell replacement that turns the taskbar into a rounded island at the top of the screen and a compact dock at the bottom. It brings media playback, notifications, network status, clipboard history, a file shelf, widgets, display and audio controls, and screen capture together in one place.
+Edge Island is a Windows shell replacement that turns the taskbar into a rounded island at the top of the screen and a compact dock at the bottom. It brings media playback, notifications, network status, clipboard history, a file shelf, widgets, display and audio controls, and screen capture together in one place. Right-clicking a dock icon opens a Windows-style app menu in Edge Island's own style, and the dock's bell opens Windows' real notification centre.
 
 ![Edge Island settings](docs/edge-island-settings.png)
 
@@ -12,7 +12,7 @@ Edge Island is a Windows shell replacement that turns the taskbar into a rounded
 
 ## Install
 
-1. Download **`EdgeIsland-1.3.4-win64.zip`** from the release.
+1. Download **`EdgeIsland-1.3.5-win64.zip`** from the release.
 2. Extract **`EdgeIslandSetup.exe`** anywhere and run it.
 3. Edge Island opens on the taskbar. That is the whole install.
 
@@ -46,8 +46,32 @@ Open **Island settings** from the island's gear button, the dock's right-click m
 | 24-hour clock | **Island settings → 24-hour clock** | Switches the dock clock and date. |
 | Dock magnification | **Island settings → Magnify dock icons** | Magnifies dock icons around the pointer. |
 | Windows toast cleanup (best effort) | **Island settings → Don't show Windows toasts** (off by default) | Edge Island reads the toast, attempts to hide the active banner with `ToastNotifier.Hide`, and removes it from Windows' history with `History.Remove`. The notification still appears in Edge Island's Notices card; use **Allowed apps → Choose** to let a chosen app keep its own banner. This is a post-hoc dismissal, not a pre-display filter, and cross-app hiding is not guaranteed. |
+| App menu on right-click | Right-click any app icon in the dock | A rounded Edge Island menu with the app's Windows-recorded recent destinations, its live windows, and graceful **Close window** / **Close all windows**. See [Right-clicking an app icon](#right-clicking-an-app-icon). |
+| Windows notification centre | Left-click the dock's bell or clock | Opens Windows' own notification centre with the documented Win+N shortcut, falling back to `ms-actioncenter:`. **Shift-click** the bell or right-click it for Edge Island's own Notices. |
 
-### Notifications, plainly
+## Right-clicking an app icon
+
+Right-clicking an app in the dock opens Edge Island's own menu, drawn with the island's type, colours, hover, spacing and rounded corners rather than a native Win32 popup. It contains only entries it can actually perform:
+
+- **Recent** — up to six destinations from Windows' documented `IApplicationDocumentLists` store for that app's exact AUMID. Windows records these itself; Edge Island does not read browser history.
+- **Windows** — one row per live window. The title switches to that window; the **×** on the row closes that one window with `WM_CLOSE`.
+- **Close window** / **Close all windows** — `WM_CLOSE` to each live window, never `TerminateProcess`, so an app keeps the right to show its unsaved-work prompt.
+- **Keyboard** — Up/Down, Home/End, Enter and Escape. Clicking outside or pressing Escape dismisses it. The menu is created with `WS_EX_NOACTIVATE` and never takes the foreground, so the window you right-clicked keeps focus. It is clamped inside the display's work area, so it never runs off an edge.
+
+### What it deliberately does not show
+
+Windows exposes no documented way for a third-party taskbar to read another application's jump list. The custom categories a browser writes — Chrome's **Most visited**, **Recently closed** and its own **Tasks** — live in a private compound-file format under `%APPDATA%\Microsoft\Windows\Recent\CustomDestinations`. Edge Island does not parse that format and does not hook Explorer's taskband, so it cannot reproduce those categories.
+
+Pin and unpin are absent for the same reason. Windows 11 no longer honours the shell `taskbarpin` and `taskbarunpin` verbs for third-party callers: on the verification machine `ShellExecuteEx("taskbarpin")` returned success but merely ran the app, and no pin appeared. `Windows.UI.Shell.TaskbarManager` only lets an app request a pin for **itself**, and the one remaining route writes Explorer's private `Taskband` binary blob — patching Explorer's storage, which this project does not do. The menu states **“Windows doesn't expose pinning or app tasks to other apps.”** instead of showing an entry that does nothing. The favourite star on individual jump-list entries is out of scope for the same reason. Pin and unpin still work normally from Windows' own menu and survive an Explorer restart because they are Explorer's real pins; Edge Island simply cannot perform them.
+
+## The notification button
+
+- **Left-click** the dock's bell, or the clock: Windows' own notification centre. Edge Island sends the documented **Win+N** shortcut, waits for the shell's flyout to own the foreground, and falls back to `ms-actioncenter:` if the key was refused. If the centre is already open, the same click closes it. If both routes are refused, Edge Island posts a notice saying so rather than pretending it opened.
+- **Right-click** the bell: a small menu with **Edge Island notifications** and **Windows notification settings**.
+- **Shift-click** the bell: Edge Island's own Notices page.
+- The **bell tab inside the island** still opens Edge Island's Notices page, and clicking a notification banner still opens that notification. The click-to-open behaviour that the Notices card relies on is unchanged.
+
+## Notifications, plainly
 
 **Edge Island no longer asks for a package identity, and notification reading needs no administrator rights.** On a normal per-user install, Windows exposes no documented notification-read API to an unpackaged application, and the old `UserNotificationListener` route still returns `0x800B0109` without a trusted package identity. This release reads the current user's toast store (`%LOCALAPPDATA%\Microsoft\Windows\Notifications\wpndatabase.db`) through Windows' own `winsqlite3.dll`, converts each new toast's payload into the Notices card, and never requests notification access.
 
@@ -55,7 +79,7 @@ That database is an internal Windows schema, not a public compatibility contract
 
 Windows never exposes a notification's inline buttons or reply arguments through the toast store either. Edge Island resolves a safe launch target from the text (URL, existing file/folder, or the owning app's AUMID) and does not invent buttons.
 
-### Suppressing Windows' own toast banners
+## Suppressing Windows' own toast banners
 
 The setting **Don't show Windows toasts** is off by default. When it is on, Edge Island still reads every new toast first, so nothing is lost from the Notices card. For each new toast whose app is not in the allow list, it uses the documented WinRT APIs:
 
@@ -86,11 +110,11 @@ The allow list stores exact AUMIDs under `[Notifications]` in `settings.ini`; it
 
 | File | Contents |
 | --- | --- |
-| `EdgeIsland-1.3.4-win64.zip` | **`EdgeIslandSetup.exe`** only. This is the complete per-user installer. |
-| `EdgeIsland-1.3.4-source.zip` | Source, tests, package assets, build scripts and this README. |
+| `EdgeIsland-1.3.5-win64.zip` | **`EdgeIslandSetup.exe`** only. This is the complete per-user installer. |
+| `EdgeIsland-1.3.5-source.zip` | Source, tests, package assets, build scripts and this README. |
 | `SHA256SUMS.txt` | SHA-256 of both release archives. |
 
-The app reports its version in **Island settings** (next to the title) and in the tray icon tooltip: **Edge Island 1.3.4**. Setup reports **1.3.4** in its file properties.
+The app reports its version in **Island settings** (next to the title) and in the tray icon tooltip: **Edge Island 1.3.5**. Setup reports **1.3.5** in its file properties.
 
 ## Build from source
 
@@ -129,20 +153,21 @@ The source archive includes `tests/`, including the harness. The full MSIX packa
 
 ### Tests
 
-The harness includes the production `main.cpp`, so its settings and layout checks run against the real code. It has **221 checks**. The 1.3.3 tree contained **189** checks. The previously mentioned **220** was not produced by any harness in this repository: the extra 31 assertions were never present in the source tree, and none were removed. This change adds **32** new notification/suppression assertions, giving **189 + 32 = 221**:
+The harness includes the production `main.cpp`, so its settings, layout and menu-placement checks run against the real code. It reports **262 checks**. Measured on this machine, the 1.3.4 tree's harness reports **252**; this release adds **10** checks (menu placement at all four work-area edges, an oversized menu, and the five keyboard mappings). The **221** figure in the 1.3.4 notes did not match the harness that was actually shipped: that tests folder already contained 31 more assertions than the note claimed, and none were removed. The count below is measured, not asserted.
 
 ```bat
 tests\build_harness.cmd
 work\island_harness8.exe
 ```
 
-It reports **221 checks passed, 0 failed** on this machine. The harness covers:
+It reports **262 checks passed, 0 failed** on this machine. The harness covers:
 
 - notification delivery while suppression is active (payload retention),
 - per-app allow-list decisions and exact AUMID matching,
 - the master toggle's default, persistence, and reload behavior,
 - the OS-refuses case (Windows hiding banners or locking the screen),
-- payload parsing, app labels, settings label fit, and status honesty.
+- payload parsing, app labels, settings label fit, and status honesty,
+- app-menu placement inside the work area and its keyboard mapping.
 
 The source archive ships `tests/island_harness.cpp` and `tests/build_harness.cmd`; the binary is not shipped.
 
@@ -160,6 +185,10 @@ The source archive ships `tests/island_harness.cpp` and `tests/build_harness.cmd
 
 **A Windows toast pops even when “Don't show Windows toasts” is on.** That app is in the allow list, or Windows is hiding banners anyway (Do Not Disturb, lock screen, full-screen app), or the toast has no tag/group for `History.Remove`. The panel status names the case. This is a post-hoc dismissal; a brief flash is possible.
 
+**Pin to taskbar is missing from the app menu.** Windows 11 no longer lets a third-party program pin or unpin another app: the shell pin verbs are gone, `TaskbarManager` only pins the calling app, and the remaining route edits Explorer's private taskband store. Edge Island shows an honest note instead of an entry that does nothing. Pin and unpin normally from Windows' own taskbar menu.
+
+**The notification centre does not open.** Edge Island tries Win+N and then `ms-actioncenter:`. If both are refused (a keyboard filter, a shell policy or a broken `ShellExperienceHost`), it posts a notice saying so. Check that Win+N works from the keyboard, then open **Windows notification settings** from the bell's right-click menu.
+
 **Edge Island does not start on Windows N.** Install the Media Feature Pack. The executable imports the system Media Foundation components (`MFPlat.dll`, `MFReadWrite.dll` and `MF.dll`) and does not bundle a media runtime; Windows loads imports before the app starts.
 
 **The brightness slider says “No control”.** The selected display exposes neither the internal-panel brightness API nor DDC/CI. Check the monitor's own menu for a DDC/CI switch; Edge Island will not redirect the change to another display.
@@ -168,7 +197,7 @@ The source archive ships `tests/island_harness.cpp` and `tests/build_harness.cmd
 
 ## Source layout
 
-- `src/` — the app (`main.cpp`, dock, island, cards, content, clipboard, capture, text and system integration). `src/toasts.cpp` is the toast database reader and suppression filter.
+- `src/` — the app (`main.cpp`, dock, island, cards, content, clipboard, capture, text and system integration). `src/toasts.cpp` is the toast database reader and suppression filter; `src/appmenu.cpp` is the styled right-click app menu and the notification-centre route.
 - `tests/` — the 221-check harness and its build script.
 - `package/` — legacy `NotificationAccess.cpp`, sparse identity manifest and artwork (not used by the distributed setup).
 - `build.cmd` — app and legacy notification-helper build.

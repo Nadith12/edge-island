@@ -1,4 +1,5 @@
 #include "apps.h"
+#include "appmenu.h"
 #include "system.h"
 #include "paint.h"
 #include "docklayout.h"
@@ -961,6 +962,16 @@ void applyPreference(int action){
     }
     renderDocks(); renderIslands(); render(panel);
 }
+void showBellMenu(){
+    HMENU m=CreatePopupMenu();
+    AppendMenuW(m,MF_STRING,1,L"Edge Island notifications");
+    AppendMenuW(m,MF_STRING,2,L"Windows notification settings");
+    POINT p{};GetCursorPos(&p);SetForegroundWindow(dock.hwnd);menuOpen=true;
+    int id=TrackPopupMenu(m,TPM_RETURNCMD|TPM_RIGHTBUTTON,p.x,p.y,0,dock.hwnd,nullptr);
+    menuOpen=false;DestroyMenu(m);
+    if(id==1)selectPage(Page::Notices);
+    else if(id==2)openUri(L"ms-settings:notifications");
+}
 void showToastAllowMenu(){
     auto known=instruments::toastApps();
     if(known.empty()){cardFeedback(L"No app notifications seen yet");return;}
@@ -993,8 +1004,10 @@ void invoke(View& v,int action,float x,float y){
         dockHasIsland=target!=nullptr;
         if(target)focusIsland(*target);
     }
+    // Bell now belongs to Windows' notification centre on a dock, so it must also
+    // work on a secondary display that has no island of its own.
     bool islandPageAction=(action>=TabFirst && action<TabFirst+int(Page::Count)) ||
-        action==Music || action==ControlsTab || action==Bell;
+        action==Music || action==ControlsTab;
     if(v.kind==Surface::Dock && !dockHasIsland && islandPageAction)return;
     if(action>=TabFirst && action<TabFirst+int(Page::Count)){selectPage(Page(action-TabFirst));return;}
     if(action>=Palette){cardAction(action);return;}
@@ -1018,8 +1031,19 @@ void invoke(View& v,int action,float x,float y){
         anchor.x=bounds.left+LONG((fromTop?x:v.width-188)*v.scale);
         showTrayOverflow(v.kind==Surface::Dock?v.hwnd:dock.hwnd,anchor,fromTop);
         break;
-    case Bell:selectPage(Page::Notices);break;
-    case Clock:shellKeys(VK_LWIN,'N');break;
+    case Bell:
+        // The dock's bell is Windows' notification centre, like the real taskbar.
+        // Shift-click and the right-click menu keep Edge Island's own notices
+        // discoverable without hiding them behind muscle memory.
+        if(v.kind==Surface::Dock && !(GetKeyState(VK_SHIFT)&0x8000)){
+            if(openNotificationCentre()==NoticeRoute::None)
+                content::notice(L"Notification centre didn't open",L"Windows refused both Win+N and ms-actioncenter");
+        }else selectPage(Page::Notices);
+        break;
+    case Clock:
+        if(openNotificationCentre()==NoticeRoute::None)
+            content::notice(L"Notification centre didn't open",L"Windows refused both Win+N and ms-actioncenter");
+        break;
     case Desktop:shellKeys(VK_LWIN,'D');break;
     case Options:showPanel(true,v);break;
     case Quick:showPanel(false,v);break;
@@ -1707,7 +1731,18 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
     case WM_CAPTURECHANGED:
         if(musicDrag!=MusicDrag::None)cancelMusicDrag();
         v->pressed=0;v->sliderPreview=-1;pressedNoticeSerial=0;return 0;
-    case WM_CONTEXTMENU:if(v->kind==Surface::Island)focusIsland(*v);if(v->kind==Surface::Island && page==Page::Capture && v->hot>=SlotFirst && v->hot<SlotFirst+6){auto i=v->hot-SlotFirst;slots[i].clear();saveCardValue(L"Shortcuts",std::to_wstring(i),L"");render(*v);}else menu(hwnd,*v);return 0;
+    case WM_CONTEXTMENU:{
+        if(v->kind==Surface::Island)focusIsland(*v);
+        int action=GET_X_LPARAM(lp)==-1?v->hot:v->at(x,y);
+        if(v->kind==Surface::Dock && action>=AppFirst && size_t(action-AppFirst)<apps.size()){
+            POINT point{};GetCursorPos(&point);
+            menuOpen=true;
+            if(!appmenu::show(hwnd,point,apps[size_t(action-AppFirst)]))menuOpen=false;
+            return 0;
+        }
+        if(v->kind==Surface::Dock && action==Bell){showBellMenu();return 0;}
+        if(v->kind==Surface::Island && page==Page::Capture && v->hot>=SlotFirst && v->hot<SlotFirst+6){auto i=v->hot-SlotFirst;slots[i].clear();saveCardValue(L"Shortcuts",std::to_wstring(i),L"");render(*v);}else menu(hwnd,*v);
+        return 0;}
     case WM_ACTIVATE:if(v==&panel && LOWORD(wp)==WA_INACTIVE && !menuOpen && !modalCard) dismiss();return 0;
     case WM_KEYDOWN:
         if(v->kind==Surface::Island)focusIsland(*v);
@@ -1796,6 +1831,7 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
         };
         syncBrightness(island);for(auto& i:extraIslands)syncBrightness(*i);syncBrightness(panel);
         }loadCover();syncElapsed();renderDocks();renderIslands();render(panel);return 0;
+    case appmenu::Closed:menuOpen=false;renderDocks();renderIslands();return 0;
     case ForegroundChanged:refreshFront();return 0;
     case TrayMessage:if(lp==WM_RBUTTONUP || lp==WM_LBUTTONUP) menu(dock.hwnd,dock);return 0;
     case WM_DISPLAYCHANGE:
@@ -1909,6 +1945,7 @@ int WINAPI wWinMain(HINSTANCE h,HINSTANCE,PWSTR arguments,int){
     MSG msg{};while(GetMessageW(&msg,nullptr,0,0)>0){TranslateMessage(&msg);DispatchMessageW(&msg);}
     // Stop the crash supervisor before any cleanup that can fail. Otherwise a crash
     // while exiting could look like an app crash and relaunch what the user closed.
+    appmenu::close();
     restoreTaskbars();guarding=false;
     stopStartKeyHook();
     WTSUnRegisterSessionNotification(dock.hwnd);
