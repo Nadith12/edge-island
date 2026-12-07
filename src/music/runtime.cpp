@@ -82,32 +82,38 @@ std::wstring documentScriptSource() {
               L"}catch(e){}},600);";
     source += L"var attempts=0,started=false;"
               L"var timer=setInterval(function(){try{attempts++;"
+              // The switch driver owns playlist starts; a page the app is about
+              // to drive must not also press a button and start it twice.
+              L"if(window.__eimListStart){clearInterval(timer);return;}"
               L"var p=document.querySelector('#movie_player');"
               L"var state=(p&&p.getPlayerState)?p.getPlayerState():99;"
               L"var v=document.querySelector('video');"
-              L"if(state===1||(v&&v.currentTime>0.5)){started=true;}"
-              L"if(started||attempts>28){clearInterval(timer);return;}"
-              // A playlist row opens the playlist page, not a watch page. That
-              // page has a player with no selected video, so playVideo() alone
-              // does nothing; click the first row instead. On a watch page keep
-              // pressing the player's own play control.
               L"var href=document.location.href;"
+              // The guide rail also contains a ytmusic-play-button-renderer, and
+              // pressing it only toggles the old queue. The playlist's own big
+              // button lives in its header; drive that one. A watch URL can
+              // still show a playlist header when the SPA kept the old player
+              // and only swapped the browse content, so the header decides
+              // this is a list page, not the URL alone.
+              L"var hp=document.querySelector('ytmusic-responsive-header-renderer ytmusic-play-button-renderer,"
+              L"ytmusic-editable-playlist-detail-header-renderer ytmusic-play-button-renderer');"
+              // A playlist page is a deliberate "play this list", including when
+              // another track is already playing. Old audio must not count as
+              // success there, or a switch keeps the previous track forever.
+              L"var listPage=href.indexOf('/playlist?')>=0||!!hp;"
+              L"if(!listPage&&(state===1||(v&&v.currentTime>0.5))){started=true;}"
+              L"if(started||attempts>28){clearInterval(timer);return;}"
+              L"if(listPage&&hp&&hp.click){window.__eimListStart=1;"
+              L"(hp.querySelector('button')||hp).click();return;}"
               L"var watching=href.indexOf('/watch')>=0&&href.indexOf('v=')>=0;"
               L"if(watching&&p&&p.playVideo){p.playVideo();return;}"
-              // YouTube's playlist page also has a page-level #play-pause-button,
-              // but it has no selected video; only YouTube Music gets that
-              // button, while YouTube goes on to the playlist row links.
-              L"var b=document.querySelector('ytmusic-play-button-renderer,#play-pause-button');"
-              L"if(href.indexOf('music.youtube.com')>=0&&b&&b.click){b.click();return;}"
               // YouTube's playlist page now renders rows as yt-lockup-view-model;
               // the old ytd-playlist-video-renderer selector finds nothing there.
               // Its first visible watch link is the Play all link, which starts
-              // the first video. Keep the old selectors for pages still on that
-              // markup, and pick a visible generic watch link as the fallback.
-              L"var n=document.querySelector('ytd-playlist-video-renderer a#thumbnail,a#video-title-link,a#video-title');"
-              L"if(!n){var links=document.querySelectorAll('a[href*=\"/watch?v=\"]');"
+              L"var n=document.querySelector('ytd-playlist-video-renderer a#thumbnail,ytd-playlist-video-renderer a#video-title');"
+              L"if(!n){var links=document.querySelectorAll('ytmusic-playlist-shelf-renderer a[href*=\"/watch?v=\"],ytd-playlist-video-renderer a[href*=\"/watch?v=\"]');"
               L"for(var i=0;i<links.length;i++){if(links[i].offsetWidth||links[i].offsetHeight){n=links[i];break;}}}"
-              L"if(n){n.click();return;}"
+              L"if(n){window.__eimListStart=1;n.click();return;}"
               L"if(p&&p.playVideo){p.playVideo();return;}"
               L"if(v&&v.play){var r=v.play();if(r&&r.catch)r.catch(function(){});}"
               L"}catch(e){}},700);";
@@ -757,6 +763,128 @@ bool replacePage(const std::wstring& url, std::wstring& error) {
     return currentSession.evaluateQuiet(expression, &result, error, 5000) && result == L"go";
 }
 
+std::vector<std::wstring> fields(const std::wstring& value) {
+    std::vector<std::wstring> out;
+    size_t start = 0;
+    for (;;) {
+        const size_t at = value.find(L'|', start);
+        if (at == std::wstring::npos) {
+            out.push_back(value.substr(start));
+            return out;
+        }
+        out.push_back(value.substr(start, at - start));
+        start = at + 1;
+    }
+}
+
+// Drives the chosen playlist after the page has loaded. YouTube Music's SPA
+// keeps the old player when only the browse page changes, so the new list has
+// to be started through its own header button. This runs after navigation and
+// checks the player actually moved to a track in the requested list.
+// Drives the chosen playlist after the page has loaded. YouTube Music's SPA
+// keeps the old player when only the browse page changes, and on a cold open it
+// can restore that list's last track instead of its first. Selecting a playlist
+// therefore always presses the playlist's own Play control once, then waits for
+// the player to move to a track that belongs to the requested list.
+bool startPlaylist(const Playlist& playlist, int version) {
+    if (playlist.id.empty()) return false;
+    std::string script = R"JS((function(){try{
+var want=__WANT__;
+if(window.__eimListStart!==want)window.__eimListStart=want;
+var href=document.location.href||'';
+var p=document.querySelector('#movie_player');
+var data=(p&&p.getVideoData)?p.getVideoData():null;
+var vid=(data&&data.video_id)||((href.match(/[?&]v=([^&]+)/)||[])[1]||'');
+var list=(data&&data.list)||((href.match(/[?&]list=([^&]+)/)||[])[1]||'');
+var state=(p&&p.getPlayerState)?p.getPlayerState():99;
+var title=((data&&data.title)||'').split('|').join(' ').split(String.fromCharCode(13)).join(' ').split(String.fromCharCode(10)).join(' ').slice(0,120);
+var links=document.querySelectorAll('a[href*="v="]');
+var rows=0,member=false,first='';
+for(var i=0;i<links.length;i++){
+  var h=links[i].getAttribute('href')||'';
+  if(h.indexOf('list='+want)<0)continue;
+  if(!(links[i].offsetWidth||links[i].offsetHeight))continue;
+  rows++;
+  var m=h.match(/[?&]v=([^&]+)/);
+  if(!first&&m)first=m[1];
+  if(m&&m[1]===vid)member=true;
+}
+var playing=state===1;
+var clicked=window.__eimClickedFor===want;
+var hp=document.querySelector('ytmusic-responsive-header-renderer ytmusic-play-button-renderer,ytmusic-editable-playlist-detail-header-renderer ytmusic-play-button-renderer');
+// Already playing the requested list with no playlist control on the page (a
+// reloaded watch page): accept it, since there is nothing else to press.
+if(!clicked&&playing&&vid&&list===want&&!hp)return 'done|'+vid+'|'+list+'|'+rows+'|'+title+'|'+first+'|'+member;
+// A selection always starts the list itself, even when its last track is
+// already playing. The guide rail's play button is a different control and
+// only toggles the old queue, so it is never used here.
+if(!clicked&&rows>0){
+  if(hp&&hp.click){
+    window.__eimClickedFor=want;
+    window.__eimBeforeVid=vid;
+    var aria=hp.getAttribute('aria-label')||'';
+    (hp.querySelector('button')||hp).click();
+    return 'header|'+vid+'|'+list+'|'+rows+'|'+title+'|'+first+'|'+aria;
+  }
+  if(first){
+    window.__eimClickedFor=want;
+    window.__eimBeforeVid=vid;
+    for(var j=0;j<links.length;j++){
+      var hh=links[j].getAttribute('href')||'';
+      if(hh.indexOf('list='+want)>=0&&(links[j].offsetWidth||links[j].offsetHeight)){
+        links[j].click();
+        return 'row|'+vid+'|'+list+'|'+rows+'|'+title+'|'+first+'|'+first;
+      }
+    }
+  }
+}
+var moved=clicked&&vid&&window.__eimBeforeVid&&vid!==window.__eimBeforeVid;
+if(playing&&vid&&list===want&&((!clicked&&!hp)||moved||(clicked&&first&&vid===first)))
+  return 'done|'+vid+'|'+list+'|'+rows+'|'+title+'|'+first+'|'+member;
+if(vid&&list===want&&state===2&&p&&p.playVideo){p.playVideo();return 'resume|'+vid+'|'+list+'|'+rows+'|'+title+'|'+first+'|'+member;}
+return 'wait|'+vid+'|'+list+'|'+rows+'|'+title+'|'+first+'|'+(clicked?1:0);
+}catch(e){return 'error|'+String((e&&e.message)||e).split('|').join(' ');}})())JS";
+    const std::string want = cdp::jsonString(playlist.id);
+    const auto at = script.find("__WANT__");
+    if (at != std::string::npos) script.replace(at, 8, want);
+    const std::wstring expression(script.begin(), script.end());
+    const unsigned long long deadline = GetTickCount64() + 12000;
+    std::wstring firstRow;
+    int polls = 0;
+    while (GetTickCount64() < deadline) {
+        if (superseded(version)) return false;
+        std::wstring result, error;
+        {
+            std::lock_guard<std::mutex> lock(cdpGate());
+            if (!currentSession.isOpen()) return false;
+            if (!currentSession.evaluate(expression, &result, error, 2500)) {
+                trace((L"playlist.evalfail " + error).c_str());
+                std::this_thread::sleep_for(std::chrono::milliseconds(300));
+                continue;
+            }
+        }
+        if (++polls == 1 || polls % 10 == 0)
+            trace((L"playlist.poll " + result.substr(0, 160)).c_str());
+        const auto f = fields(result);
+        if (!f.empty() && (f[0] == L"header" || f[0] == L"row") && f.size() > 5)
+            firstRow = f[5];
+        if (!f.empty() && f[0] == L"done") {
+            const std::wstring line = L"playlist.playing vid=" + (f.size() > 1 ? f[1] : L"") +
+                                      L" list=" + (f.size() > 2 ? f[2] : L"") +
+                                      L" first=" + firstRow +
+                                      L" rows=" + (f.size() > 3 ? f[3] : L"");
+            trace(line.c_str());
+            return true;
+        }
+        if (!f.empty() && f[0] == L"error") {
+            trace((L"playlist.error " + (f.size() > 1 ? f[1] : L"")).c_str());
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(350));
+    }
+    trace(L"playlist.timeout");
+    return false;
+}
+
 void performOpen(const Request& request, int version) {
     trace(L"switch.begin");
     std::lock_guard<std::recursive_mutex> operation(operationGate);
@@ -794,10 +922,11 @@ void performOpen(const Request& request, int version) {
         }
     }
     if (superseded(version)) return;
+    trace(L"switch.startlist");
+    startPlaylist(request.playlist, version);
+    if (superseded(version)) return;
     trace(L"switch.hide");
     currentPane.hide();
-    // Playback is started by the document script armed in armAutoplay(), so a
-    // switch ends here instead of waiting on the page.
     trace(L"switch.end");
 }
 
