@@ -1075,7 +1075,10 @@ void invoke(View& v,int action,float x,float y){
         // The dock's bell is Windows' notification centre, like the real taskbar.
         // Shift-click and the right-click menu keep Edge Island's own notices
         // discoverable without hiding them behind muscle memory.
-        if(v.kind==Surface::Dock && !(GetKeyState(VK_SHIFT)&0x8000)){
+        // GetAsyncKeyState, not GetKeyState: this window never takes focus, so
+        // the thread's cached key state can be stale and wrongly route a plain
+        // click to Notices instead of the centre.
+        if(v.kind==Surface::Dock && !(GetAsyncKeyState(VK_SHIFT)&0x8000)){
             if(openNotificationCentre()==NoticeRoute::None)
                 content::notice(L"Notification centre didn't open",L"Windows refused both Win+N and ms-actioncenter");
         }else selectPage(Page::Notices);
