@@ -8,6 +8,7 @@
 #include <psapi.h>
 #include <shellapi.h>
 #include <shlobj.h>
+#include <windowsx.h>
 #include <tlhelp32.h>
 #include <wrl/client.h>
 
@@ -286,17 +287,266 @@ BOOL CALLBACK findIsland(HWND window, LPARAM param) {
     return TRUE;
 }
 
-int gapFor(HWND island) {
-    UINT dpi = island ? GetDpiForWindow(island) : 96;
-    return int(8 * dpi / 96);
+} // namespace
+
+HWND islandWindow() {
+    // Measurement and harness builds can point the pane at a synthetic island
+    // without touching the installed app's live window. Normal launches never
+    // set this variable.
+    wchar_t overrideWindow[64]{};
+    if (GetEnvironmentVariableW(L"EDGEISLAND_MUSIC_ISLAND", overrideWindow,
+                                ARRAYSIZE(overrideWindow)) > 0) {
+        wchar_t* end = nullptr;
+        const unsigned long long value = wcstoull(overrideWindow, &end, 16);
+        HWND window = reinterpret_cast<HWND>(uintptr_t(value));
+        if (end && *end == 0 && window && IsWindow(window)) return window;
+    }
+    IslandSearch search;
+    EnumWindows(findIsland, reinterpret_cast<LPARAM>(&search));
+    return search.music ? search.music : search.best;
+}
+
+const wchar_t* paneSideName(PaneSide side) {
+    switch (side) {
+    case PaneSide::Left: return L"left";
+    case PaneSide::Below: return L"below";
+    default: return L"right";
+    }
+}
+
+PanePlacement placePane(const RECT& island, const RECT& work, int desiredWidth, int desiredHeight,
+                        int gap, int stripHeight, int bottomMargin, int minWidth, int minHeight,
+                        int offsetX, int offsetY) {
+    PanePlacement result;
+    const int workLeft = int(work.left), workTop = int(work.top);
+    const int workRight = int(work.right), workBottom = int(work.bottom);
+    const int islandLeft = int(island.left), islandTop = int(island.top);
+    const int islandRight = int(island.right), islandBottom = int(island.bottom);
+    const int workWidth = workRight - workLeft;
+    const int workHeight = workBottom - workTop;
+    const int islandWidth = islandRight - islandLeft;
+    if (workWidth <= 0 || workHeight <= 0) return result;
+    const int minW = (std::max)(1, (std::min)(minWidth, workWidth));
+    const int minH = (std::max)(1, (std::min)(minHeight, workHeight));
+    const int margin = (std::max)(0, bottomMargin);
+    int top = (std::max)(islandTop, workTop);
+    int bottom = workBottom - margin;
+    if (bottom - top < minH) {
+        // The island is low on the work area. Keep the panel on-screen and give
+        // it the minimum useful height; the report marks this as clamped.
+        top = (std::max)(workTop, bottom - minH);
+        bottom = (std::min)(workBottom, top + minH);
+        result.clamped = true;
+    }
+    const int availableHeight = bottom - top;
+    int width = 0, left = 0, height = availableHeight;
+    const int rightSpace = workRight - (islandRight + gap);
+    const int leftSpace = islandLeft - gap - workLeft;
+    auto preferredWidth = [&](int space) {
+        if (desiredWidth <= 0) return (std::min)(space, 1280);
+        return (std::min)((std::max)(desiredWidth, minW), space);
+    };
+    if (rightSpace >= minW && availableHeight >= minH) {
+        result.side = PaneSide::Right;
+        width = preferredWidth(rightSpace);
+        left = islandRight + gap;
+    } else if (leftSpace >= minW && availableHeight >= minH) {
+        result.side = PaneSide::Left;
+        width = preferredWidth(leftSpace);
+        left = islandLeft - gap - width;
+    } else {
+        // If neither side has the minimum width, the panel goes below the
+        // island. Its width may use the whole work area; when the remaining
+        // height is too small the panel rises to keep the minimum height.
+        result.side = PaneSide::Below;
+        width = (desiredWidth > 0 ? (std::min)((std::max)(desiredWidth, minW), workWidth)
+                                  : (std::min)(workWidth, 1280));
+        if (width < minW) {
+            width = minW;
+            result.clamped = true;
+        }
+        left = islandLeft + (islandWidth - width) / 2;
+        const int belowTop = islandBottom + gap;
+        int belowHeight = workBottom - margin - belowTop;
+        if (belowHeight < minH) {
+            belowHeight = minH;
+            top = (std::max)(workTop, workBottom - margin - minH);
+            result.clamped = true;
+        } else {
+            top = belowTop;
+        }
+        height = (std::min)(belowHeight, workBottom - top);
+    }
+    if (desiredHeight > 0) {
+        // The 8 px bottom margin is the default. A manual resize may use the
+        // full work area, as the panel's bottom edge is reachable.
+        const int fullHeight = workBottom - top;
+        height = (std::min)((std::max)(desiredHeight, minH), fullHeight);
+    }
+    height = (std::max)(1, (std::min)(height, workBottom - top));
+    if (width < minW) {
+        width = minW;
+        result.clamped = true;
+    }
+    width = (std::min)(width, workWidth);
+    left = (std::clamp)(left, workLeft, (std::max)(workLeft, workRight - width));
+    if (offsetX || offsetY) {
+        const int wantedLeft = left + offsetX;
+        const int wantedTop = top + offsetY;
+        left = (std::clamp)(wantedLeft, workLeft, (std::max)(workLeft, workRight - width));
+        top = (std::clamp)(wantedTop, workTop, (std::max)(workTop, workBottom - height));
+        height = (std::max)(1, (std::min)(height, workBottom - top));
+        if (left != wantedLeft || top != wantedTop) result.clamped = true;
+    }
+    result.body = RECT{left, top, left + width, top + height};
+    result.strip = RECT{left, top, left + width, top + (std::min)(stripHeight, height)};
+    return result;
+}
+
+namespace {
+
+constexpr wchar_t PaneStripClass[] = L"EdgeIsland.PaneStrip";
+constexpr UINT_PTR PaneStripTimer = 1;
+
+void shapePaneStrip(HWND strip, int width, int height) {
+    if (!strip || width <= 0 || height <= 0) return;
+    // A square cover, deliberately. Rounding the strip's top corners leaves two
+    // click-through triangles over Chromium's own close button; the native
+    // controls must have no reachable pixel, including at the window corner.
+    HRGN region = CreateRectRgn(0, 0, width + 1, height + 1);
+    if (region && !SetWindowRgn(strip, region, TRUE)) DeleteObject(region);
 }
 
 } // namespace
 
-HWND islandWindow() {
-    IslandSearch search;
-    EnumWindows(findIsland, reinterpret_cast<LPARAM>(&search));
-    return search.music ? search.music : search.best;
+void paintPaneStrip(HWND strip, HDC dc) {
+    RECT client{};
+    GetClientRect(strip, &client);
+    const int width = client.right - client.left;
+    const int height = client.bottom - client.top;
+    HBRUSH background = CreateSolidBrush(RGB(20, 19, 24));
+    FillRect(dc, &client, background);
+    DeleteObject(background);
+    // A quiet top edge, the same tone as the island's card outline.
+    HPEN edge = CreatePen(PS_SOLID, 1, RGB(43, 41, 50));
+    HGDIOBJ oldPen = SelectObject(dc, edge);
+    MoveToEx(dc, 1, 0, nullptr);
+    LineTo(dc, width - 1, 0);
+    SelectObject(dc, oldPen);
+    DeleteObject(edge);
+    auto* pane = reinterpret_cast<Pane*>(GetWindowLongPtrW(strip, GWLP_USERDATA));
+    const int dashX = width - 30;
+    const int dashY = height / 2;
+    const bool hovered = pane && pane->stripHover_;
+    if (hovered) {
+        HBRUSH hot = CreateSolidBrush(RGB(42, 42, 46));
+        HGDIOBJ old = SelectObject(dc, hot);
+        RoundRect(dc, dashX - 10, dashY - 10, dashX + 20, dashY + 10, 8, 8);
+        SelectObject(dc, old);
+        DeleteObject(hot);
+    }
+    HPEN dash = CreatePen(PS_SOLID, 2, RGB(240, 237, 231));
+    oldPen = SelectObject(dc, dash);
+    MoveToEx(dc, dashX, dashY, nullptr);
+    LineTo(dc, dashX + 12, dashY);
+    SelectObject(dc, oldPen);
+    DeleteObject(dash);
+}
+
+LRESULT CALLBACK paneStripProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
+    auto* pane = reinterpret_cast<Pane*>(GetWindowLongPtrW(window, GWLP_USERDATA));
+    switch (message) {
+    case WM_NCHITTEST:
+        return HTCLIENT;
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_PAINT: {
+        PAINTSTRUCT paint{};
+        HDC dc = BeginPaint(window, &paint);
+        paintPaneStrip(window, dc);
+        EndPaint(window, &paint);
+        return 0;
+    }
+    case WM_SETCURSOR: {
+        POINT point{};
+        GetCursorPos(&point);
+        ScreenToClient(window, &point);
+        RECT client{};
+        GetClientRect(window, &client);
+        const bool overDash = point.x >= client.right - 46 && point.y < client.bottom;
+        SetCursor(LoadCursorW(nullptr, overDash ? IDC_HAND : IDC_SIZEALL));
+        return TRUE;
+    }
+    case WM_MOUSEMOVE: {
+        if (!pane) return 0;
+        POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+        RECT client{};
+        GetClientRect(window, &client);
+        const bool hover = point.x >= client.right - 46;
+        if (hover != pane->stripHover_) {
+            pane->stripHover_ = hover;
+            InvalidateRect(window, nullptr, FALSE);
+        }
+        TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, window, 0};
+        TrackMouseEvent(&track);
+        if (pane->dragging_) {
+            POINT cursor{};
+            GetCursorPos(&cursor);
+            const int dx = cursor.x - pane->dragPoint_.x;
+            const int dy = cursor.y - pane->dragPoint_.y;
+            if (dx || dy) {
+                pane->dragPoint_ = cursor;
+                pane->dragBy(dx, dy);
+            }
+        }
+        return 0;
+    }
+    case WM_MOUSELEAVE:
+        if (pane && pane->stripHover_) {
+            pane->stripHover_ = false;
+            InvalidateRect(window, nullptr, FALSE);
+        }
+        return 0;
+    case WM_LBUTTONDOWN: {
+        if (!pane) return 0;
+        POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+        RECT client{};
+        GetClientRect(window, &client);
+        SetCapture(window);
+        pane->collapsePressed_ = point.x >= client.right - 46;
+        if (!pane->collapsePressed_) {
+            pane->dragging_ = true;
+            GetCursorPos(&pane->dragPoint_);
+        }
+        return 0;
+    }
+    case WM_LBUTTONUP: {
+        if (!pane) return 0;
+        const bool collapse = pane->collapsePressed_;
+        pane->collapsePressed_ = false;
+        if (pane->dragging_) {
+            pane->dragging_ = false;
+            pane->saveGeometry();
+        }
+        ReleaseCapture();
+        if (collapse) pane->hide();
+        return 0;
+    }
+    case WM_CAPTURECHANGED:
+        if (pane) {
+            pane->dragging_ = false;
+            pane->collapsePressed_ = false;
+        }
+        return 0;
+    case WM_TIMER:
+        if (pane && wParam == PaneStripTimer) pane->geometryTick();
+        return 0;
+    case WM_DESTROY:
+        KillTimer(window, PaneStripTimer);
+        return 0;
+    default:
+        return DefWindowProcW(window, message, wParam, lParam);
+    }
 }
 
 BraveInstall detectBrave() {
@@ -373,6 +623,9 @@ Settings loadSettings() {
     value.paneRect.top = GetPrivateProfileIntW(L"Music", L"PaneTop", 0, ini.c_str());
     value.paneRect.right = GetPrivateProfileIntW(L"Music", L"PaneRight", 0, ini.c_str());
     value.paneRect.bottom = GetPrivateProfileIntW(L"Music", L"PaneBottom", 0, ini.c_str());
+    value.paneOffsetX = GetPrivateProfileIntW(L"Music", L"PaneOffsetX", 0, ini.c_str());
+    value.paneOffsetY = GetPrivateProfileIntW(L"Music", L"PaneOffsetY", 0, ini.c_str());
+    value.paneLayout = GetPrivateProfileIntW(L"Music", L"PaneLayout", 0, ini.c_str());
     // A rect that does not overlap any display is a monitor change, not a place
     // to open a window: ignore it rather than putting the pane off-screen.
     if (value.paneRect.right - value.paneRect.left >= 640 && value.paneRect.bottom - value.paneRect.top >= 480) {
@@ -414,6 +667,14 @@ void saveSettings(const Settings& value) {
         write(L"PaneRight", value.paneRect.right);
         write(L"PaneBottom", value.paneRect.bottom);
     }
+    auto writeOffset = [&](const wchar_t* key, int number) {
+        wchar_t text[16]{};
+        _itow_s(number, text, 10);
+        WritePrivateProfileStringW(L"Music", key, text, ini.c_str());
+    };
+    writeOffset(L"PaneOffsetX", value.paneOffsetX);
+    writeOffset(L"PaneOffsetY", value.paneOffsetY);
+    writeOffset(L"PaneLayout", value.paneLayout);
 }
 
 FilterStatus filterStatus(const std::wstring& profileDir) {
@@ -488,6 +749,21 @@ bool Pane::start(const PaneOptions& options) {
     url_ = options.url.empty() ? L"https://music.youtube.com/" : options.url;
     port_ = options.debugPort;
     mute_ = options.mute;
+    offsetX_ = options.offsetX;
+    offsetY_ = options.offsetY;
+    side_ = PaneSide::Right;
+    desiredWidth_ = options.hasRestore ? options.restoreRect.right - options.restoreRect.left : 0;
+    desiredHeight_ = options.hasRestore && options.layoutVersion >= 2
+                        ? options.restoreRect.bottom - options.restoreRect.top
+                        : 0;
+    geometrySettledUntil_ = GetTickCount64() + 2000;
+    bodyApplied_ = RECT{};
+    stripApplied_ = RECT{};
+    // The strip is created once on the island's UI thread and reused. Keep the
+    // pointer here: DestroyWindow may only be called from its owning thread.
+    stripHeight_ = 0;
+    dragging_ = false;
+    collapsePressed_ = false;
 
     std::error_code ec;
     std::filesystem::create_directories(profile_, ec);
@@ -515,9 +791,9 @@ bool Pane::start(const PaneOptions& options) {
         if (at != std::wstring::npos) command.erase(at, disabled.size());
     }
     if (options.hasRestore) {
-        // Put the pane back where it was last closed: same screen, same size.
-        command += L" --window-position=" + std::to_wstring(options.restoreRect.left) + L"," +
-                   std::to_wstring(options.restoreRect.top) + L" --window-size=" +
+        // The anchor decides the position, but the saved size is yours: reopen
+        // with the same body size and let layoutPanel place it beside the island.
+        command += L" --window-size=" +
                    std::to_wstring(options.restoreRect.right - options.restoreRect.left) + L"," +
                    std::to_wstring(options.restoreRect.bottom - options.restoreRect.top);
     } else {
@@ -617,6 +893,15 @@ bool Pane::attachExisting(DWORD pid, int port, const std::wstring& profile) {
         port_ = 0;
         return false;
     }
+    RECT existing{};
+    if (GetWindowRect(hwnd_, &existing)) {
+        desiredWidth_ = (std::max)(0, int(existing.right - existing.left));
+        desiredHeight_ = (std::max)(0, int(existing.bottom - existing.top));
+        if (loadSettings().paneLayout < 2) desiredHeight_ = 0;
+    }
+    geometrySettledUntil_ = GetTickCount64() + 2000;
+    bodyApplied_ = RECT{};
+    stripApplied_ = RECT{};
     // A pane inherited from a previous island must keep the no-taskbar,
     // no-Alt+Tab surface even before the first show/warm-up.
     adopt();
@@ -624,6 +909,12 @@ bool Pane::attachExisting(DWORD pid, int port, const std::wstring& profile) {
 }
 
 void Pane::detach() {
+    // The strip belongs to the island process. If the island is going away while
+    // the panel is visible, hide the body first rather than leave a caption bar
+    // with no Edge Island strip over it. Hiding keeps audio and the process alive.
+    HWND window = ensureWindow() ? hwnd_ : nullptr;
+    if (window) ShowWindow(window, SW_HIDE);
+    hideStrip();
     // Closing these handles does not end the browser: the job has no
     // kill-on-close limit and the process handle is only a handle.
     if (process_) {
@@ -700,40 +991,230 @@ void Pane::adopt() {
             ShowWindow(window, SW_SHOWNOACTIVATE);
         }
     }
-    if (!island) return;
-    RECT islandRect{};
-    GetWindowRect(island, &islandRect);
-    const int islandWidth = islandRect.right - islandRect.left;
-    const int islandHeight = islandRect.bottom - islandRect.top;
-    // A collapsed or 1x1 island has no meaningful place to hang a panel from.
-    if (islandWidth < 200 || islandHeight < 32) return;
-    RECT pane{};
-    GetWindowRect(window, &pane);
-    int height = pane.bottom - pane.top;
-    int width = int((std::max)(long long(pane.right - pane.left), long long(islandWidth)));
-    MONITORINFO info{sizeof(MONITORINFO)};
-    GetMonitorInfoW(MonitorFromWindow(island, MONITOR_DEFAULTTONEAREST), &info);
-    width = (std::min)(width, int(info.rcWork.right - info.rcWork.left));
-    const int minHeight = 480;
-    int x = islandRect.left;
-    int y = islandRect.bottom + gapFor(island);
-    if (x + width > info.rcWork.right) x = info.rcWork.right - width;
-    if (x < info.rcWork.left) x = info.rcWork.left;
-    // Directly under the island; when the island sits at the bottom of the
-    // screen (a dock), the panel goes directly above it instead of being
-    // clamped somewhere unrelated. A pane restored from a previous run can
-    // carry a tiny window rect (an old hidden/iconic state); give the sign-in
-    // surface a usable height rather than inheriting that strip, and cap it to
-    // the space actually available on this monitor.
-    if (y + minHeight > info.rcWork.bottom) {
-        const int above = islandRect.top - minHeight - gapFor(island);
-        y = above >= info.rcWork.top ? above : info.rcWork.bottom - minHeight;
+    layoutPanel();
+}
+
+void Pane::ensureStrip() {
+    if (strip_ && IsWindow(strip_)) return;
+    strip_ = nullptr;
+    static bool registered = false;
+    HINSTANCE instance = GetModuleHandleW(nullptr);
+    if (!registered) {
+        WNDCLASSEXW windowClass{sizeof(WNDCLASSEXW)};
+        windowClass.style = CS_DBLCLKS;
+        windowClass.lpfnWndProc = paneStripProc;
+        windowClass.hInstance = instance;
+        windowClass.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        windowClass.hbrBackground = nullptr;
+        windowClass.lpszClassName = PaneStripClass;
+        if (!RegisterClassExW(&windowClass)) return;
+        registered = true;
     }
-    if (y < info.rcWork.top) y = info.rcWork.top;
-    const int available = info.rcWork.bottom - y;
-    if (available > 0) height = height < minHeight ? available : (std::min)(height, available);
-    if (pane.left == x && pane.top == y && pane.right - pane.left == width && pane.bottom - pane.top == height) return;
-    SetWindowPos(window, nullptr, x, y, width, height, SWP_NOZORDER | SWP_NOACTIVATE);
+    strip_ = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, PaneStripClass, L"", WS_POPUP,
+                             0, 0, 1, 1, nullptr, nullptr, instance, nullptr);
+    if (strip_) {
+        SetWindowLongPtrW(strip_, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
+        // Owned by the island, not the browser: the strip lives on the island's
+        // UI thread and survives a pane close/crash. It is hidden whenever the
+        // pane is hidden.
+        if (HWND island = islandWindow())
+            SetWindowLongPtrW(strip_, GWLP_HWNDPARENT, reinterpret_cast<LONG_PTR>(island));
+    }
+}
+
+void Pane::hideStrip() {
+    // The strip is island-owned and created on the island UI thread. It is
+    // deliberately never destroyed here: hiding it keeps the next pane from
+    // creating a worker-owned window with no message pump.
+    if (strip_ && IsWindow(strip_)) {
+        ShowWindow(strip_, SW_HIDE);
+        KillTimer(strip_, PaneStripTimer);
+    }
+    stripHeight_ = 0;
+    stripHover_ = false;
+    dragging_ = false;
+    collapsePressed_ = false;
+    geometryTimer_ = false;
+}
+
+bool Pane::layoutPanel() {
+    HWND window = ensureWindow() ? hwnd_ : nullptr;
+    HWND island = islandWindow();
+    if (!window || !island) return false;
+    RECT islandRect{};
+    if (!GetWindowRect(island, &islandRect)) return false;
+    // A collapsed or 1x1 island has no meaningful place to hang a panel from.
+    if (islandRect.right - islandRect.left < 200 || islandRect.bottom - islandRect.top < 32) return false;
+    MONITORINFO info{sizeof(MONITORINFO)};
+    if (!GetMonitorInfoW(MonitorFromWindow(island, MONITOR_DEFAULTTONEAREST), &info)) return false;
+    const int dpi = int(GetDpiForWindow(window));
+    const int scale = dpi > 0 ? dpi : 96;
+    auto scaled = [&](int value) { return value * scale / 96; };
+    const int gap = scaled(8);
+    const int stripHeight = scaled(36);
+    ensureStrip();
+    if (!strip_) return false;
+    // The strip is owned by the island (same UI thread). The foreground hook
+    // raises it when the pane is activated, and the 120 ms tick reasserts it, so
+    // Chromium's native caption never stays above this bar.
+    if (GetWindowLongPtrW(strip_, GWLP_HWNDPARENT) != reinterpret_cast<LONG_PTR>(island))
+        SetWindowLongPtrW(strip_, GWLP_HWNDPARENT, reinterpret_cast<LONG_PTR>(island));
+    const PanePlacement placement =
+        placePane(islandRect, info.rcWork, desiredWidth_, desiredHeight_, gap, stripHeight, gap,
+                  scaled(640), scaled(480), offsetX_, offsetY_);
+    side_ = placement.side;
+    stripHeight_ = (std::min)(stripHeight, int(placement.body.bottom - placement.body.top));
+    const bool bodyChanged = !EqualRect(&placement.body, &bodyApplied_);
+    const bool stripChanged = !EqualRect(&placement.strip, &stripApplied_);
+    const bool stripShowing = IsWindowVisible(strip_) != 0;
+    if (bodyChanged) {
+        HDWP defer = BeginDeferWindowPos(2);
+        if (defer) {
+            defer = DeferWindowPos(defer, window, nullptr, placement.body.left, placement.body.top,
+                                   placement.body.right - placement.body.left,
+                                   placement.body.bottom - placement.body.top,
+                                   SWP_NOZORDER | SWP_NOACTIVATE);
+            defer = DeferWindowPos(defer, strip_, nullptr, placement.strip.left, placement.strip.top,
+                                   placement.strip.right - placement.strip.left, stripHeight_,
+                                   SWP_NOZORDER | SWP_NOACTIVATE | (stripShowing ? 0 : SWP_HIDEWINDOW));
+            if (defer) EndDeferWindowPos(defer);
+        } else {
+            SetWindowPos(window, nullptr, placement.body.left, placement.body.top,
+                         placement.body.right - placement.body.left,
+                         placement.body.bottom - placement.body.top, SWP_NOZORDER | SWP_NOACTIVATE);
+            SetWindowPos(strip_, nullptr, placement.strip.left, placement.strip.top,
+                         placement.strip.right - placement.strip.left, stripHeight_,
+                         SWP_NOZORDER | SWP_NOACTIVATE | (stripShowing ? 0 : SWP_HIDEWINDOW));
+        }
+        bodyApplied_ = placement.body;
+    } else if (stripChanged) {
+        SetWindowPos(strip_, nullptr, placement.strip.left, placement.strip.top,
+                     placement.strip.right - placement.strip.left, stripHeight_,
+                     SWP_NOZORDER | SWP_NOACTIVATE | (stripShowing ? 0 : SWP_HIDEWINDOW));
+    }
+    stripApplied_ = placement.strip;
+    const int stripWidth = placement.strip.right - placement.strip.left;
+    if (stripWidth != stripShapeWidth_ || stripHeight_ != stripShapeHeight_) {
+        shapePaneStrip(strip_, stripWidth, stripHeight_);
+        stripShapeWidth_ = stripWidth;
+        stripShapeHeight_ = stripHeight_;
+    }
+    // Keep the strip in the island's z-order band and above the pane it covers.
+    const bool topmost = GetWindowLongPtrW(island, GWL_EXSTYLE) & WS_EX_TOPMOST;
+    SetWindowPos(strip_, topmost ? HWND_TOPMOST : HWND_TOP, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    return true;
+}
+
+void Pane::geometryTick() {
+    HWND window = ensureWindow() ? hwnd_ : nullptr;
+    if (!window) {
+        if (strip_ && IsWindowVisible(strip_)) ShowWindow(strip_, SW_HIDE);
+        KillTimer(strip_, PaneStripTimer);
+        geometryTimer_ = false;
+        return;
+    }
+    HWND islandHandle = islandWindow();
+    if (islandHandle) {
+        RECT islandRect{};
+        const bool usable = IsWindowVisible(islandHandle) && GetWindowRect(islandHandle, &islandRect) &&
+                            islandRect.right - islandRect.left >= 200 &&
+                            islandRect.bottom - islandRect.top >= 32;
+        if (!usable) {
+            // An island-owned strip is hidden with its owner. Hiding the body as
+            // well keeps a visible Chromium window from exposing the native
+            // caption with no strip to cover it. Playback continues hidden.
+            ShowWindow(window, SW_HIDE);
+            if (strip_) ShowWindow(strip_, SW_HIDE);
+            KillTimer(strip_, PaneStripTimer);
+            geometryTimer_ = false;
+            return;
+        }
+    }
+    if (dragging_) return;
+    // Chromium restores its own last bounds asynchronously. Let the anchor win
+    // during that short settling window instead of adopting those bounds as a
+    // manual resize and pushing the panel past the bottom margin.
+    if (GetTickCount64() < geometrySettledUntil_) {
+        layoutPanel();
+        return;
+    }
+    // A border resize changes the body rect outside our layout. Accept the
+    // user's new width/height, then re-anchor the top/left beside the island.
+    RECT current{};
+    if (GetWindowRect(window, &current) && !EqualRect(&current, &bodyApplied_)) {
+        const int dpi = int(GetDpiForWindow(window));
+        const int scale = dpi > 0 ? dpi : 96;
+        const int minWidth = 640 * scale / 96;
+        const int minHeight = 480 * scale / 96;
+        const int width = current.right - current.left;
+        const int height = current.bottom - current.top;
+        if (width >= minWidth && height >= minHeight) {
+            desiredWidth_ = width;
+            desiredHeight_ = height;
+            saveGeometry();
+        }
+    }
+    HWND islandWindowHandle = islandWindow();
+    if (!islandWindowHandle) return;
+    // Recompute whenever the island, work area or body has moved. layoutPanel
+    // itself is a no-op when the result is unchanged, so this cannot flicker.
+    layoutPanel();
+}
+
+void Pane::dragBy(int dx, int dy) {
+    offsetX_ += dx;
+    offsetY_ += dy;
+    layoutPanel();
+}
+
+void Pane::saveGeometry() {
+    wchar_t measurement[8]{};
+    if (GetEnvironmentVariableW(L"EDGEISLAND_MUSIC_PROFILE", measurement, ARRAYSIZE(measurement)) > 0) return;
+    HWND window = ensureWindow() ? hwnd_ : nullptr;
+    if (!window) return;
+    RECT body{};
+    if (!GetWindowRect(window, &body)) return;
+    Settings saved = loadSettings();
+    saved.paneRect = body;
+    saved.hasPaneRect = true;
+    saved.paneLayout = 2;
+    saved.paneOffsetX = offsetX_;
+    saved.paneOffsetY = offsetY_;
+    saveSettings(saved);
+}
+
+void Pane::setManualOffset(int x, int y) {
+    offsetX_ = x;
+    offsetY_ = y;
+    layoutPanel();
+}
+
+void Pane::prepareStrip() { ensureStrip(); }
+
+void Pane::raiseStrip() {
+    if (!strip_ || !IsWindow(strip_) || !IsWindowVisible(strip_)) return;
+    HWND island = islandWindow();
+    const bool topmost = island && (GetWindowLongPtrW(island, GWL_EXSTYLE) & WS_EX_TOPMOST);
+    SetWindowPos(strip_, topmost ? HWND_TOPMOST : HWND_TOP, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+}
+
+HWND Pane::stripWindow() { return strip_; }
+
+bool Pane::stripVisible() { return strip_ && IsWindowVisible(strip_); }
+
+RECT Pane::bodyRect() {
+    RECT result{};
+    HWND window = ensureWindow() ? hwnd_ : nullptr;
+    if (window) GetWindowRect(window, &result);
+    return result;
+}
+
+RECT Pane::stripRect() {
+    RECT result{};
+    if (strip_) GetWindowRect(strip_, &result);
+    return result;
 }
 
 // Called from the panel's timer: the browser can reset its window styles on a
@@ -763,8 +1244,13 @@ bool Pane::beginMediaWarmUp() {
     adopt();
     // Already visible (a person opened the pane) or already shown once in this
     // pane's life: Chromium has initialized the media pipeline, and there is no
-    // reason to make it transparent again.
+    // reason to make it transparent again or hide its strip.
     if (IsWindowVisible(window) || mediaPrimed_) return false;
+    // The warm-up is a hidden, transparent body. Never let the strip flash over
+    // it while the page's first frame is being initialized.
+    if (strip_) ShowWindow(strip_, SW_HIDE);
+    KillTimer(strip_, PaneStripTimer);
+    geometryTimer_ = false;
     LONG_PTR style = GetWindowLongPtrW(window, GWL_EXSTYLE);
     SetWindowLongPtrW(window, GWL_EXSTYLE, style | WS_EX_LAYERED);
     // 1/255 alpha is effectively invisible, but Windows still treats the app
@@ -788,46 +1274,72 @@ void Pane::endMediaWarmUp() {
         LONG_PTR style = GetWindowLongPtrW(window, GWL_EXSTYLE);
         SetWindowLongPtrW(window, GWL_EXSTYLE, style & ~WS_EX_LAYERED);
     }
+    if (strip_) ShowWindow(strip_, SW_HIDE);
+    KillTimer(strip_, PaneStripTimer);
+    geometryTimer_ = false;
     warmupLayered_ = false;
 }
 
 bool Pane::show(bool foreground) {
     endMediaWarmUp();
     mediaPrimed_ = true;
+    geometrySettledUntil_ = GetTickCount64() + 800;
     HWND window = ensureWindow() ? hwnd_ : nullptr;
     if (!window) return false;
     adopt();
+    if (!layoutPanel()) {
+        // Fail closed: no island anchor means no visible native-caption window.
+        ShowWindow(window, SW_HIDE);
+        if (strip_) {
+            ShowWindow(strip_, SW_HIDE);
+            KillTimer(strip_, PaneStripTimer);
+            geometryTimer_ = false;
+        }
+        return false;
+    }
     if (IsIconic(window)) ShowWindow(window, SW_RESTORE);
     ShowWindow(window, SW_SHOW);
+    if (strip_ && stripApplied_.right > stripApplied_.left) {
+        ShowWindow(strip_, SW_SHOWNOACTIVATE);
+        SetWindowPos(strip_, nullptr, stripApplied_.left, stripApplied_.top,
+                     stripApplied_.right - stripApplied_.left, stripHeight_,
+                     SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        if (!geometryTimer_) {
+            SetTimer(strip_, PaneStripTimer, 120, nullptr);
+            geometryTimer_ = true;
+        }
+    } else if (strip_) {
+        ShowWindow(strip_, SW_HIDE);
+    }
     if (foreground) {
         SetWindowPos(window, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
         SetForegroundWindow(window);
     }
+    // Showing the body can put it above the strip. Reassert the strip after the
+    // body is shown, whether or not this show also took the foreground.
+    raiseStrip();
     return true;
 }
 
 bool Pane::showForSignIn() {
-    if (!show(true)) return false;
+    // The panel stays anchored beside the island. Grow it within that slot
+    // rather than moving it to the middle of the screen: the credential form
+    // is readable, and the user's spatial model of the panel is preserved.
     HWND window = ensureWindow() ? hwnd_ : nullptr;
     if (!window) return false;
     RECT rect{};
     if (!GetWindowRect(window, &rect)) return false;
     MONITORINFO info{sizeof(MONITORINFO)};
     if (!GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &info)) return false;
-    const int workWidth = info.rcWork.right - info.rcWork.left;
-    const int workHeight = info.rcWork.bottom - info.rcWork.top;
-    const int wantedWidth = (std::min)(workWidth, (std::max)(int(rect.right - rect.left), 1000));
-    const int wantedHeight = (std::min)(workHeight, (std::max)(int(rect.bottom - rect.top), 760));
-    // A restored pane can be a narrow strip or sit half off-screen after the
-    // island moves. Keep a form-sized window for the credential step and centre
-    // it on the monitor the island is using.
-    const bool readable = rect.right - rect.left >= 900 && rect.bottom - rect.top >= 700;
-    const bool onScreen = rect.left >= info.rcWork.left && rect.top >= info.rcWork.top &&
-                          rect.right <= info.rcWork.right && rect.bottom <= info.rcWork.bottom;
-    if (!readable || !onScreen) {
-        const int x = info.rcWork.left + (workWidth - wantedWidth) / 2;
-        const int y = info.rcWork.top + (workHeight - wantedHeight) / 2;
-        SetWindowPos(window, HWND_TOP, x, y, wantedWidth, wantedHeight, SWP_SHOWWINDOW);
+    const int dpi = int(GetDpiForWindow(window));
+    const int scale = dpi > 0 ? dpi : 96;
+    desiredWidth_ = (std::max)(desiredWidth_, 1000 * scale / 96);
+    desiredHeight_ = (std::max)(desiredHeight_, 760 * scale / 96);
+    if (!show(true)) return false;
+    if (!layoutPanel()) {
+        if (window) ShowWindow(window, SW_HIDE);
+        if (strip_) ShowWindow(strip_, SW_HIDE);
+        return false;
     }
     return true;
 }
@@ -901,6 +1413,9 @@ bool Pane::hide() {
     // playback continue at the measured idle cost. Never use TerminateProcess
     // here, and never close the window.
     ShowWindow(window, SW_HIDE);
+    if (strip_) ShowWindow(strip_, SW_HIDE);
+    KillTimer(strip_, PaneStripTimer);
+    geometryTimer_ = false;
     return true;
 }
 
@@ -1068,6 +1583,7 @@ void Pane::shutdown(std::wstring* how) {
     }();
     Settings saved = measurement ? Settings{} : loadSettings();
     bool savedChanged = false;
+    hideStrip();
     if (process_) {
         HWND window = ensureWindow() ? hwnd_ : nullptr;
         if (window) {
@@ -1139,7 +1655,14 @@ void Pane::shutdown(std::wstring* how) {
         saved.debugPort = 0;
         savedChanged = true;
     }
+    if (!measurement) {
+        saved.paneOffsetX = offsetX_;
+        saved.paneOffsetY = offsetY_;
+        saved.paneLayout = 2;
+        savedChanged = true;
+    }
     if (savedChanged) saveSettings(saved);
+    hideStrip();
     pid_ = 0;
     hwnd_ = nullptr;
     if (how) *how = graceful ? report + L" (no prompt)" : report;

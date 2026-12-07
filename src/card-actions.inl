@@ -211,6 +211,7 @@ void cardAction(int id){
     case PlayerSignInVideo:music::ui::signIn(L"video");break;
     case PlayerRetry:music::ui::syncNow();break;
     case PlayerGetBrave:music::ui::openBrave();break;
+    case PlayerQuitBrowser:music::ui::quitBrowser();break;
     }
     updateCardTimer();renderIslands();render(panel);
 }

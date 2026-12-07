@@ -14,7 +14,7 @@ enum CardAction { Palette=4000, MusicVolume, NoticeClear, NoticeAccess, NoticeBa
     // The Network page's player. The row range is separate from the fixed
     // transport/sync/pane actions so a click maps to the playlist at hand.
     PlayerPrevious=4460,PlayerPlay,PlayerNext,PlayerShuffle,PlayerLoop,PlayerSync,PlayerPane,PlayerVolume,
-    PlayerSignInMusic,PlayerSignInVideo,PlayerRetry,PlayerGetBrave,PlayerRowFirst=4700 };
+    PlayerSignInMusic,PlayerSignInVideo,PlayerRetry,PlayerGetBrave,PlayerQuitBrowser,PlayerRowFirst=4700 };
 enum class CapturePick { None,Screenshot,Record };
 CapturePick capturePick{CapturePick::None};
 std::wstring captureDevice;
@@ -495,6 +495,14 @@ void drawCard(Canvas& c){
         };
         playerIcon(PlayerSync,0xe72c,music::ui::SyncX,player.syncing?0xffcba8ff:0xffe8e5df);
         playerIcon(PlayerPane,player.paneAlive&&player.paneVisible?0xed1a:0xe7b3,music::ui::PaneX);
+        // Quit is deliberately a labelled text control, not another title-bar
+        // glyph: it ends the browser process, while the strip's dash only hides
+        // the panel. It exists exactly while a pane process exists.
+        if(player.paneAlive){
+            if(v.hot==PlayerQuitBrowser)c.box(300,150,80,15,7,0xff2a2a2d);
+            c.text(L"Quit browser",302,151,76,14,8.0f,0xffcba8ff,false,true);
+            hit(PlayerQuitBrowser,298,149,82,17);
+        }
 
         if(player.track.has){
             c.text(player.track.title,music::ui::TextX,32,200,22,13.5f,white,true);

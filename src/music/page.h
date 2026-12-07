@@ -91,6 +91,12 @@ void transport(Transport command);
 void toggleShuffle();
 void cycleLoop();
 void togglePane();
+// Called by the island's foreground hook: the pane's caption strip must stay
+// above the Chromium window whenever that window is activated.
+void foregroundChanged(HWND window);
+// Ends the pane's process group (not the island). A later row click starts a
+// clean pane again. The sign-in state is left exactly as it was proven.
+void quitBrowser();
 void signIn(const std::wstring& origin);   // L"music" or L"video"
 void openBrave();
 // Sets YouTube's player volume and persists the page's readback.
@@ -119,6 +125,7 @@ int testShuffleCount();
 int testLoopCount();
 int testSyncCount();
 int testPaneCount();
+int testQuitBrowserCount();
 int testSignInCount();
 int testVolumeCount();
 int testVolumeValue();

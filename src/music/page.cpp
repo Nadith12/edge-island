@@ -52,6 +52,7 @@ int loopsGenerated{};
 int syncsGenerated{};
 int panesGenerated{};
 int signInsGenerated{};
+int quitBrowsersGenerated{};
 #endif
 
 bool mutedByEnvironment() {
@@ -405,6 +406,9 @@ void initialize(HWND island) {
     runtime::settings() = loadSettings();
     if (runtime::settings().profileDir.empty()) runtime::settings().profileDir = defaultProfileDir();
     runtime::install() = detectBrave();
+    // The strip must belong to the island's UI thread: its own timer and mouse
+    // messages cannot run on the pane's worker threads.
+    runtime::pane().prepareStrip();
     library::load();
     runtime::refreshFilters();
     {
@@ -595,6 +599,37 @@ void togglePane() {
     }
 }
 
+void foregroundChanged(HWND window) {
+    if (!window || !runtime::paneAlive()) return;
+    if (runtime::pane().window() == window) runtime::pane().raiseStrip();
+}
+
+void quitBrowser() {
+#ifdef EDGE_ISLAND_TEST_HOOKS
+    if (testMode) {
+        ++quitBrowsersGenerated;
+        testState.paneAlive = false;
+        testState.paneVisible = false;
+        return;
+    }
+#endif
+    if (!runtime::paneAlive()) return;
+    signingIn = false;
+    signInPaneSeen = false;
+    enqueueAction([] {
+        std::wstring how;
+        runtime::stopPane(&how);
+        {
+            std::lock_guard<std::mutex> lock(stateGate);
+            current.paneAlive = false;
+            current.paneVisible = false;
+            current.signingIn = false;
+            current.notice = L"Browser closed; the next playlist starts it again.";
+            noticeUntil = GetTickCount64() + 8000;
+        }
+    });
+}
+
 void signIn(const std::wstring& origin) {
 #ifdef EDGE_ISLAND_TEST_HOOKS
     if (testMode) {
@@ -656,7 +691,7 @@ void testReset() {
     opensGenerated = 0;
     lastPlayIndex = -1;
     lastTransport = -1;
-    shufflesGenerated = loopsGenerated = syncsGenerated = panesGenerated = signInsGenerated = 0;
+    shufflesGenerated = loopsGenerated = syncsGenerated =     panesGenerated = signInsGenerated = quitBrowsersGenerated = 0;
     lastSelected = -1;
     volumeSets = 0;
     lastVolume = -1;
@@ -680,6 +715,7 @@ int testShuffleCount() { return shufflesGenerated; }
 int testLoopCount() { return loopsGenerated; }
 int testSyncCount() { return syncsGenerated; }
 int testPaneCount() { return panesGenerated; }
+int testQuitBrowserCount() { return quitBrowsersGenerated; }
 int testSignInCount() { return signInsGenerated; }
 int testVolumeCount() { return volumeSets; }
 int testVolumeValue() { return lastVolume; }

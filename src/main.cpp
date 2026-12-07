@@ -1538,8 +1538,8 @@ void refreshFront(){
     }
     render(dock);
 }
-void CALLBACK onForeground(HWINEVENTHOOK,DWORD,HWND,LONG,LONG,DWORD,DWORD){
-    if(dock.hwnd) PostMessageW(dock.hwnd,ForegroundChanged,0,0);
+void CALLBACK onForeground(HWINEVENTHOOK,DWORD,HWND window,LONG,LONG,DWORD,DWORD){
+    if(dock.hwnd) PostMessageW(dock.hwnd,ForegroundChanged,reinterpret_cast<WPARAM>(window),0);
 }
 void sendMenuMask(){
     INPUT input[2]{};
@@ -1963,7 +1963,7 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
         syncBrightness(island);for(auto& i:extraIslands)syncBrightness(*i);syncBrightness(panel);
         }loadCover();syncElapsed();renderDocks();renderIslands();render(panel);return 0;
     case appmenu::Closed:menuOpen=false;renderDocks();renderIslands();return 0;
-    case ForegroundChanged:refreshFront();return 0;
+    case ForegroundChanged:refreshFront();music::ui::foregroundChanged(reinterpret_cast<HWND>(wp));return 0;
     case TrayMessage:if(lp==WM_RBUTTONUP || lp==WM_LBUTTONUP) showNotificationMenu(dock);return 0;
     case WM_DISPLAYCHANGE:
         if(dock.hwnd && island.hwnd){

@@ -314,6 +314,7 @@ bool ensurePane(bool mute, std::wstring& error, bool show) {
                 started = true;
                 documentArmed = false;
                 documentScriptId.clear();
+                currentPane.setManualOffset(currentSettings.paneOffsetX, currentSettings.paneOffsetY);
                 armDocumentScript(false);
                 if (show) currentPane.show(true); else currentPane.hide();
                 refreshFilters();
@@ -337,6 +338,9 @@ bool ensurePane(bool mute, std::wstring& error, bool show) {
     options.mute = mute;
     options.hasRestore = currentSettings.hasPaneRect;
     options.restoreRect = currentSettings.paneRect;
+    options.offsetX = currentSettings.paneOffsetX;
+    options.offsetY = currentSettings.paneOffsetY;
+    options.layoutVersion = currentSettings.paneLayout;
     options.gpuAccel = currentSettings.gpuAccel;
     std::vector<wchar_t> gpu(8);
     DWORD gpuLength = GetEnvironmentVariableW(L"EDGEISLAND_MUSIC_GPU", gpu.data(), DWORD(gpu.size()));
@@ -436,6 +440,7 @@ void maintainMute(bool probe) {
 void stopPane(std::wstring* how) {
     // Pane::shutdown writes the geometry itself, because the panel's Close and
     // the measurement runs close the pane without coming through here.
+    std::lock_guard<std::recursive_mutex> operation(operationGate);
     documentArmed = false;
     documentScriptId.clear();
     currentSession.close();

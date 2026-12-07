@@ -1013,6 +1013,8 @@ int main() {
         check(playerHit(PlayerVolume), "the YouTube volume control is hit-testable on the Music page");
         check(playerHit(PlayerSignInMusic) && playerHit(PlayerSignInVideo),
               "each origin's sign-in row is hit-testable on the Music page");
+        check(playerHit(PlayerQuitBrowser),
+              "the Quit browser control is present while a pane exists");
         check(playerHit(PlayerRowFirst + 1) && playerHit(PlayerRowFirst + 3),
               "a signed-out page keeps three roller rows around its sign-in rows");
         check(!playerHit(PlayerRowFirst + 4), "the roller does not paint through the sign-in rows");
@@ -1096,6 +1098,10 @@ int main() {
         music::ui::setVolume(37);
         check(music::ui::testVolumeCount() == 1 && music::ui::testVolumeValue() == 37,
               "the volume control sets YouTube's volume, not the Windows endpoint");
+        cardAction(PlayerQuitBrowser);
+        check(music::ui::testQuitBrowserCount() == 1 && !music::ui::state().paneAlive,
+              "the Quit browser control ends the pane and then disappears");
+        music::ui::testSetState(player);
 
         // The first-run state is a sign-in card, never a fake empty roller.
         auto drawPlayer = [&](const music::ui::State& value) {
@@ -1106,6 +1112,60 @@ int main() {
             Canvas canvas{graphics};
             drawCard(canvas);
         };
+        auto noPane = player;
+        noPane.paneAlive = false;
+        noPane.paneVisible = false;
+        drawPlayer(noPane);
+        check(!playerHit(PlayerQuitBrowser),
+              "the Quit browser control disappears when no pane exists");
+        drawPlayer(player);
+
+        // Anchor math: right first, then left, then below, all inside the work
+        // area. These are the same numbers the window layout uses.
+        {
+            RECT work{0, 0, 1920, 1040};
+            RECT islandRect{752, 0, 1168, 400};
+            const auto right = music::placePane(islandRect, work, 0, 0, 8, 36, 8, 640, 480);
+            check(right.side == music::PaneSide::Right && right.body.left == 1176 &&
+                      right.body.top == 0 && right.body.right == 1920 && right.body.bottom == 1032 &&
+                      right.strip.top == 0 && right.strip.bottom == 36,
+                  "the pane anchors 8 px to the right of the island and fills the work height");
+            RECT rightIsland{1500, 0, 1916, 400};
+            const auto left = music::placePane(rightIsland, work, 0, 0, 8, 36, 8, 640, 480);
+            check(left.side == music::PaneSide::Left && left.body.right == 1492 && left.body.left >= 0,
+                  "no room on the right falls back to the left with the same 8 px gap");
+            RECT fullWidthIsland{0, 0, 1920, 400};
+            const auto below = music::placePane(fullWidthIsland, work, 0, 0, 8, 36, 8, 640, 480);
+            check(below.side == music::PaneSide::Below && below.body.top == 408 && below.body.bottom == 1032,
+                  "no room on either side falls back below the island");
+            const auto fullHeight = music::placePane(islandRect, work, 0, work.bottom, 8, 36, 8, 640, 480);
+            check(fullHeight.body.top == 0 && fullHeight.body.bottom == work.bottom,
+                  "a manually enlarged pane can use the full work-area height");
+            RECT edgeIsland{1800, 0, 1920, 400};
+            const auto clamped = music::placePane(edgeIsland, work, 0, 0, 8, 36, 8, 640, 480, 9999, -9999);
+            check(clamped.body.left >= work.left && clamped.body.top >= work.top &&
+                      clamped.body.right <= work.right && clamped.body.bottom <= work.bottom,
+                  "a dragged pane is clamped inside the work area on every edge");
+
+            // A monitor to the right of the primary has its own origin. The
+            // panel must hang off that island, not the primary's (0,0).
+            RECT secondWork{1920, 0, 3840, 1040};
+            RECT secondIsland{2600, 0, 3016, 400};
+            const auto second = music::placePane(secondIsland, secondWork, 0, 0, 8, 36, 8, 640, 480);
+            check(second.side == music::PaneSide::Right && second.body.left == 3024 &&
+                      second.body.right == 3840 && second.body.top == 0 && second.body.bottom == 1032,
+                  "a secondary-display island anchors the pane in that monitor's coordinates");
+
+            // 150% DPI: the 8/36/8 measurements and 640x480 minimum scale.
+            RECT scaledWork{0, 0, 2560, 1440};
+            RECT scaledIsland{700, 0, 1400, 600};
+            const auto scaled = music::placePane(scaledIsland, scaledWork, 0, 0, 12, 54, 12, 960, 720);
+            check(scaled.side == music::PaneSide::Right && scaled.body.left == 1412 &&
+                      scaled.body.top == 0 && scaled.body.right == 2560 && scaled.body.bottom == 1428 &&
+                      scaled.strip.bottom - scaled.strip.top == 54,
+                  "the anchor, strip and margins scale at 150% DPI");
+        }
+
         auto out = player;
         out.library.auth = music::library::AuthState::SignedOut;
         out.library.everSynced = false;
@@ -1171,6 +1231,8 @@ int main() {
             check(body.find("PlayerPlay") != std::string::npos, "the player transport is in the Network page body");
             check(body.find("L\"Both\"") != std::string::npos, "the playlist list paints its Both tag");
             check(body.find("L\"YouTube Music\"") != std::string::npos, "the playlist list paints its YouTube Music tag");
+            check(body.find("L\"Quit browser\"") != std::string::npos,
+                  "the pane control says Quit browser, not an ambiguous icon");
             check(body.find("YouTube is not signed in here") != std::string::npos, "the YouTube sign-in row is in the page body");
             check(body.find("L\"Sign in to YouTube Music\"") != std::string::npos,
                   "the first-run card asks for YouTube Music sign-in");
@@ -1209,6 +1271,28 @@ int main() {
               "the sign-in path shows the one pane at a readable size");
         check(runtimeText.find("playbackDetail") != std::string::npos,
               "the cold switch carries a concrete playback failure to the page");
+        std::ifstream braveSource("src/music/brave.cpp", std::ios::binary);
+        std::string braveText((std::istreambuf_iterator<char>(braveSource)), std::istreambuf_iterator<char>());
+        check(braveText.find("PaneStripClass") != std::string::npos &&
+                  braveText.find("WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE") != std::string::npos,
+              "the pane's one-control strip is a separate tool window");
+        check(pageText.find("pane().prepareStrip()") != std::string::npos,
+              "the strip is created on the island UI thread before any pane worker");
+        check(braveText.find("IsWindowVisible(window) || mediaPrimed_") != std::string::npos,
+              "media warm-up does not hide the strip of an already visible pane");
+        check(braveText.find("geometrySettledUntil_") != std::string::npos &&
+                  braveText.find("bodyApplied_ = RECT{}") != std::string::npos,
+              "a restarted pane reapplies the anchor instead of accepting Chromium's old bounds");
+        check(braveText.find("if (!layoutPanel())") != std::string::npos &&
+                  braveText.find("// Fail closed: no island anchor") != std::string::npos,
+              "showing the pane fails closed when there is no island anchor");
+        check(braveText.find("raiseStrip") != std::string::npos &&
+                  pageText.find("foregroundChanged") != std::string::npos,
+              "the island foreground hook raises the strip when the pane is activated");
+        check(braveText.find("WM_LBUTTONDOWN") != std::string::npos &&
+                  braveText.find("dragBy") != std::string::npos &&
+                  braveText.find("pane->hide()") != std::string::npos,
+              "the strip has exactly the dash-collapse and drag gestures");
     }
 
     // The product's own Volume key round-trips through a temporary app-data
@@ -1224,8 +1308,14 @@ int main() {
         music::saveSettings(saved);
         check(music::loadSettings().volume == 37, "the YouTube volume round-trips through music.ini");
         saved.volume = -1;
+        saved.paneLayout = 2;
+        saved.paneOffsetX = 17;
+        saved.paneOffsetY = -9;
         music::saveSettings(saved);
         check(music::loadSettings().volume == -1, "an unset YouTube volume stays unset on disk");
+        check(music::loadSettings().paneLayout == 2 && music::loadSettings().paneOffsetX == 17 &&
+                  music::loadSettings().paneOffsetY == -9,
+              "the piece-3 pane layout version and manual offset round-trip through music.ini");
         SetEnvironmentVariableW(L"EDGEISLAND_MUSIC_APPDATA", nullptr);
         std::error_code ec;
         std::filesystem::remove_all(dir, ec);

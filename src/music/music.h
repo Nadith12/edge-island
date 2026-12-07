@@ -74,6 +74,14 @@ struct Settings {
     // the same screen at the same size. Ignored if it no longer fits a display.
     RECT paneRect{};
     bool hasPaneRect{};
+    // Piece 3 changed the panel from a below-island window to a tall right-hand
+    // panel. Version 0/1 rects still provide their width, but not their old
+    // height: the first piece-3 layout fills the work area.
+    int paneLayout{};
+    // The panel is anchored to the island. A manual drag stores its offset from
+    // that anchor, so it survives a restart and follows the island if it moves.
+    int paneOffsetX{};
+    int paneOffsetY{};
     // The player's own shuffle and repeat state, as the panel last left them.
     // loop: 0 off, 1 repeat all, 2 repeat one. Applied to every page the pane
     // loads, so a restart comes back the way it was left.
@@ -109,10 +117,33 @@ struct PaneOptions {
     std::wstring extraArgs;   // measurement runs only: extra Brave switches
     RECT restoreRect{};
     bool hasRestore{};
+    int offsetX{};
+    int offsetY{};
+    int layoutVersion{};
     bool gpuAccel{false};
     int debugPort{};
     bool mute{};
 };
+
+// Which side of the island the panel geometry chose. Right and left put the
+// panel's top at the island's top; Below starts under the island.
+enum class PaneSide { Right, Left, Below };
+const wchar_t* paneSideName(PaneSide side);
+
+struct PanePlacement {
+    RECT body{};     // the browser window, including the covered Chromium chrome band
+    RECT strip{};    // the Edge Island control strip over that band
+    PaneSide side{PaneSide::Right};
+    bool clamped{};  // a size or offset had to be clamped to the work area
+};
+
+// Pure placement used by the pane, the harness and the measurement probe. All
+// values are physical pixels. The panel is placed to the right, then left, then
+// below, and is clamped inside work at every step. desiredWidth/Height of 0 mean
+// "use the available space" (height defaults to the full work area).
+PanePlacement placePane(const RECT& island, const RECT& work, int desiredWidth, int desiredHeight,
+                        int gap, int stripHeight, int bottomMargin, int minWidth, int minHeight,
+                        int offsetX = 0, int offsetY = 0);
 
 // One process of the pane's group, labelled by Chromium's own --type switch so
 // a memory report can say which part grew.
@@ -121,6 +152,8 @@ struct ProcessMemory {
     DWORD pid{};
     unsigned long long privateBytes{};
 };
+
+LRESULT CALLBACK paneStripProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam);
 
 // The Brave app-mode window plus its process group. Hiding keeps playback;
 // shutdown never hangs, even behind a beforeunload prompt.
@@ -146,6 +179,21 @@ public:
     // window (no taskbar/Alt+Tab entry) but guarantees a readable form size.
     bool showForSignIn();
     bool hide();
+    // The Edge Island strip covering Chromium's own chrome band. It is a
+    // separate tool window (no taskbar/Alt+Tab) with one dash control; its
+    // WndProc owns the drag and collapse gestures.
+    // Called once from the island's UI thread before any pane starts, so the
+    // strip's timer and mouse messages are pumped by the app's message loop.
+    void prepareStrip();
+    // Raise the strip when the pane becomes foreground; the island owns it so
+    // it also survives a pane close/crash and can be reused by the next start.
+    void raiseStrip();
+    HWND stripWindow();
+    bool stripVisible();
+    PaneSide placementSide() const { return side_; }
+    RECT bodyRect();
+    RECT stripRect();
+    void setManualOffset(int x, int y);
     bool setMuted(bool mute);
     // True when the running pane was launched with Chromium's process-wide
     // --mute-audio. That switch cannot be undone for a live process, so a
@@ -190,6 +238,33 @@ private:
     bool mute_{};
     bool warmupLayered_{};
     bool mediaPrimed_{};
+    HWND strip_{};
+    int stripHeight_{};
+    int stripShapeWidth_{};
+    int stripShapeHeight_{};
+    int desiredWidth_{};
+    int desiredHeight_{};
+    int offsetX_{};
+    int offsetY_{};
+    PaneSide side_{PaneSide::Right};
+    RECT bodyApplied_{};
+    RECT stripApplied_{};
+    bool dragging_{};
+    POINT dragPoint_{};
+    bool collapsePressed_{};
+    bool geometryTimer_{};
+    bool stripHover_{};
+    // Chromium can apply its own restored window bounds just after a start or
+    // show. Ignore those briefly so they cannot overwrite the island anchor.
+    ULONGLONG geometrySettledUntil_{};
+    void ensureStrip();
+    void hideStrip();
+    bool layoutPanel();
+    void geometryTick();
+    void dragBy(int dx, int dy);
+    void saveGeometry();
+    friend LRESULT CALLBACK paneStripProc(HWND, UINT, WPARAM, LPARAM);
+    friend void paintPaneStrip(HWND, HDC);
 };
 
 // The island's own window (class EdgeIsland.Native), largest visible one, or
