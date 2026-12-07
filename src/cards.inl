@@ -100,7 +100,11 @@ void selectPage(Page next){
     hideIslandHints();
     if(next==Page::Settings)reconcileStartup();
     if(page==Page::Calls && next!=page)instruments::clearCamera();
-    if(typingCity && next!=Page::Network)
+    // A Music-page island must be able to take focus for arrow keys; every
+    // other page keeps the old never-steal-focus style.
+    if(next==Page::Network)
+        SetWindowLongPtrW(activeIsland->hwnd,GWL_EXSTYLE,GetWindowLongPtrW(activeIsland->hwnd,GWL_EXSTYLE)&~WS_EX_NOACTIVATE);
+    else
         SetWindowLongPtrW(activeIsland->hwnd,GWL_EXSTYLE,GetWindowLongPtrW(activeIsland->hwnd,GWL_EXSTYLE)|WS_EX_NOACTIVATE);
     typingCity=false;capturePick=CapturePick::None;page=next;controlsTab=page==Page::Controls;
     activeIsland->pageIndex=int(next);activeIsland->controlsPage=controlsTab;
