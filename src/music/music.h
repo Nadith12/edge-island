@@ -93,7 +93,7 @@ struct Settings {
     int volume{-1};
 };
 Settings loadSettings();
-void saveSettings(const Settings& value);
+bool saveSettings(const Settings& value);
 
 struct FilterStatus {
     bool ok{};

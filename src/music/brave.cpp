@@ -637,30 +637,37 @@ Settings loadSettings() {
     return value;
 }
 
-void saveSettings(const Settings& value) {
+bool saveSettings(const Settings& value) {
     const std::wstring ini = joinPath(appDataDir(), L"music.ini");
-    WritePrivateProfileStringW(L"Music", L"ProfileDir", value.profileDir.c_str(), ini.c_str());
+    std::error_code ec;
+    std::filesystem::create_directories(std::filesystem::path(ini).parent_path(), ec);
+    if(ec) return false;
+    bool ok = true;
+    auto put = [&](const wchar_t* key, const wchar_t* text) {
+        if(!WritePrivateProfileStringW(L"Music", key, text, ini.c_str())) ok = false;
+    };
+    put(L"ProfileDir", value.profileDir.c_str());
     wchar_t port[16]{};
     swprintf_s(port, L"%d", value.debugPort);
-    WritePrivateProfileStringW(L"Music", L"DebugPort", port, ini.c_str());
+    put(L"DebugPort", port);
     wchar_t panePid[16]{};
     swprintf_s(panePid, L"%lu", value.panePid);
-    WritePrivateProfileStringW(L"Music", L"PanePid", panePid, ini.c_str());
-    WritePrivateProfileStringW(L"Music", L"GpuAccel", value.gpuAccel ? L"1" : L"0", ini.c_str());
-    WritePrivateProfileStringW(L"Music", L"Shuffle", value.shuffle ? L"1" : L"0", ini.c_str());
+    put(L"PanePid", panePid);
+    put(L"GpuAccel", value.gpuAccel ? L"1" : L"0");
+    put(L"Shuffle", value.shuffle ? L"1" : L"0");
     wchar_t loop[8]{};
     swprintf_s(loop, L"%d", value.loop);
-    WritePrivateProfileStringW(L"Music", L"Loop", loop, ini.c_str());
+    put(L"Loop", loop);
     if (value.volume >= 0) {
         wchar_t volume[8]{};
         swprintf_s(volume, L"%d", value.volume);
-        WritePrivateProfileStringW(L"Music", L"Volume", volume, ini.c_str());
-    } else WritePrivateProfileStringW(L"Music", L"Volume", nullptr, ini.c_str());
+        put(L"Volume", volume);
+    } else put(L"Volume", nullptr);
     if (value.hasPaneRect) {
         auto write = [&](const wchar_t* key, long number) {
             wchar_t text[16]{};
             _itow_s(number, text, 10);
-            WritePrivateProfileStringW(L"Music", key, text, ini.c_str());
+            put(key, text);
         };
         write(L"PaneLeft", value.paneRect.left);
         write(L"PaneTop", value.paneRect.top);
@@ -670,11 +677,12 @@ void saveSettings(const Settings& value) {
     auto writeOffset = [&](const wchar_t* key, int number) {
         wchar_t text[16]{};
         _itow_s(number, text, 10);
-        WritePrivateProfileStringW(L"Music", key, text, ini.c_str());
+        put(key, text);
     };
     writeOffset(L"PaneOffsetX", value.paneOffsetX);
     writeOffset(L"PaneOffsetY", value.paneOffsetY);
     writeOffset(L"PaneLayout", value.paneLayout);
+    return ok;
 }
 
 FilterStatus filterStatus(const std::wstring& profileDir) {

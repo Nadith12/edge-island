@@ -1,4 +1,5 @@
 #include "launcher.h"
+#include "content.h"
 #include "paint.h"
 #include "system.h"
 #include <shlobj.h>
@@ -78,7 +79,9 @@ void openSelected(int index){
     SHELLEXECUTEINFOW exec{sizeof(exec)};exec.hwnd=window;exec.nShow=SW_SHOWNORMAL;
     if(item.id.empty()){exec.lpFile=item.shortcut.c_str();}
     else{exec.fMask=SEE_MASK_IDLIST;exec.lpIDList=const_cast<BYTE*>(item.id.data());}
-    closeLauncher();ShellExecuteExW(&exec);
+    closeLauncher();
+    if(!ShellExecuteExW(&exec))
+        content::notice(L"App could not start",item.name+L" could not be opened.");
 }
 float cellW(){return (width-36)/Columns;}
 int cell(float x,float y){
@@ -245,9 +248,9 @@ LRESULT CALLBACK procedure(HWND w,UINT msg,WPARAM wp,LPARAM lp){
             if(action==PowerButton){powerMenu=true;powerSelected=-1;hot=-1;InvalidateRect(w,nullptr,FALSE);return 0;}
             if(action>=0){
                 closeLauncher();
-                if(action==SettingsButton)ShellExecuteW(nullptr,L"open",L"ms-settings:",nullptr,nullptr,SW_SHOWNORMAL);
-                else if(action==ExplorerButton)ShellExecuteW(nullptr,L"open",L"explorer.exe",nullptr,nullptr,SW_SHOWNORMAL);
-                else if(action==AccountButton)ShellExecuteW(nullptr,L"open",L"ms-settings:yourinfo",nullptr,nullptr,SW_SHOWNORMAL);
+                const wchar_t* target=action==SettingsButton?L"ms-settings:":action==ExplorerButton?L"explorer.exe":L"ms-settings:yourinfo";
+                if((INT_PTR)ShellExecuteW(nullptr,L"open",target,nullptr,nullptr,SW_SHOWNORMAL)<=32)
+                    content::notice(L"Could not open that window",std::wstring(target)==L"explorer.exe"?L"File Explorer could not be started.":L"Windows Settings could not open.");
             }
         }else if(y<65)SetFocus(edit);else openSelected(cell(x,y));
         return 0;

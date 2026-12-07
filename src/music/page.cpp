@@ -641,7 +641,9 @@ void signIn(const std::wstring& origin) {
 }
 
 void openBrave() {
-    ShellExecuteW(nullptr, L"open", braveDownloadUrl().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    if (reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr, L"open", braveDownloadUrl().c_str(), nullptr, nullptr,
+                                              SW_SHOWNORMAL)) <= 32)
+        setNotice(L"Could not open the Brave download page.");
 }
 
 void setVolume(int percent) {
@@ -665,7 +667,7 @@ void setVolume(int percent) {
         runtime::settings().volume = actual;
         Settings saved = loadSettings();
         saved.volume = actual;
-        saveSettings(saved);
+        if(!saveSettings(saved)) setNotice(L"Player volume could not be saved");
         runtime::rearmDocumentScript();
         std::lock_guard<std::mutex> lock(stateGate);
         current.flags.valid = true;

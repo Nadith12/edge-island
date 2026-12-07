@@ -347,8 +347,10 @@ int main() {
           "the widest gamma Dim label fits the brightness chip");
     check(textWidth(L"Laptop display", 8.5f, false) <= 367.f,
           "the laptop display name fits the Controls header");
-    check(textWidth(L"A very long external monitor", 8.5f, false) <= 367.f,
-          "a long monitor name is not clipped by the Controls header");
+            check(textWidth(L"A very long external monitor", 8.5f, false) <= 367.f,
+              "a long monitor name is not clipped by the Controls header");
+        check(textWidth(L"Use the window button at top right to start Brave, then pick a playlist below.", 8.5f, false) <= 340.f,
+              "the first-run player hint names the window button and fits the page");
     check(settingsRows()[5].label == std::wstring(L"Top island on all displays"),
           "the all-displays toggle is reachable in the settings rows");
     check(settingsRows()[0].label == std::wstring(L"Top-center hover"),
@@ -819,6 +821,24 @@ int main() {
     check(content::notices.size()==1,"an invisible-only notification is dropped instead of shown blank");
     content::notices.clear();
 
+    // A notice with no target used to vanish as if it had opened something.
+    content::notice(L"Notice with no link");
+    const unsigned noLinkSerial=content::notices.front().serial;
+    clickNotice(noLinkSerial);
+    check(content::notices.size()==1,
+          "a notice with no target stays in the list instead of pretending to open");
+    check(feedback==L"This notice has nothing to open",
+          "a notice with no target says so instead of silently doing nothing");
+    // The banner is a separate click path: it must not close silently either.
+    bannerQueue.push_back(content::notices.front());
+    bannerShowing=true;bannerOwner=&island;
+    clickBanner(noLinkSerial);
+    check(content::notices.size()==1,
+          "a banner with no target keeps the notice instead of deleting it");
+    check(bannerQueue.empty() && feedback==L"This notice has nothing to open",
+          "a banner with no target closes and explains itself");
+    feedback.clear();messageUntil=0;bannerFeedback=false;content::notices.clear();bannerQueue.clear();bannerShowing=false;
+
     // Item 10: the menu's screen placement and keyboard mapping are pure functions
     // of the work area, so they are checked without a real right-click.
     {
@@ -1020,6 +1040,20 @@ int main() {
         check(!playerHit(PlayerRowFirst + 4), "the roller does not paint through the sign-in rows");
         check(PlayerPrevious > NoticeBannerOpen && int(PlayerGetBrave) < int(ToastAllowFirst),
               "the player's fixed controls keep clear of the notice and toast menu ids");
+        {
+            View hint(Surface::Island);
+            hint.visible=true;hint.hint=true;hint.width=120;hint.height=6;
+            hint.device=island.device;hint.screen=island.screen;
+            const bool savedHover=hoverOpen;hoverOpen=false;
+            View* savedActive=activeIsland;activeIsland=&hint;
+            Bitmap surface(120,6,PixelFormat32bppPARGB);
+            Graphics graphics(&surface);
+            Canvas canvas{graphics};
+            drawIsland(canvas);
+            activeIsland=savedActive;hoverOpen=savedHover;
+            check(hint.at(60,3)==OpenIsland,
+                  "the quiet top strip is a click target when hover-to-open is off");
+        }
         check(int(PlayerRowFirst) > int(ToastAllowFirst),
               "the playlist row ids do not collide with the toast app menu ids");
         const float cardLeft = (island.width - music::ui::PageWidth) / 2.f;

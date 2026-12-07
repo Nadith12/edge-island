@@ -47,8 +47,7 @@ std::wstring captureTargetName(int index){
 bool clipList{},breakTime{},typingCity{},modalCard{},startingDrag{};
 int timerSeconds=25*60;ULONGLONG deadline{},lastStats{},lastWeather{};
 HWND nightWindow{};
-std::wstring city,draftCity,feedback;
-ULONGLONG messageUntil{};
+std::wstring city,draftCity;
 instruments::Stats stats;
 instruments::Calls devices;
 std::array<std::wstring,6> slots{};
@@ -59,7 +58,10 @@ struct SettingsRow { const wchar_t* label; bool value; };
 std::array<SettingsRow,7> settingsRows(){return {{{L"Top-center hover",hoverOpen},{L"Magnify dock icons",wave},
     {L"24-hour clock",clock24},{L"Replace Windows taskbar",replacement},{L"Start at sign-in",startWithWindows},
     {L"Top island on all displays",islandOnAllDisplays},{L"Don't show Windows toasts",silenceWindowsToasts}}};}
-void cardFeedback(std::wstring s){feedback=std::move(s);messageUntil=GetTickCount64()+2600;SetTimer(island.hwnd,CardPulse,500,nullptr);renderIslands();}
+void cardFeedback(std::wstring s){feedback=std::move(s);messageUntil=GetTickCount64()+2600;SetTimer(island.hwnd,CardPulse,500,nullptr);renderIslands();render(panel);}
+void reportSettingsSaveFailure(){
+    cardFeedback(L"Settings could not be saved");
+}
 void readCardPreferences(){
     wchar_t buf[32768];GetPrivateProfileStringW(L"Widgets",L"City",L"",buf,256,ini.c_str());city=buf;
     GetPrivateProfileStringW(L"Capture",L"Screen",L"",buf,256,ini.c_str());
@@ -70,7 +72,8 @@ void readCardPreferences(){
 }
 void saveCardValue(const wchar_t* section,const std::wstring& key,const std::wstring& value){
     std::error_code ec;std::filesystem::create_directories(std::filesystem::path(ini).parent_path(),ec);
-    WritePrivateProfileStringW(section,key.c_str(),value.c_str(),ini.c_str());
+    if(ini.empty() || !WritePrivateProfileStringW(section,key.c_str(),value.c_str(),ini.c_str()))
+        reportSettingsSaveFailure();
 }
 void updateCardTimer(){
     // A full-screen app on the primary must not stop a secondary island's cards.
@@ -350,7 +353,7 @@ void drawCard(Canvas& c){
         if(!total){c.glyph(0xea8f,165,65,70,45,24,muted);c.text(L"No notices yet",40,112,320,22,13,muted,false,true);}
         if(total>3){icon(NoticeBack,0xe70e,48,201,25,24,12);icon(NoticeForward,0xe70d,74,201,25,24,12);}
         c.text(std::to_wstring(total)+L" notices",127,201,95,22,11,muted,false,true);c.text(L"Clear all",216,201,60,22,11,muted);hit(NoticeClear,210,198,76,27);
-        c.text(L"Click to open · inline buttons stay in the app",16,186,368,11,8.5f,muted,false,true);break;}
+        c.text(L"Click a notice with an arrow to open it",16,186,368,11,8.5f,muted,false,true);break;}
     case Page::Shelf:{
         c.text(L"Shelf",20,24,120,24,14,white,true);icon(ShelfAdd,0xe896,352,24,30,26);
         dashed(c,20,58,360,80,17);
@@ -518,8 +521,8 @@ void drawCard(Canvas& c){
             c.text(L"Nothing playing",30,34,320,24,15,white,true);
             c.text(!player.notice.empty()?player.notice:
                    (player.starting?L"Starting Brave…":
-                    (player.paneAlive?L"Pick a playlist below, or use the pane button to sign in.":
-                     L"Press the pane button to start Brave, then pick a playlist.")),
+                    (player.paneAlive?L"Pick a playlist below, or use the window button at top right to sign in.":
+                     L"Use the window button at top right to start Brave, then pick a playlist below.")),
                    30,60,340,40,10.5f,0xffb9b5af);
         }
 

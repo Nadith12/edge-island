@@ -172,16 +172,22 @@ std::vector<DockApp> listApps(std::vector<DockApp> const& previous) {
     }
     return apps;
 }
-void openApp(DockApp const& app,HWND active) {
-    if (app.windows.empty()) { ShellExecuteW(nullptr,L"open",app.shortcut.c_str(),nullptr,nullptr,SW_SHOWNORMAL); return; }
+bool openApp(DockApp const& app,HWND active) {
+    if (app.windows.empty()) {
+        // There is no live window to focus. A launcher target must either start or
+        // report a real failure; returning the shell result lets the click handler
+        // say so instead of looking pressed for no reason.
+        return (INT_PTR)ShellExecuteW(nullptr,L"open",app.shortcut.c_str(),nullptr,nullptr,SW_SHOWNORMAL)>32;
+    }
     auto current = std::find(app.windows.begin(),app.windows.end(),active);
     HWND w = app.windows.front();
     if (current != app.windows.end()) {
-        if (app.windows.size()==1) { ShowWindowAsync(w,SW_MINIMIZE); return; }
+        if (app.windows.size()==1) { ShowWindowAsync(w,SW_MINIMIZE); return true; }
         w = app.windows[(current-app.windows.begin()+1)%app.windows.size()];
     }
     if (IsIconic(w)) ShowWindowAsync(w,SW_RESTORE);
     SetForegroundWindow(w);
+    return true;
 }
 void shellKeys(WORD modifier,WORD key) {
     INPUT inputs[4]{}; UINT n=0;

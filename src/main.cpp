@@ -33,7 +33,7 @@
 
 using namespace paint;
 namespace {
-enum Action { None, Start, Music, Toggle, Previous, Next, Seek, Tray, Quick, Clock, Bell, Desktop,
+enum Action { None, Start, OpenIsland, Music, Toggle, Previous, Next, Seek, Tray, Quick, Clock, Bell, Desktop,
               Volume, Brightness, BrightnessBar, Wifi, Bluetooth, Night, Focus, Mute, Battery, Mode0, Mode1, Mode2,
               Options, HoverOption, WaveOption, TimeOption, ReplaceOption, StartupOption, IslandAllOption, SilenceOption, TaskbarOption, ScreenshotFolderOption, VideoFolderOption, AllowedAppsOption, ClosePanel, Quit, More,
               ControlsTab, Network, Files, Clipboard, Phone, Audio, AppFirst=100, ToastAllowFirst=4500 };
@@ -91,7 +91,16 @@ int clipRetries{};
 std::deque<content::Notice> bannerQueue;
 bool bannerShowing{};
 View* bannerOwner=&island;
-bool bannerShown(const View& v){return bannerShowing && bannerOwner==&v;}
+// Transient one-line feedback used by the island cards and the floating panels.
+std::wstring feedback;
+ULONGLONG messageUntil{};
+// A banner click's explanation belongs to the island card, not to the next
+// queued banner; keep queued banners out of the way until the line expires.
+bool bannerFeedback{};
+bool bannerShown(const View& v){
+    return bannerShowing && bannerOwner==&v &&
+           (!bannerFeedback || GetTickCount64()>=messageUntil);
+}
 std::unique_ptr<Bitmap> backdrop;
 bool isSettings{},menuOpen{},fullscreen{},startMenuOpen{};
 View* startDock{};
@@ -107,6 +116,7 @@ constexpr float islandClosedWidth=330.f, islandOpenWidth=416.f;
 constexpr float islandHintWidth=120.f, islandHintHeight=6.f;
 float islandWidthAt(float progress){return islandClosedWidth+(islandOpenWidth-islandClosedWidth)*progress;}
 bool hoverOpen=true, wave=true, clock24=false, startWithWindows{}, startupPreference{}, islandOnAllDisplays{};
+bool firstRun{};
 bool silenceWindowsToasts{};
 std::set<std::wstring> allowedToastApps;
 std::wstring ini;
@@ -126,7 +136,20 @@ float monitorScale(HMONITOR handle){
     return std::max(.75f,float(GetDpiForSystem())/96.f);
 }
 NOTIFYICONDATAW trayIcon{sizeof(NOTIFYICONDATAW)};
+HICON trayIconHandle{};
+bool trayIconOwned{};
 
+HICON loadTrayIcon(){
+    wchar_t path[32768]{};
+    DWORD length=GetModuleFileNameW(nullptr,path,ARRAYSIZE(path));
+    if(length){
+        auto icon=std::filesystem::path(path).parent_path()/L"EdgeIsland.ico";
+        HICON loaded=(HICON)LoadImageW(nullptr,icon.c_str(),IMAGE_ICON,
+                                       GetSystemMetrics(SM_CXSMICON),GetSystemMetrics(SM_CYSMICON),LR_LOADFROMFILE);
+        if(loaded){trayIconOwned=true;return loaded;}
+    }
+    return LoadIconW(nullptr,IDI_APPLICATION);
+}
 void render(View& v);
 void hideDockNow(View& v);
 void showDock(View& v,bool show);
@@ -149,7 +172,9 @@ void closeStartMenu();
 void openStartMenu(View& source);
 void invoke(View& v,int action,float x,float y);
 
-void openUri(const wchar_t* path){ ShellExecuteW(nullptr,L"open",path,nullptr,nullptr,SW_SHOWNORMAL); }
+bool openUri(const wchar_t* path){
+    return (INT_PTR)ShellExecuteW(nullptr,L"open",path,nullptr,nullptr,SW_SHOWNORMAL)>32;
+}
 // Every Music entry point (the bell/clock menu's Music row, the island's cover
 // tile and the Network tab) lands on the island's Network page, which is the
 // player's only surface. There is no second player window to find or start.
@@ -271,25 +296,35 @@ void loadPreferences(){
 void readPrefs(){
     PWSTR base{}; if(FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData,0,nullptr,&base))) return;
     ini=(std::filesystem::path(base)/L"EdgeIsland"/L"settings.ini").wstring(); CoTaskMemFree(base);
+    firstRun=GetFileAttributesW(ini.c_str())==INVALID_FILE_ATTRIBUTES;
     loadPreferences();
 }
-void savePref(const wchar_t* key,bool value){
-    if(ini.empty()) return;
-    std::error_code ec; std::filesystem::create_directories(std::filesystem::path(ini).parent_path(),ec);
-    WritePrivateProfileStringW(L"Appearance",key,value ? L"1" : L"0",ini.c_str());
-}
-void savePrefString(const wchar_t* key,const std::wstring& value){
-    if(ini.empty())return;
+// Defined with the island cards, where the pulse timer id and feedback live.
+void reportSettingsSaveFailure();
+bool savePref(const wchar_t* key,bool value){
+    if(ini.empty()){reportSettingsSaveFailure();return false;}
     std::error_code ec;std::filesystem::create_directories(std::filesystem::path(ini).parent_path(),ec);
-    WritePrivateProfileStringW(L"Capture",key,value.c_str(),ini.c_str());
+    if(!WritePrivateProfileStringW(L"Appearance",key,value ? L"1" : L"0",ini.c_str())){
+        reportSettingsSaveFailure();return false;
+    }
+    return true;
+}
+bool savePrefString(const wchar_t* key,const std::wstring& value){
+    if(ini.empty()){reportSettingsSaveFailure();return false;}
+    std::error_code ec;std::filesystem::create_directories(std::filesystem::path(ini).parent_path(),ec);
+    if(!WritePrivateProfileStringW(L"Capture",key,value.c_str(),ini.c_str())){
+        reportSettingsSaveFailure();return false;
+    }
+    return true;
 }
 void saveToastPreferences(){
-    if(ini.empty())return;
+    if(ini.empty()){reportSettingsSaveFailure();return;}
     std::error_code ec;std::filesystem::create_directories(std::filesystem::path(ini).parent_path(),ec);
-    WritePrivateProfileStringW(L"Notifications",L"SilenceWindows",silenceWindowsToasts?L"1":L"0",ini.c_str());
+    bool ok=WritePrivateProfileStringW(L"Notifications",L"SilenceWindows",silenceWindowsToasts?L"1":L"0",ini.c_str())!=0;
     std::wstring allowed;
     for(const auto& app:allowedToastApps){if(!allowed.empty())allowed+=L';';allowed+=app;}
-    WritePrivateProfileStringW(L"Notifications",L"Allow",allowed.c_str(),ini.c_str());
+    ok=WritePrivateProfileStringW(L"Notifications",L"Allow",allowed.c_str(),ini.c_str())!=0 && ok;
+    if(!ok)reportSettingsSaveFailure();
     instruments::setToastFilter(silenceWindowsToasts,allowedToastApps);
 }
 std::wstring folderLabel(const std::filesystem::path& folder){
@@ -557,7 +592,8 @@ void drawControls(Canvas& c,View& v,float dx,float dy){
     };
     slider(12,v.pressed==Brightness && v.sliderPreview>=0 && shownBrightness>=0?v.sliderPreview:shownBrightness,0xe706,Brightness);
     slider(76,v.pressed==Volume && v.sliderPreview>=0 && s.volume>=0?v.sliderPreview:s.volume,s.muted?0xe74f:0xe767,Volume);
-    c.text(displayNameForView(v),12,127,367,10,8.5f,muted,false,true);
+    const bool panelFeedback=v.kind==Surface::Panel && !feedback.empty() && GetTickCount64()<messageUntil;
+    c.text(panelFeedback?feedback:displayNameForView(v),12,127,367,10,8.5f,panelFeedback?0xffcba8ff:muted,false,true);
     auto control=[&](int i,const wchar_t* title,std::wstring sub,wchar_t symbol,bool on,int action,Ink iconBg=0xff373737){
         float x=140.f+(i%3)*82,y=10.f+(i/3)*64;
         c.box(x,y,75,56,16,on?(action==Night?0xff50381e:blue):tile);
@@ -612,8 +648,10 @@ void drawIsland(Canvas& c){
         c.box(0,0,w,h,std::min(3.f,h*.5f),0xff111113);
         // A six-pixel dark strip is invisible on most wallpapers. Give the
         // hover target a small, quiet handle so a secondary display's strip can
-        // be discovered before the 800 ms reveal.
+        // be discovered before the 800 ms reveal. The strip is also the click
+        // path when automatic hover is turned off.
         c.box(w*.5f-28,0,56,2,1,0xff6e6e73);
+        v.hit(OpenIsland,0,0,w,h);
         return;
     }
     GraphicsPath path;
@@ -686,7 +724,8 @@ void drawPanel(Canvas& c){
         c.stroke(18,410,w-18,410,line);
         c.text(L"Allowed apps",21,416,200,28,13);c.text(L"Choose",w-66,416,50,28,9,muted);
         v.hit(AllowedAppsOption,12,414,w-24,31);
-        c.text(text::truncate(instruments::suppressionStatus(),w-42,9,false),21,446,w-42,18,9,muted);
+        const bool showingFeedback=!feedback.empty() && GetTickCount64()<messageUntil;
+        c.text(text::truncate(showingFeedback?feedback:instruments::suppressionStatus(),w-42,9,false),21,446,w-42,18,9,showingFeedback?0xffcba8ff:muted);
         c.stroke(18,468,w-18,468,line);
         c.glyph(0xe790,17,476,25,25,15); c.text(L"Windows taskbar settings",51,474,224,28,13);
         c.glyph(0xe8a7,w-43,477,24,22,12,muted); v.hit(TaskbarOption,12,471,w-24,36);
@@ -956,7 +995,10 @@ void showPanel(bool settings,View& source){
 }
 void applyPreference(int action){
     switch(action){
-    case HoverOption: hoverOpen=!hoverOpen; savePref(L"TopEdgeHover",hoverOpen); break;
+    case HoverOption:
+        hoverOpen=!hoverOpen;savePref(L"TopEdgeHover",hoverOpen);
+        if(!hoverOpen)hideIslandHints();
+        break;
     case WaveOption: wave=!wave; savePref(L"Magnify",wave); geometry(); syncDocks(); animate(dock,wave && dock.tracking?1.f:0.f); break;
     case TimeOption: clock24=!clock24; savePref(L"Clock24",clock24); geometry(); syncDocks(); break;
     case IslandAllOption:
@@ -1045,7 +1087,10 @@ void showNotificationMenu(View& source){
     case NotificationCommand::Notices:
         if(View* target=notificationMenuIsland(source))invoke(*target,int(TabFirst)+int(Page::Notices),0,0);
         break;
-    case NotificationCommand::WindowsSettings:openUri(L"ms-settings:notifications");break;
+    case NotificationCommand::WindowsSettings:
+        if(!openUri(L"ms-settings:notifications"))
+            content::notice(L"Windows Settings didn't open",L"The notifications settings page is unavailable on this PC.");
+        break;
     case NotificationCommand::Exit:invoke(source,Quit,0,0);break;
     case NotificationCommand::None:break;
     }
@@ -1072,7 +1117,10 @@ void trayMenuApps(){
     POINT p; GetCursorPos(&p); HWND active=front; SetForegroundWindow(dock.hwnd); menuOpen=true;
     int id=TrackPopupMenu(m,TPM_RETURNCMD|TPM_RIGHTBUTTON,p.x,p.y,0,dock.hwnd,nullptr);
     menuOpen=false; DestroyMenu(m);
-    if(id>=AppFirst && size_t(id-AppFirst)<apps.size()) openApp(apps[id-AppFirst],active);
+    if(id>=AppFirst && size_t(id-AppFirst)<apps.size()){
+        auto& app=apps[id-AppFirst];
+        if(!openApp(app,active))content::notice(L"App could not start",app.label+L" could not be opened.");
+    }
 }
 void openPlayerPage(View& source){
     // A dock-only display (a secondary taskbar with no island of its own) still
@@ -1081,6 +1129,17 @@ void openPlayerPage(View& source){
     if(!target)target=&island;
     focusIsland(*target);
     selectPage(Page::Network);
+}
+void transportFeedback(View& v,const std::wstring& message){
+    // A dock click that cannot act still has to answer visibly. Open that
+    // display's island when there is one; otherwise use the shared notice
+    // surface so a secondary dock's transport buttons never look dead.
+    if(v.kind==Surface::Dock){
+        View* target=islandForDevice(v.device);
+        if(!target || target->fullscreen){content::notice(message);return;}
+        focusIsland(*target);target->hint=false;target->reveal=false;animate(*target,1);
+    }
+    cardFeedback(message);
 }
 void invoke(View& v,int action,float x,float y){
     bool dockHasIsland=true;
@@ -1097,7 +1156,13 @@ void invoke(View& v,int action,float x,float y){
     if(v.kind==Surface::Dock && !dockHasIsland && islandPageAction && action!=Music)return;
     if(action>=TabFirst && action<TabFirst+int(Page::Count)){selectPage(Page(action-TabFirst));return;}
     if(action>=Palette){cardAction(action);return;}
-    if(action>=AppFirst){ if(size_t(action-AppFirst)<apps.size()) openApp(apps[action-AppFirst],GetForegroundWindow());return; }
+    if(action>=AppFirst){
+        if(size_t(action-AppFirst)<apps.size()){
+            auto& app=apps[action-AppFirst];
+            if(!openApp(app,GetForegroundWindow()))content::notice(L"App could not start",app.label+L" could not be opened.");
+        }
+        return;
+    }
     RECT bounds{};GetWindowRect(v.hwnd,&bounds);
     bool fromTop=v.kind==Surface::Island;
     POINT anchor{(bounds.left+bounds.right)/2,fromTop?bounds.bottom+4:bounds.bottom-LONG(48*v.scale)};
@@ -1110,9 +1175,29 @@ void invoke(View& v,int action,float x,float y){
     case ControlsTab:
         if(v.kind==Surface::Island)focusIsland(v);
         selectPage(Page::Controls);break;
-    case Toggle:if(state.media.active)sendCommand(Command::PlayPause);else if(v.kind!=Surface::Dock || dockHasIsland)selectPage(Page::Music);break;
-    case Previous:sendCommand(Command::Previous);break;
-    case Next:sendCommand(Command::Next);break;
+    case OpenIsland:
+        if(v.kind==Surface::Island){hideIslandHints();v.reveal=true;v.openedFromEdge=false;selectPage(Page(v.pageIndex));}
+        break;
+    case Toggle:
+        if(state.media.active){
+            if(state.media.canToggle)sendCommand(Command::PlayPause);
+            else transportFeedback(v,L"This app does not offer play/pause");
+        }else if(v.kind==Surface::Island)cardFeedback(L"No media is playing");
+        else if(v.kind==Surface::Dock && !dockHasIsland)openPlayerPage(v);
+        else selectPage(Page::Music);
+        break;
+    case Previous:
+        if(state.media.active){
+            if(state.media.canPrev)sendCommand(Command::Previous);
+            else transportFeedback(v,L"Previous is not available");
+        }else transportFeedback(v,L"No media is playing");
+        break;
+    case Next:
+        if(state.media.active){
+            if(state.media.canNext)sendCommand(Command::Next);
+            else transportFeedback(v,L"Next is not available");
+        }else transportFeedback(v,L"No media is playing");
+        break;
     case Tray:
         closeLauncher();dismiss();
         anchor.x=bounds.left+LONG((fromTop?x:v.width-188)*v.scale);
@@ -1160,9 +1245,12 @@ void invoke(View& v,int action,float x,float y){
         }else{prepareTrayOverflow();replacement=replaceTaskbars(recoveryAttempt);guarding=replacement;}
         savePref(L"ReplaceTaskbar",replacement);
         showExtraDocks(replacement);
+        cardFeedback(replacement?L"Windows taskbar replaced":L"Windows taskbar could not be hidden");
         SetTimer(dock.hwnd,LayoutChanged,420,nullptr);render(panel);break;
     }
-    case TaskbarOption:openUri(L"ms-settings:taskbar");break;
+    case TaskbarOption:
+        if(!openUri(L"ms-settings:taskbar"))cardFeedback(L"Windows Settings could not open");
+        break;
     case ScreenshotFolderOption:chooseCaptureFolder(true,v.hwnd);break;
     case VideoFolderOption:chooseCaptureFolder(false,v.hwnd);break;
     case Quit:PostQuitMessage(0);break;
@@ -1658,7 +1746,7 @@ void checkTopEdge(POINT pt){
     // Revalidate the cached primary coverage on the edge tick as well; the foreground
     // hook is best-effort, and a stale true here disables top hover completely.
     if(fullscreen && !foregroundCoversPrimary()){fullscreen=false;island.fullscreen=false;}
-    if(!hoverOpen || modalCard || menuOpen){
+    if(modalCard || menuOpen){
         hideIslandHints();return;
     }
     if(bannerShowing && bannerQueue.empty()){bannerShowing=false;KillTimer(island.hwnd,BannerTimeout);}
@@ -1683,6 +1771,13 @@ void checkTopEdge(POINT pt){
                 // window out from under the pointer; only close a fully opened island.
                 if(v.openedFromEdge && v.progress>=.99f && !PtInRect(&bounds,pt)){v.openedFromEdge=false;animate(v,0);}
             }
+            return;
+        }
+        if(!hoverOpen){
+            // Turning automatic hover off must not make the other island pages
+            // unreachable: approaching the top still reveals the quiet strip,
+            // and clicking it opens the island immediately.
+            if(!v.goal && !v.hint){v.hint=true;v.reveal=false;render(v);}
             return;
         }
         if(v.goal)return;
@@ -1930,6 +2025,7 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
                     guardRetryAt=GetTickCount64()+30000;
                     if(replaceTaskbars(recoveryAttempt))guarding=true;
                     else{replacement=false;savePref(L"ReplaceTaskbar",false);showExtraDocks(false);
+                         content::notice(L"Windows taskbar kept visible",L"Edge Island could not restart its taskbar helper.");
                          renderDocks();renderIslands();render(panel);}
                 }
                 watchPrimaryCoverage();
@@ -2071,9 +2167,20 @@ int WINAPI wWinMain(HINSTANCE h,HINSTANCE,PWSTR arguments,int){
     geometry(); apps=listApps({}); geometry(); front=GetForegroundWindow();
     for(View* v:{&dock,&island}){v->visible=true;render(*v);if(v==&dock)ShowWindow(v->hwnd,SW_SHOWNOACTIVATE);}
     trayIcon.hWnd=dock.hwnd;trayIcon.uID=1;trayIcon.uFlags=NIF_MESSAGE|NIF_ICON|NIF_TIP;
-    trayIcon.uCallbackMessage=TrayMessage;trayIcon.hIcon=LoadIcon(nullptr,IDI_APPLICATION);
+    trayIcon.uCallbackMessage=TrayMessage;trayIconHandle=loadTrayIcon();trayIcon.hIcon=trayIconHandle;
     wcscpy_s(trayIcon.szTip,L"Edge Island " EDGE_ISLAND_VERSION);Shell_NotifyIconW(NIM_ADD,&trayIcon);
-    content::init(island.hwnd);prepareTrayOverflow();if(replacement){replacement=replaceTaskbars(recoveryAttempt);guarding=replacement;}
+    content::init(island.hwnd);
+    if(firstRun){
+        content::notice(L"Welcome to Edge Island",L"Hover the top centre for controls.");
+        // Creating settings.ini also marks the welcome as seen, so a person who
+        // never changes a setting does not get this banner on every launch.
+        savePref(L"WelcomeShown",true);
+    }
+    prepareTrayOverflow();
+    if(replacement){
+        replacement=replaceTaskbars(recoveryAttempt);guarding=replacement;
+        if(!replacement)content::notice(L"Windows taskbar kept visible",L"Edge Island could not hide the stock taskbar.");
+    }
     syncDocks();syncIslands();renderDocks();renderIslands();startSystem(dock.hwnd); armMinute(); refreshFront();SetTimer(island.hwnd,EdgeWatch,50,nullptr);SetTimer(dock.hwnd,DockWatch,100,nullptr);instruments::connectNotices(island.hwnd,true);
     startStartKeyHook();
     MSG msg{};while(GetMessageW(&msg,nullptr,0,0)>0){TranslateMessage(&msg);DispatchMessageW(&msg);}
@@ -2087,6 +2194,8 @@ int WINAPI wWinMain(HINSTANCE h,HINSTANCE,PWSTR arguments,int){
     stopStartKeyHook();
     WTSUnRegisterSessionNotification(dock.hwnd);
     closeTrayOverflow();editor::close();trim::shutdown();instruments::stop();content::shutdown();if(nightWindow)DestroyWindow(nightWindow);disposeLauncher();stopSystem(); Shell_NotifyIconW(NIM_DELETE,&trayIcon);
+    if(trayIconOwned && trayIconHandle)DestroyIcon(trayIconHandle);
+    trayIconHandle=nullptr;trayIconOwned=false;
     if(foregroundHook) UnhookWinEvent(foregroundHook); DeregisterShellHookWindow(dock.hwnd);
     for(auto& i:extraIslands){if(i->hwnd)DestroyWindow(i->hwnd);i->hwnd=nullptr;}
     extraIslands.clear();

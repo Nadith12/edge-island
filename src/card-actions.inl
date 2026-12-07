@@ -10,7 +10,11 @@ void pulseCard(){
         if(anyIslandPage(Page::Widgets) && !city.empty() && GetTickCount64()-lastWeather>=1800000)weatherRefresh();
         renderIslands();
     }
-    if(GetTickCount64()>=messageUntil)feedback.clear();
+    const bool hadFeedback=!feedback.empty();
+    if(GetTickCount64()>=messageUntil){feedback.clear();bannerFeedback=false;}
+    // The floating panels draw the same transient line. Repaint while a message
+    // is live and once more when it expires; do not repaint a dead panel forever.
+    if(panel.visible && (hadFeedback || GetTickCount64()<messageUntil))render(panel);
     updateCardTimer();
 }
 void cityKey(wchar_t key){
@@ -89,11 +93,22 @@ NoticeClick activateNotice(const notices::Info& action,NoticeOpener opener=notic
     return NoticeClick::Failed;
 }
 void finishNoticeClick(unsigned serial,NoticeClick result){
-    if(result!=NoticeClick::Failed)forgetNotice(serial);
+    if(result==NoticeClick::Opened)forgetNotice(serial);
+    else if(result==NoticeClick::NoTarget)cardFeedback(L"This notice has nothing to open");
+    else cardFeedback(L"Could not open this notice");
 }
 void finishBannerClick(unsigned serial,NoticeClick result){
-    if(result==NoticeClick::Failed)closeBanner(serial);
-    else forgetNotice(serial);
+    if(result==NoticeClick::Opened){forgetNotice(serial);return;}
+    // Keep an unclickable notice in the list, close the banner, and open the
+    // owner island so the explanation is visible even when the click landed on
+    // a closed island's banner. A queued banner waits until the line expires.
+    View* owner=bannerOwner;
+    closeBanner(serial);
+    bannerFeedback=true;
+    cardFeedback(result==NoticeClick::NoTarget?L"This notice has nothing to open":L"Could not open this notice");
+    if(owner && owner->hwnd && !owner->fullscreen){
+        focusIsland(*owner);owner->hint=false;owner->reveal=false;animate(*owner,1);
+    }
 }
 void clickNotice(unsigned serial,NoticeOpener opener=notices::open){
     auto notice=findNotice(serial);
@@ -147,8 +162,9 @@ void cardAction(int id){
     case Palette:palette=(palette+1)%4;saveCardValue(L"Music",L"Palette",std::to_wstring(palette));break;
     case NoticeClear:content::notices.clear();bannerQueue.clear();bannerShowing=false;bannerOwner=&island;KillTimer(island.hwnd,BannerTimeout);noticeOffset=0;break;
     case NoticeAccess:
-        if(instruments::noticeStatus()==L"Access is off")openUri(L"ms-settings:privacy-notifications");
-        else instruments::connectNotices(island.hwnd,true);
+        if(instruments::noticeStatus()==L"Access is off"){
+            if(!openUri(L"ms-settings:privacy-notifications"))cardFeedback(L"Windows notification settings could not open");
+        }else instruments::connectNotices(island.hwnd,true);
         break;
     case NoticeBack:--noticeOffset;break;case NoticeForward:++noticeOffset;break;
     case NoticeOpenFirst:case NoticeOpenFirst+1:case NoticeOpenFirst+2:{
@@ -162,7 +178,7 @@ void cardAction(int id){
     case ShelfAdd:{auto paths=pick(true);content::addFiles(paths);if(!paths.empty())shelfIndex=int(content::shelf.size())-1;break;}
     case ShelfBack:shelfIndex=std::max(0,shelfIndex-1);break;
     case ShelfForward:shelfIndex=std::min(shelfIndex+1,std::max(0,int(content::shelf.size())-1));break;
-    case ShelfCopy:case ShelfDrag:if(!content::shelf.empty()){content::copyFiles({content::shelf[shelfIndex]});cardFeedback(L"File copied");}break;
+    case ShelfCopy:case ShelfDrag:if(!content::shelf.empty()){bool copied=content::copyFiles({content::shelf[shelfIndex]});cardFeedback(copied?L"File copied":L"Could not copy file");}break;
     case ShelfRemove:if(!content::shelf.empty()){content::shelf.erase(content::shelf.begin()+shelfIndex);shelfIndex=std::max(0,shelfIndex-1);}break;
     case FilterAll:case FilterImage:case FilterFiles:case FilterText:filterIndex=id-FilterAll;clipOffset=0;break;
     case ClipClear:content::clips.clear();clipOffset=0;break;

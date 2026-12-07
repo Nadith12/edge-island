@@ -52,6 +52,7 @@ struct TrayButton {
     std::unique_ptr<Gdiplus::Bitmap> image;
 };
 std::vector<TrayButton> buttons;
+std::wstring trayProblem=L"No tray icons available";
 HWND drawer{};
 std::vector<HWND> trayControls;
 HWND tooltips{};
@@ -224,7 +225,7 @@ LRESULT CALLBACK drawerProc(HWND w,UINT msg,WPARAM wp,LPARAM lp){
         FillRect(dc,&ps.rcPaint,brush);DeleteObject(brush);
         if(buttons.empty()){using namespace paint;Graphics g(dc);Canvas c{g};RECT rc{};GetClientRect(w,&rc);
             g.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
-            c.text(L"No tray icons available",0,0,float(rc.right),float(unit),11*unit/36.f,muted,false,true);}
+            c.text(trayProblem,0,0,float(rc.right),float(unit),11*unit/36.f,muted,false,true);}
         EndPaint(w,&ps);return 0;
     }
     case WM_ERASEBKGND:return 1;
@@ -481,10 +482,12 @@ void closeTrayOverflow(){
 void showTrayOverflow(HWND owner,POINT anchor,bool below){
     if(drawer && IsWindowVisible(drawer)){closeTrayOverflow();return;}
     closeTrayOverflow();
+    trayProblem=L"No tray icons available";
     HWND w=overflow();
     if(!w || !IsWindowVisible(w)){
         if(!openChevron()){prepareTrayOverflow();openChevron();}
         for(int i=0;i<24;++i){w=overflow();if(w && IsWindowVisible(w))break;Sleep(15);}
+        if(!w || !IsWindowVisible(w))trayProblem=L"Could not open the Windows tray";
     }
     MONITORINFO mi{sizeof(mi)};GetMonitorInfoW(MonitorFromPoint(anchor,MONITOR_DEFAULTTONEAREST),&mi);
     auto& r=mi.rcMonitor;
@@ -500,8 +503,9 @@ void showTrayOverflow(HWND owner,POINT anchor,bool below){
             // A shell that only exposes its tree on the monitor gets the old path.
             SetWindowPos(w,nullptr,original.left,original.top,0,0,SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE);
             Sleep(120);
-            for(int n=0;n<3 && !collectTray(w);++n)Sleep(50);
+            for(int n=0;n<3 && !(collected=collectTray(w));++n)Sleep(50);
         }
+        if(!collected)trayProblem=L"Could not read the Windows tray";
         ShowWindow(w,SW_HIDE);
     }
     if(!drawer){

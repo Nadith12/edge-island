@@ -11,7 +11,7 @@ struct DockApp {
     std::shared_ptr<Gdiplus::Bitmap> icon;
 };
 std::vector<DockApp> listApps(std::vector<DockApp> const& previous);
-void openApp(DockApp const& app, HWND active);
+bool openApp(DockApp const& app, HWND active);
 void shellKeys(WORD modifier, WORD key);
 std::shared_ptr<Gdiplus::Bitmap> copyAppIcon(HICON icon);
 
