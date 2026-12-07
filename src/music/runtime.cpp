@@ -22,8 +22,16 @@ FilterStatus currentFilters;
 Pane currentPane;
 cdp::Session currentSession;
 bool started{};
+std::atomic<bool> playbackPendingFlag{};
+std::mutex playbackErrorGate;
+std::wstring playbackError;
 
 std::wstring stale(const wchar_t* text) { return text; }
+
+void rememberPlaybackError(const std::wstring& text) {
+    std::lock_guard<std::mutex> lock(playbackErrorGate);
+    playbackError = text;
+}
 
 // One pane operation at a time. A second Show or a second click waits for the
 // first instead of launching a second browser or a second page load; recursive
@@ -120,7 +128,7 @@ std::wstring documentScriptId;
 std::atomic<unsigned long long> operationStarted{};
 // The pane whose remembered Windows mute has already been cleared once.
 std::atomic<DWORD> audioClearedPid{};
-constexpr unsigned long long OperationDeadlineMs = 20000;
+constexpr unsigned long long OperationDeadlineMs = 35000;
 
 bool armDocumentScript(bool force) {
     if (!currentSession.isOpen()) return false;
@@ -179,6 +187,21 @@ Settings& settings() { return currentSettings; }
 FilterStatus& filters() { return currentFilters; }
 Pane& pane() { return currentPane; }
 cdp::Session& session() { return currentSession; }
+
+bool playbackPending() { return playbackPendingFlag.load(); }
+
+std::wstring takePlaybackError() {
+    std::lock_guard<std::mutex> lock(playbackErrorGate);
+    std::wstring text = std::move(playbackError);
+    playbackError.clear();
+    return text;
+}
+
+std::wstring authMarker() {
+    std::lock_guard<std::mutex> lock(cdpGate());
+    if (!currentSession.isOpen()) return L"unknown";
+    return library::authMarker(currentSession);
+}
 
 void refreshFilters() {
     if (currentSettings.profileDir.empty()) return;
@@ -864,8 +887,11 @@ std::vector<std::wstring> fields(const std::wstring& value) {
 // can restore that list's last track instead of its first. Selecting a playlist
 // therefore always presses the playlist's own Play control once, then waits for
 // the player to move to a track that belongs to the requested list.
-bool startPlaylist(const Playlist& playlist, int version) {
-    if (playlist.id.empty()) return false;
+bool startPlaylist(const Playlist& playlist, int version, std::wstring* detail = nullptr) {
+    if (playlist.id.empty()) {
+        if (detail) *detail = L"This playlist has no id, so the player cannot open it.";
+        return false;
+    }
     std::string script = R"JS((function(){try{
 var want=__WANT__;
 var href=document.location.href||'';
@@ -938,7 +964,11 @@ return 'wait|'+vid+'|'+list+'|'+rows+'|'+title+'|'+first+'|'+(clicked?1:0);
     const auto at = script.find("__WANT__");
     if (at != std::string::npos) script.replace(at, 8, want);
     const std::wstring expression(script.begin(), script.end());
-    const unsigned long long deadline = GetTickCount64() + 8000;
+    // A cold, software-rendered YouTube Music page can still be building its
+    // playlist header after the first document load. Keep pressing for long
+    // enough to cover that (the page already says Starting player...), but
+    // never wait forever on a page that will not produce a player.
+    const unsigned long long deadline = GetTickCount64() + 30000;
     std::wstring firstRow;
     int polls = 0;
     while (GetTickCount64() < deadline) {
@@ -972,17 +1002,50 @@ return 'wait|'+vid+'|'+list+'|'+rows+'|'+title+'|'+first+'|'+(clicked?1:0);
         std::this_thread::sleep_for(std::chrono::milliseconds(350));
     }
     trace(L"playlist.timeout");
+    if (detail)
+        *detail = L"The playlist page opened but did not start a member track (30 s timeout).";
     return false;
 }
 
 void performOpen(const Request& request, int version) {
     trace(L"switch.begin");
     std::lock_guard<std::recursive_mutex> operation(operationGate);
+    struct PendingClear {
+        ~PendingClear() { playbackPendingFlag = false; }
+    } pendingClear;
     std::wstring error;
     // Playback belongs behind the island's page. The pane button and the
     // sign-in rows are the only paths that show the browser.
-    if (!ensurePane(request.mute, error, false)) return;
+    if (!ensurePane(request.mute, error, false)) {
+        rememberPlaybackError(error.empty() ? L"The player could not start." : error);
+        return;
+    }
     trace(L"switch.pane");
+    // A pane created hidden has never been shown to Chromium, and its media
+    // pipeline stays uninitialized: the playlist header can be pressed but the
+    // video never buffers. Show the pane as an effectively transparent layered
+    // window for the switch, then hide it again below.
+    struct WarmGuard {
+        Pane& pane;
+        bool active{true};
+        void finish() {
+            if (!active) return;
+            active = false;
+            pane.hide();
+            pane.endMediaWarmUp();
+        }
+        ~WarmGuard() { finish(); }
+    } warmGuard{currentPane};
+    const bool warmup = currentPane.beginMediaWarmUp();
+    if (warmup) std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+    // A warm pane may have been left at a different page volume; apply the
+    // saved value before pressing play. A cold document receives the same value
+    // from the new-document script before its first playback starts.
+    if (currentSettings.volume >= 0) {
+        int actual = -1;
+        std::wstring note;
+        setPlayerVolume(currentSettings.volume, actual, note);
+    }
     operationStarted = GetTickCount64() + 1;
     struct ClearOperation {
         ~ClearOperation() { operationStarted = 0; }
@@ -991,7 +1054,10 @@ void performOpen(const Request& request, int version) {
     {
         trace(L"switch.gate");
         std::lock_guard<std::mutex> lock(cdpGate());
-        if (!currentSession.isOpen()) return;
+        if (!currentSession.isOpen()) {
+            rememberPlaybackError(L"The player did not connect.");
+            return;
+        }
         std::wstring current;
         const bool elsewhere = !currentSession.evaluate(L"document.location.href", &current, error, 3000) ||
                                current != url;
@@ -1016,10 +1082,16 @@ void performOpen(const Request& request, int version) {
     }
     if (superseded(version)) return;
     trace(L"switch.startlist");
-    startPlaylist(request.playlist, version);
+    std::wstring playbackDetail;
+    const bool playlistStarted = startPlaylist(request.playlist, version, &playbackDetail);
+    if (!playlistStarted && !superseded(version)) {
+        rememberPlaybackError(playbackDetail.empty()
+                                  ? L"The selected playlist did not start. Check that YouTube Music is still signed in."
+                                  : playbackDetail);
+    }
     if (superseded(version)) return;
     trace(L"switch.hide");
-    currentPane.hide();
+    warmGuard.finish();
     // The page has just swapped documents; nudge Chromium to release caches from
     // the old one while the pane is behind the island.
     trimMemory();
@@ -1045,6 +1117,7 @@ void queueWorker() {
 } // namespace
 
 void playPlaylistAsync(const Playlist& playlist, bool mute) {
+    playbackPendingFlag = true;
     {
         std::lock_guard<std::mutex> lock(queueGate);
         pending.playlist = playlist;
@@ -1062,6 +1135,7 @@ void playPlaylistAsync(const Playlist& playlist, bool mute) {
 // The same switch, synchronously, for the measurement runs: they need to know
 // when a switch has finished before sampling.
 void openPlaylist(const Playlist& playlist, bool mute) {
+    playbackPendingFlag = true;
     Request request;
     request.playlist = playlist;
     request.mute = mute;
@@ -1089,20 +1163,37 @@ void maintainSession() {
     }
 }
 
-void openUrl(const std::wstring& url, bool mute, bool show) {
+bool openUrl(const std::wstring& url, bool mute, bool show, std::wstring* errorOut) {
     std::lock_guard<std::recursive_mutex> operation(operationGate);
     std::wstring error;
-    if (!ensurePane(mute, error, show)) return;
+    if (!ensurePane(mute, error, show)) {
+        if (errorOut) *errorOut = error.empty() ? L"The browser could not start." : error;
+        return false;
+    }
     operationStarted = GetTickCount64() + 1;
     struct ClearOperation {
         ~ClearOperation() { operationStarted = 0; }
     } clearOperation;
     {
         std::lock_guard<std::mutex> lock(cdpGate());
-        if (!currentSession.isOpen()) return;
-        currentSession.navigate(url, error, 15000);
+        if (!currentSession.isOpen()) {
+            if (errorOut) *errorOut = L"The browser did not connect.";
+            return false;
+        }
+        if (!currentSession.navigate(url, error, 15000)) {
+            if (errorOut) *errorOut = error.empty() ? L"The sign-in page did not load." : error;
+            return false;
+        }
     }
-    if (show) currentPane.show(true);
+    if (show) {
+        // The sign-in form needs a readable window; the ordinary player pane
+        // stays hidden behind the island.
+        if (!currentPane.showForSignIn()) {
+            if (errorOut) *errorOut = L"The sign-in window did not appear.";
+            return false;
+        }
+    }
+    return true;
 }
 
 } // namespace runtime

@@ -28,6 +28,9 @@ namespace {
 
 std::mutex gate;
 Store state;
+// A sign-in result is a state change. Reads that started before it must not
+// publish the old session's auth, lists or signed-out status over it.
+std::atomic<unsigned long long> authEpoch{0};
 
 std::wstring cachePath() { return appDataDir() + L"\\playlists.tsv"; }
 
@@ -250,6 +253,24 @@ Store snapshot() {
     return state;
 }
 
+void setAuth(AuthState value) {
+    std::lock_guard<std::mutex> lock(gate);
+    state.auth = value;
+    // The live marker just proved a new state; whatever was cached or being
+    // read belongs to the previous state until the next sync finishes.
+    state.everSynced = false;
+    ++authEpoch;
+}
+
+std::wstring authMarker(cdp::Session& session) {
+    std::wstring text;
+    std::wstring error;
+    if (!session.evaluate(diagScript, &text, error, 3000)) return L"unknown";
+    const auto fields = splitFields(text, wchar_t(0x1F));
+    if (fields.size() < 3) return L"unknown";
+    return fields[2];
+}
+
 void load() {
     std::ifstream file(std::filesystem::path(cachePath()), std::ios::binary);
     if (!file) return;
@@ -270,6 +291,9 @@ void load() {
         if (!playlist.id.empty()) state.lists.push_back(playlist);
     }
     state.everSynced = !state.lists.empty();
+    // A cached list is not proof that this launch still has a signed-in
+    // session. The page must check the live marker before showing the list.
+    state.auth = AuthState::Unknown;
     if (state.everSynced) state.status = L"Saved from the last sync.";
 }
 
@@ -286,12 +310,16 @@ void save() {
 }
 
 bool syncFromPane(cdp::Session& session, std::wstring& detail) {
+    unsigned long long startedEpoch = 0;
     {
         std::lock_guard<std::mutex> lock(gate);
         if (state.busy) return false;
         state.busy = true;
         state.status = L"Reading both libraries…";
-        state.signedOut = false;
+        // Capture the auth epoch while holding the same lock as setAuth, so a
+        // sign-in cannot change the session between "busy" and "which state is
+        // this read allowed to publish?".
+        startedEpoch = authEpoch.load();
     }
     static const Page pages[] = {
         {L"https://music.youtube.com/library/playlists", L"music", L"music.youtube.com"},
@@ -352,16 +380,27 @@ bool syncFromPane(cdp::Session& session, std::wstring& detail) {
 
     std::lock_guard<std::mutex> lock(gate);
     state.busy = false;
+    if (authEpoch.load() != startedEpoch) {
+        // A sign-in completed while this read was on the old page. Drop its
+        // auth/list result; beginSync's queued pass will read the new session.
+        state.status = L"Sign-in changed while reading; syncing again.";
+        detail = state.status;
+        return false;
+    }
     state.reads = reads;
+    // The music page's marker is useful even when the second origin failed:
+    // it is what turns the first-run card from Checking into Sign in (or into
+    // Signed in, not read yet). Never infer this from an empty list.
+    if (musicRead && musicRead->marker == L"in") state.auth = AuthState::SignedIn;
+    else if (musicRead && musicRead->marker == L"out") state.auth = AuthState::SignedOut;
     if (ok) {
         state.lists = merged;
         state.everSynced = true;
-        state.signedOut = merged.empty() && ((video && video->marker == L"out") ||
-                                             (musicRead && musicRead->marker == L"out"));
         state.syncedAt = stamp;
         if (state.lists.empty()) {
-            state.status = state.signedOut ? L"Brave is signed out; sign in, then sync again."
-                                           : L"No playlists on this account yet.";
+            state.status = state.auth == AuthState::SignedOut
+                               ? L"YouTube Music is signed out; sign in, then sync again."
+                               : L"No playlists on this account yet.";
         } else if (videoNeedsSignIn) {
             wchar_t line[160]{};
             swprintf_s(line, L"%d playlists · YouTube is not signed in here", int(state.lists.size()));

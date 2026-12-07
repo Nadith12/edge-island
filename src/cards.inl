@@ -583,13 +583,17 @@ void drawCard(Canvas& c){
         c.text(volumeOn?percent(volume):L"—",336,171,48,20,9.5f,volumeOn?0xffd8d4ce:0xff6e6e73,false,true);
         hit(PlayerVolume,music::ui::VolumeHitX,music::ui::VolumeHitY,music::ui::VolumeHitW,music::ui::VolumeHitH);
 
-        // One sign-in row per origin that needs it. They take the top of the
-        // roller's space, so a signed-out page never pushes the last row off the
-        // card.
+        // Sign-in is a page state, not an empty playlist. A cached list is not
+        // shown until this launch's page has proved LOGGED_IN.
+        const auto auth=player.library.auth;
+        const bool signedOut=auth==music::library::AuthState::SignedOut;
+        const bool signedIn=auth==music::library::AuthState::SignedIn;
+        const bool authUnknown=auth==music::library::AuthState::Unknown;
+        const bool brave=music::runtime::install().found();
         int attention=0;
         auto attentionRow=[&](const wchar_t* origin){
             const auto* read=player.library.read(origin);
-            if(!player.library.everSynced||!read)return;
+            if(!signedIn||!player.library.everSynced||!read)return;
             const bool signIn=read->marker==L"out";
             if(!signIn&&read->ok)return;
             const wchar_t* label=signIn?(std::wstring(origin)==L"video"?L"YouTube is not signed in here":L"YouTube Music is not signed in here")
@@ -603,25 +607,59 @@ void drawCard(Canvas& c){
             hit(action,16,y,368,music::ui::SignInRowHeight);
             ++attention;
         };
-        attentionRow(L"music");
-        attentionRow(L"video");
+        if(signedIn){
+            attentionRow(L"video");
+            attentionRow(L"music");
+        }
 
-        const int total=int(player.library.lists.size());
+        const int total=signedIn&&player.library.everSynced?int(player.library.lists.size()):0;
         const float listTop=music::ui::RollerTop+attention*(music::ui::SignInRowHeight+2)+4.f;
-        if(total==0){
-            c.text(player.library.busy?L"Reading both libraries…":player.library.signedOut?L"Brave is signed out":L"No playlists yet",
-                   30,listTop+34,340,22,12.5f,white,true,true);
-            c.text(player.library.signedOut?L"Sign in to Brave in the pane, then press Sync.":L"Press Sync to read YouTube and YouTube Music.",
-                   30,listTop+58,340,28,10,0xffb9b5af,false,true);
-            const bool brave=music::runtime::install().found();
-            const float actionY=attention?348.f:(brave?286.f:300.f);
-            if(brave)button(PlayerSync,player.syncing?L"Syncing…":L"Sync libraries",140,actionY,120,28);
-            else button(PlayerGetBrave,L"Get Brave",140,actionY,120,26);
+        if(!signedIn||!player.library.everSynced){
+            const float titleY=listTop+22.f, textY=listTop+48.f, actionY=listTop+88.f;
+            if(player.signingIn){
+                c.text(L"Sign-in in progress",30,titleY,340,24,13,white,true);
+                c.text(L"Finish signing in in the sign-in window. This page will update when it's done.",
+                       30,textY,340,34,10,0xffb9b5af,false,true);
+            }else if(signedOut){
+                c.text(L"Sign in to YouTube Music",30,titleY,340,24,13,white,true);
+                c.text(L"Sign in in the window that opens; your playlists will appear here automatically.",
+                       30,textY,340,34,10,0xffb9b5af,false,true);
+                button(PlayerSignInMusic,L"Sign in to YouTube Music",70,actionY,260,28);
+                c.text(L"Create, edit or add to playlists in the pane; the player itself needs no browser.",
+                       30,actionY+50,340,24,8.5f,0xff918e96,false,true);
+            }else if(authUnknown){
+                c.text(L"Checking YouTube Music…",30,titleY,340,24,13,white,true);
+                c.text(player.library.busy?L"Looking for your signed-in session. This can take a few seconds.":
+                       L"Press Check again to ask YouTube Music for its sign-in state.",
+                       30,textY,340,34,10,0xffb9b5af,false,true);
+                if(!player.library.busy&&!player.syncing){
+                    if(brave)button(PlayerSync,L"Check again",70,actionY,260,28);
+                    else button(PlayerGetBrave,L"Get Brave",70,actionY,260,28);
+                }
+            }else{
+                // Signed in, but this launch has not read the library yet.
+                c.text(L"Signed in",30,titleY,340,24,13,white,true);
+                c.text(player.library.busy||player.syncing?L"Reading your playlists…":
+                       L"Your library has not been read yet.",
+                       30,textY,340,34,10,0xffb9b5af,false,true);
+                if(!player.library.busy&&!player.syncing){
+                    if(brave)button(PlayerSync,L"Sync libraries",70,actionY,260,28);
+                    else button(PlayerGetBrave,L"Get Brave",70,actionY,260,28);
+                }
+            }
+        }else if(total==0){
+            c.text(L"No playlists yet",30,listTop+22,340,24,13,white,true);
+            c.text(L"Create, edit or add to playlists in the pane; the player itself needs no browser.",
+                   30,listTop+50,340,34,10,0xffb9b5af,false,true);
+            if(!player.library.busy&&!player.syncing){
+                if(brave)button(PlayerSync,L"Sync libraries",70,listTop+96,260,28);
+                else button(PlayerGetBrave,L"Get Brave",70,listTop+96,260,28);
+            }
         }else{
             const int selected=std::clamp(player.selected,0,total-1);
             const bool shortRoller=attention>0;
             const int count=shortRoller?3:5;
-            const float tops5[]={0.f,26.f,58.f,98.f,130.f};
+            const float tops5[]={0.f,24.f,54.f,92.f,122.f};
             const float tops3[]={0.f,32.f,72.f};
             for(int offset=-count/2;offset<=count/2;++offset){
                 const int index=selected+offset;
@@ -643,6 +681,12 @@ void drawCard(Canvas& c){
                        distance==0?0xffa8a4ad:0xff77747c,false,true);
                 hit(PlayerRowFirst+index,x,top,w,h);
             }
+        }
+        if(signedIn&&total>0&&attention==0){
+            // Persistent, compact statement of the one browser-only job. It
+            // sits below the outermost roller row and never covers a control.
+            c.text(L"Create, edit or add to playlists in the pane; everything else plays here.",
+                   30,359,340,14,7.8f,0xff918e96,false,true);
         }
         break;}
     case Page::Settings:{

@@ -479,6 +479,8 @@ Pane::~Pane() { detach(); }
 
 bool Pane::start(const PaneOptions& options) {
     shutdown(nullptr);
+    mediaPrimed_ = false;
+    warmupLayered_ = false;
     error_.clear();
     exe_ = options.exe;
     version_ = options.exeVersion;
@@ -605,6 +607,8 @@ bool Pane::attachExisting(DWORD pid, int port, const std::wstring& profile) {
     version_.clear();
     hwnd_ = nullptr;
     mute_ = false;
+    mediaPrimed_ = false;
+    warmupLayered_ = false;
     error_.clear();
     if (!ensureWindow()) {
         CloseHandle(process_);
@@ -613,6 +617,9 @@ bool Pane::attachExisting(DWORD pid, int port, const std::wstring& profile) {
         port_ = 0;
         return false;
     }
+    // A pane inherited from a previous island must keep the no-taskbar,
+    // no-Alt+Tab surface even before the first show/warm-up.
+    adopt();
     return true;
 }
 
@@ -750,7 +757,43 @@ void Pane::maintain() {
     }
 }
 
+bool Pane::beginMediaWarmUp() {
+    HWND window = ensureWindow() ? hwnd_ : nullptr;
+    if (!window) return false;
+    adopt();
+    // Already visible (a person opened the pane) or already shown once in this
+    // pane's life: Chromium has initialized the media pipeline, and there is no
+    // reason to make it transparent again.
+    if (IsWindowVisible(window) || mediaPrimed_) return false;
+    LONG_PTR style = GetWindowLongPtrW(window, GWL_EXSTYLE);
+    SetWindowLongPtrW(window, GWL_EXSTYLE, style | WS_EX_LAYERED);
+    // 1/255 alpha is effectively invisible, but Windows still treats the app
+    // window as shown, which is what starts the media pipeline.
+    SetLayeredWindowAttributes(window, 0, 1, LWA_ALPHA);
+    ShowWindow(window, SW_SHOWNOACTIVATE);
+    SetWindowPos(window, HWND_TOP, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    warmupLayered_ = true;
+    mediaPrimed_ = true;
+    return true;
+}
+
+void Pane::endMediaWarmUp() {
+    if (!warmupLayered_) return;
+    HWND window = ensureWindow() ? hwnd_ : nullptr;
+    if (window) {
+        // Hide before dropping the layer so the fully opaque player can never
+        // flash on screen for a frame.
+        ShowWindow(window, SW_HIDE);
+        LONG_PTR style = GetWindowLongPtrW(window, GWL_EXSTYLE);
+        SetWindowLongPtrW(window, GWL_EXSTYLE, style & ~WS_EX_LAYERED);
+    }
+    warmupLayered_ = false;
+}
+
 bool Pane::show(bool foreground) {
+    endMediaWarmUp();
+    mediaPrimed_ = true;
     HWND window = ensureWindow() ? hwnd_ : nullptr;
     if (!window) return false;
     adopt();
@@ -759,6 +802,32 @@ bool Pane::show(bool foreground) {
     if (foreground) {
         SetWindowPos(window, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
         SetForegroundWindow(window);
+    }
+    return true;
+}
+
+bool Pane::showForSignIn() {
+    if (!show(true)) return false;
+    HWND window = ensureWindow() ? hwnd_ : nullptr;
+    if (!window) return false;
+    RECT rect{};
+    if (!GetWindowRect(window, &rect)) return false;
+    MONITORINFO info{sizeof(MONITORINFO)};
+    if (!GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &info)) return false;
+    const int workWidth = info.rcWork.right - info.rcWork.left;
+    const int workHeight = info.rcWork.bottom - info.rcWork.top;
+    const int wantedWidth = (std::min)(workWidth, (std::max)(int(rect.right - rect.left), 1000));
+    const int wantedHeight = (std::min)(workHeight, (std::max)(int(rect.bottom - rect.top), 760));
+    // A restored pane can be a narrow strip or sit half off-screen after the
+    // island moves. Keep a form-sized window for the credential step and centre
+    // it on the monitor the island is using.
+    const bool readable = rect.right - rect.left >= 900 && rect.bottom - rect.top >= 700;
+    const bool onScreen = rect.left >= info.rcWork.left && rect.top >= info.rcWork.top &&
+                          rect.right <= info.rcWork.right && rect.bottom <= info.rcWork.bottom;
+    if (!readable || !onScreen) {
+        const int x = info.rcWork.left + (workWidth - wantedWidth) / 2;
+        const int y = info.rcWork.top + (workHeight - wantedHeight) / 2;
+        SetWindowPos(window, HWND_TOP, x, y, wantedWidth, wantedHeight, SWP_SHOWWINDOW);
     }
     return true;
 }

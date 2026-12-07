@@ -137,6 +137,14 @@ public:
     HWND window();
     bool visible();
     bool show(bool foreground = true);
+    // Chromium does not initialize a hidden app window's media pipeline until
+    // that window has been shown once. Show it as a 1/255-alpha layered window
+    // for the switch, then hide it and restore normal opacity.
+    bool beginMediaWarmUp();
+    void endMediaWarmUp();
+    // Shows the pane for a person to type credentials. Keeps the usual tool
+    // window (no taskbar/Alt+Tab entry) but guarantees a readable form size.
+    bool showForSignIn();
     bool hide();
     bool setMuted(bool mute);
     // True when the running pane was launched with Chromium's process-wide
@@ -180,6 +188,8 @@ private:
     std::wstring exe_, version_, profile_, url_, error_;
     int port_{};
     bool mute_{};
+    bool warmupLayered_{};
+    bool mediaPrimed_{};
 };
 
 // The island's own window (class EdgeIsland.Native), largest visible one, or
@@ -246,13 +256,16 @@ std::string jsonString(const std::wstring& value);
 enum class Transport { Toggle, Next, Previous };
 
 namespace library {
+enum class AuthState { Unknown, SignedOut, SignedIn };
 struct Store {
     std::vector<Playlist> lists;
     std::vector<OriginRead> reads;
     std::wstring syncedAt;
     std::wstring status;
+    // The page's own LOGGED_IN answer from the last read. Unknown is not
+    // "signed out": it means the page has not proved either state yet.
+    AuthState auth{AuthState::Unknown};
     bool busy{};
-    bool signedOut{};
     bool everSynced{};
 
     const OriginRead* read(const std::wstring& origin) const {
@@ -266,6 +279,10 @@ Store& store();
 Store snapshot();
 void load();
 void save();
+void setAuth(AuthState value);
+// Reads the signed-in marker from the currently open pane page. This is the
+// same LOGGED_IN/avatar answer syncFromPane uses; it never reads cookies.
+std::wstring authMarker(cdp::Session& session);
 // Blocking. Runs a background page in the pane's profile, reads the visible
 // playlist links on both sites' library pages, closes the page, and merges.
 bool syncFromPane(cdp::Session& session, std::wstring& detail);
@@ -338,8 +355,19 @@ bool reloadPlayer(std::wstring& error);
 // accumulate renderers, windows or history entries.
 void playPlaylistAsync(const Playlist& playlist, bool mute);
 void openPlaylist(const Playlist& playlist, bool mute);
-// Opens an arbitrary page in the pane (used by the YouTube sign-in row).
-void openUrl(const std::wstring& url, bool mute, bool show);
+// Opens an arbitrary page in the pane (used by the YouTube sign-in row). It
+// returns false and fills *error when the pane itself could not be started.
+bool openUrl(const std::wstring& url, bool mute, bool show, std::wstring* error = nullptr);
+// Reads the signed-in marker from the pane's current page ("in", "out" or
+// "unknown"). Used only to move the sign-in flow forward; it never stores
+// cookies and never treats an unknown page as signed in.
+std::wstring authMarker();
+// True while the one playlist queue is still starting a pane or launching the
+// selected list. The page can say Starting player... while this is true.
+bool playbackPending();
+// A failed cold/warm playlist start. The page takes the text once and shows it
+// instead of leaving a dead-looking row.
+std::wstring takePlaybackError();
 // Step trace for measurement runs only (EDGEISLAND_MUSIC_TRACE=1).
 void trace(const wchar_t* step);
 // Called from the panel's timer. A page that stops answering DevTools must not

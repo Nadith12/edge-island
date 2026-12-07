@@ -17,6 +17,9 @@ bool initialized{};
 bool opened{};
 std::atomic<bool> starting{};
 std::atomic<bool> syncing{};
+std::atomic<bool> syncAgain{};
+std::atomic<bool> signingIn{};
+std::atomic<bool> signInPaneSeen{};
 std::atomic<bool> quitting{};
 std::thread startThread;
 ULONGLONG noticeUntil{};
@@ -42,6 +45,7 @@ int lastPlayIndex = -1;
 int lastSelected = -1;
 int volumeSets{};
 int lastVolume = -1;
+int coldPlays{};
 int lastTransport = -1;
 int shufflesGenerated{};
 int loopsGenerated{};
@@ -59,6 +63,8 @@ bool mutedByEnvironment() {
 void postChanged() {
     if (islandWindow) PostMessageW(islandWindow, ChangedMessage, 0, 0);
 }
+
+void beginSync();
 
 void setNotice(std::wstring text) {
     std::lock_guard<std::mutex> lock(workerGate);
@@ -90,6 +96,24 @@ void startPoll() {
             // volume mixer alone so a mute chosen there stays the person's own.
             const bool alive = runtime::paneAlive();
             if (alive) runtime::maintainMute(mutedByEnvironment());
+            if (alive && signingIn.load()) signInPaneSeen = true;
+            // A closed sign-in window is a cancelled attempt, not a sign-in.
+            // Keep the sign-in card so the person can try again. Wait until the
+            // pane has existed once: the browser takes seconds to appear, and
+            // that gap is not a cancellation.
+            if (signInSignal(signingIn.load(), signInPaneSeen.load(), alive, L"") ==
+                SignInSignal::Cancelled) {
+                signingIn = false;
+                if (library::snapshot().auth == library::AuthState::Unknown)
+                    library::setAuth(library::AuthState::SignedOut);
+                {
+                    std::lock_guard<std::mutex> lock(stateGate);
+                    current.signingIn = false;
+                    current.notice = L"Sign-in cancelled. Try again when ready.";
+                    noticeUntil = GetTickCount64() + 8000;
+                }
+                postChanged();
+            }
             const bool active = GetTickCount64() < pollActiveUntil.load();
             // A page that is not on screen still needs the pane's own state for
             // the hidden reload boundary; it just does not repaint the island.
@@ -98,8 +122,8 @@ void startPoll() {
             // the CDP reads so an idle hidden pane costs a process query, not a
             // DevTools round trip every 1.5 seconds.
             const bool volumeSettled = volumeRestored || runtime::settings().volume < 0;
-            const bool hiddenBelowReloadThreshold = alive && !active && volumeSettled &&
-                runtime::pane().privateBytes() < 430ull * 1024ull * 1024ull;
+            const bool hiddenBelowReloadThreshold = alive && !active && !signingIn.load() &&
+                volumeSettled && runtime::pane().privateBytes() < 430ull * 1024ull * 1024ull;
             if (hiddenBelowReloadThreshold) {
                 ++polls;
                 if (polls % 4 == 0) runtime::maintainSession();
@@ -128,6 +152,25 @@ void startPoll() {
                     current.flags = runtime::playerFlags();
                 }
             }
+            // While the sign-in pane is up, the page's own LOGGED_IN answer is
+            // the only completion signal. A closed pane was handled above.
+            if (signingIn.load() && alive) {
+                const std::wstring marker = runtime::authMarker();
+                if (signInSignal(true, signInPaneSeen.load(), alive, marker) == SignInSignal::Complete) {
+                    signingIn = false;
+                    signInPaneSeen = false;
+                    library::setAuth(library::AuthState::SignedIn);
+                    runtime::hidePane();
+                    {
+                        std::lock_guard<std::mutex> lock(stateGate);
+                        current.signingIn = false;
+                        current.notice = L"Signed in — reading your playlists…";
+                        noticeUntil = GetTickCount64() + 30000;
+                    }
+                    postChanged();
+                    beginSync();
+                }
+            }
             if (active) {
                 std::lock_guard<std::mutex> lock(stateGate);
                 current.track = track;
@@ -136,6 +179,7 @@ void startPoll() {
                 current.paneVisible = visible;
                 current.starting = starting.load();
                 current.syncing = syncing.load();
+                current.signingIn = signingIn.load();
             }
 
             // Hidden-only reload boundary. A track ending (or a hidden, paused
@@ -226,7 +270,14 @@ void startPane(bool showAfter) {
 }
 
 void beginSync() {
-    if (syncing.exchange(true)) return;
+    if (syncing.exchange(true)) {
+        // A sign-in can complete while an older read is still navigating a
+        // signed-out page. Do not drop the automatic read: queue one more pass
+        // after that worker finishes.
+        syncAgain = true;
+        return;
+    }
+    syncAgain = false;
     if (!runtime::install().found()) {
         syncing = false;
         setNotice(L"Brave is not installed.");
@@ -244,6 +295,7 @@ void beginSync() {
         if (!runtime::ensurePane(mutedByEnvironment(), error, false)) {
             syncing = false;
             setNotice(error.empty() ? L"Brave did not start." : error);
+            if (syncAgain.exchange(false)) beginSync();
             return;
         }
         runtime::hidePane();
@@ -257,6 +309,7 @@ void beginSync() {
         if (ok) library::save();
         if (!detail.empty()) setNotice(detail);
         syncing = false;
+        if (syncAgain.exchange(false)) beginSync();
     });
 }
 
@@ -302,12 +355,44 @@ void doLoop() {
 void doSignIn(const std::wstring& origin) {
     const std::wstring url = origin == L"video" ? L"https://www.youtube.com/"
                                                : L"https://music.youtube.com/";
+    signingIn = true;
+    signInPaneSeen = false;
+    {
+        std::lock_guard<std::mutex> lock(stateGate);
+        current.signingIn = true;
+        current.notice = L"Opening the player's browser for sign-in…";
+        noticeUntil = GetTickCount64() + 30000;
+    }
+    postChanged();
     enqueueAction([url]() {
-        runtime::openUrl(url, mutedByEnvironment(), true);
+        std::wstring error;
+        if (!runtime::openUrl(url, mutedByEnvironment(), true, &error)) {
+            signingIn = false;
+            signInPaneSeen = false;
+            {
+                std::lock_guard<std::mutex> lock(stateGate);
+                current.signingIn = false;
+                current.notice = error.empty() ? L"The sign-in window did not open." : error;
+                noticeUntil = GetTickCount64() + 10000;
+            }
+            return;
+        }
+        // OpenUrl has put the pane in front. From here a close is a cancelled
+        // attempt even if it happens before the next poll sees the pane.
+        signInPaneSeen = true;
     });
 }
 
 } // namespace
+
+SignInSignal signInSignal(bool attempting, bool paneSeen, bool paneAlive, const std::wstring& marker) {
+    if (!attempting) return SignInSignal::None;
+    // A window that was shown and is now gone is a cancelled attempt. The
+    // startup gap before the browser appears is not a cancellation.
+    if (paneSeen && !paneAlive) return SignInSignal::Cancelled;
+    if (paneAlive && marker == L"in") return SignInSignal::Complete;
+    return SignInSignal::None;
+}
 
 bool trackEndBoundary(const Track& nowTrack, const Track& wasTrack) {
     return wasTrack.has && wasTrack.playing && wasTrack.duration > 2.0 &&
@@ -364,7 +449,11 @@ void open() {
             std::lock_guard<std::mutex> lock(stateGate);
             current.library = library::snapshot();
         }
-        if (runtime::install().found() && !runtime::paneAlive()) startPane(false);
+        // First visit: start the pane hidden and prove the session by reading
+        // the page's own state before showing cached lists. The sync also fills
+        // the playlists when the account is signed in.
+        if (runtime::install().found() && library::snapshot().auth == library::AuthState::Unknown)
+            beginSync();
     }
     tick();
 }
@@ -378,8 +467,9 @@ void tick() {
     std::lock_guard<std::mutex> lock(stateGate);
     current.paneAlive = runtime::paneAlive();
     current.paneVisible = runtime::paneVisible();
-    current.starting = starting.load();
+    current.starting = starting.load() || runtime::playbackPending();
     current.syncing = syncing.load();
+    current.signingIn = signingIn.load();
     current.library = library::snapshot();
     std::wstring notice;
     {
@@ -387,10 +477,19 @@ void tick() {
         notice = std::move(workerNotice);
         workerNotice.clear();
     }
-    if (!notice.empty()) {
+    const std::wstring playbackError = runtime::takePlaybackError();
+    if (!playbackError.empty()) {
+        current.notice = playbackError;
+        noticeUntil = GetTickCount64() + 12000;
+    } else if (!notice.empty()) {
         current.notice = std::move(notice);
         noticeUntil = GetTickCount64() + 6000;
     }
+    // The switch is done: do not leave "Starting player..." on a page that has
+    // already started. A real error was installed above and is left alone.
+    if (!runtime::playbackPending() && playbackError.empty() &&
+        (current.notice == L"Starting player…" || current.notice.rfind(L"Opening ", 0) == 0))
+        current.notice.clear();
     if (!current.notice.empty() && GetTickCount64() >= noticeUntil) current.notice.clear();
     if (!current.library.lists.empty())
         current.selected = std::clamp(current.selected, 0, int(current.library.lists.size()) - 1);
@@ -426,11 +525,9 @@ void playIndex(int index) {
 #ifdef EDGE_ISLAND_TEST_HOOKS
     if (testMode) {
         lastSelected = index;
-        if (testState.selected != index) {
-            testState.selected = index;
-            return;
-        }
+        testState.selected = index;
         lastPlayIndex = index;
+        ++coldPlays;
         return;
     }
 #endif
@@ -438,13 +535,12 @@ void playIndex(int index) {
     if (index < 0 || index >= int(lists.size())) return;
     {
         std::lock_guard<std::mutex> lock(stateGate);
-        // A side row centres and selects; only the centred row starts playback.
-        if (current.selected != index) {
-            current.selected = index;
-            return;
-        }
-        current.notice = L"Opening " + lists[index].title;
-        noticeUntil = GetTickCount64() + 6000;
+        // A row click is the click: centre it and start it. A second click is
+        // not required just because the row was above or below the centre.
+        current.selected = index;
+        current.notice = runtime::paneAlive() ? L"Opening " + lists[index].title
+                                               : L"Starting player…";
+        noticeUntil = GetTickCount64() + 30000;
     }
     runtime::playPlaylistAsync(lists[index], mutedByEnvironment());
 }
@@ -564,6 +660,10 @@ void testReset() {
     lastSelected = -1;
     volumeSets = 0;
     lastVolume = -1;
+    coldPlays = 0;
+    signingIn = false;
+    signInPaneSeen = false;
+    syncAgain = false;
 }
 
 void testSetState(const State& value) {
@@ -583,6 +683,7 @@ int testPaneCount() { return panesGenerated; }
 int testSignInCount() { return signInsGenerated; }
 int testVolumeCount() { return volumeSets; }
 int testVolumeValue() { return lastVolume; }
+int testColdPlayCount() { return coldPlays; }
 #endif
 
 } // namespace music::ui

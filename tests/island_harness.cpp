@@ -978,6 +978,7 @@ int main() {
         player.paneAlive = true;
         player.paneVisible = false;
         player.selected = 2;
+        player.library.auth = music::library::AuthState::SignedIn;
         player.library.everSynced = true;
         player.library.lists = {{L"One", L"1", L"music", false}, {L"Two", L"2", L"video", false},
                                 {L"Both", L"3", L"music", true}, {L"Four", L"4", L"video", false},
@@ -1088,13 +1089,69 @@ int main() {
         cardAction(PlayerSignInVideo);
         check(music::ui::testSignInCount() == 2, "the page's per-origin sign-in rows open their own origin");
         cardAction(PlayerRowFirst + 2);
-        check(music::ui::testSelectedIndex() == 2 && music::ui::testPlayIndex() == -1,
-              "clicking a side row centres and selects it without playing");
-        cardAction(PlayerRowFirst + 2);
-        check(music::ui::testPlayIndex() == 2, "clicking the centred row plays that list");
+        check(music::ui::testSelectedIndex() == 2 && music::ui::testPlayIndex() == 2,
+              "one click on a playlist row centres it and starts it");
+        check(music::ui::testColdPlayCount() == 1,
+              "the cold-play path issues one playlist start, not a second click");
         music::ui::setVolume(37);
         check(music::ui::testVolumeCount() == 1 && music::ui::testVolumeValue() == 37,
               "the volume control sets YouTube's volume, not the Windows endpoint");
+
+        // The first-run state is a sign-in card, never a fake empty roller.
+        auto drawPlayer = [&](const music::ui::State& value) {
+            music::ui::testSetState(value);
+            island.hits.clear();
+            Bitmap surface(416, int(music::ui::PageHeight), PixelFormat32bppPARGB);
+            Graphics graphics(&surface);
+            Canvas canvas{graphics};
+            drawCard(canvas);
+        };
+        auto out = player;
+        out.library.auth = music::library::AuthState::SignedOut;
+        out.library.everSynced = false;
+        out.library.lists.clear();
+        out.library.reads.clear();
+        out.signingIn = false;
+        drawPlayer(out);
+        check(playerHit(PlayerSignInMusic), "a signed-out player shows the YouTube Music sign-in button");
+        check(!playerHit(PlayerRowFirst), "a signed-out player paints no fake playlist rows");
+        check(!playerHit(PlayerSignInVideo), "the first-run card is one sign-in action, not a list of origin rows");
+
+        auto signingIn = out;
+        signingIn.signingIn = true;
+        drawPlayer(signingIn);
+        check(!playerHit(PlayerSignInMusic) && !playerHit(PlayerRowFirst),
+              "sign-in in progress replaces the button and the empty list");
+
+        auto signedNotRead = player;
+        signedNotRead.library.auth = music::library::AuthState::SignedIn;
+        signedNotRead.library.everSynced = false;
+        signedNotRead.library.lists.clear();
+        signedNotRead.library.reads.clear();
+        drawPlayer(signedNotRead);
+        check(playerHit(PlayerSync) && !playerHit(PlayerSignInMusic),
+              "signed in but not read yet offers a sync, not sign-in");
+
+        auto unknown = out;
+        unknown.library.auth = music::library::AuthState::Unknown;
+        drawPlayer(unknown);
+        check(playerHit(PlayerSync) && !playerHit(PlayerSignInMusic),
+              "an unproven session asks for a check instead of claiming signed out");
+
+        // The card survives a cancelled sign-in: this is the state left after
+        // the pane closes without proving LOGGED_IN.
+        drawPlayer(out);
+        check(playerHit(PlayerSignInMusic), "the sign-in row persists after a cancelled sign-in");
+        check(music::ui::signInSignal(true, false, false, L"") == music::ui::SignInSignal::None,
+              "the browser's startup gap is not treated as a cancelled sign-in");
+        check(music::ui::signInSignal(true, true, false, L"") == music::ui::SignInSignal::Cancelled,
+              "a closed sign-in pane cancels the attempt");
+        check(music::ui::signInSignal(true, true, true, L"in") == music::ui::SignInSignal::Complete,
+              "only the page's own in marker completes sign-in");
+        check(music::ui::signInSignal(true, true, true, L"out") == music::ui::SignInSignal::None,
+              "a signed-out page does not complete sign-in");
+        check(music::ui::signInSignal(false, true, true, L"in") == music::ui::SignInSignal::None,
+              "a marker read with no active attempt cannot claim a sign-in");
 
         std::ifstream cardsSource("src/cards.inl", std::ios::binary);
         std::string cardsText;
@@ -1115,6 +1172,14 @@ int main() {
             check(body.find("L\"Both\"") != std::string::npos, "the playlist list paints its Both tag");
             check(body.find("L\"YouTube Music\"") != std::string::npos, "the playlist list paints its YouTube Music tag");
             check(body.find("YouTube is not signed in here") != std::string::npos, "the YouTube sign-in row is in the page body");
+            check(body.find("L\"Sign in to YouTube Music\"") != std::string::npos,
+                  "the first-run card asks for YouTube Music sign-in");
+            check(body.find("Create, edit or add to playlists in the pane") != std::string::npos,
+                  "the page says playlist editing and adding are the browser-only steps");
+            check(body.find("everything else plays here") != std::string::npos,
+                  "the signed-in list also states that ordinary playback needs no browser");
+            check(body.find("player itself needs no browser") != std::string::npos,
+                  "the page says ordinary playback needs no browser");
             check(body.find("L\"Network\"") == std::string::npos, "the page heading no longer says Network");
             check(body.find("L\"Playlists\"") == std::string::npos, "the Playlists heading is gone");
             check(body.find("L\"Filters ") == std::string::npos, "the filter micro-text is gone");
@@ -1124,6 +1189,26 @@ int main() {
             check(body.find("sendMusic") == std::string::npos && body.find("Command::Volume") == std::string::npos,
                   "the page volume never routes through the Windows volume command");
         }
+        std::ifstream pageSource("src/music/page.cpp", std::ios::binary);
+        std::string pageText((std::istreambuf_iterator<char>(pageSource)), std::istreambuf_iterator<char>());
+        std::ifstream runtimeSource("src/music/runtime.cpp", std::ios::binary);
+        std::string runtimeText((std::istreambuf_iterator<char>(runtimeSource)), std::istreambuf_iterator<char>());
+        check(pageText.find("Starting player…") != std::string::npos,
+              "a cold playlist start says Starting player... on the page");
+        check(pageText.find("takePlaybackError") != std::string::npos,
+              "a failed playlist start is reported on the page");
+        check(runtimeText.find("currentSettings.volume") != std::string::npos &&
+                  runtimeText.find("setPlayerVolume(currentSettings.volume") != std::string::npos,
+              "cold and warm starts restore the saved page volume");
+        check(runtimeText.find("ensurePane(request.mute, error, false)") != std::string::npos,
+              "the playlist switch starts the one hidden pane when it is missing");
+        check(runtimeText.find("beginMediaWarmUp") != std::string::npos &&
+                  runtimeText.find("endMediaWarmUp") != std::string::npos,
+              "the cold switch primes the hidden pane's media pipeline");
+        check(runtimeText.find("showForSignIn") != std::string::npos,
+              "the sign-in path shows the one pane at a readable size");
+        check(runtimeText.find("playbackDetail") != std::string::npos,
+              "the cold switch carries a concrete playback failure to the page");
     }
 
     // The product's own Volume key round-trips through a temporary app-data

@@ -58,6 +58,9 @@ struct State {
     bool paneVisible{};
     bool starting{};
     bool syncing{};
+    // True from the sign-in button until the page proves LOGGED_IN or the
+    // browser is closed. The page never calls this signed in on its own.
+    bool signingIn{};
     std::wstring notice;
     // The playlist the roller is centred on. Clicking a side row changes this;
     // clicking the centred row starts that playlist.
@@ -97,6 +100,12 @@ void setVolume(int percent);
 // copy; the pane poller never touches the Canvas or the UI thread.
 State state();
 
+// The sign-in lifecycle as a pure decision, shared by the poller and tests.
+// An in-progress attempt is only completed by the page's own "in" marker and
+// only cancelled once the pane has actually been shown and then disappeared.
+enum class SignInSignal { None, Complete, Cancelled };
+SignInSignal signInSignal(bool signingIn, bool paneSeen, bool paneAlive, const std::wstring& marker);
+
 #ifdef EDGE_ISLAND_TEST_HOOKS
 // The harness paints and clicks the page without a Brave process or DevTools.
 // These replace the runtime calls with counters; state() returns the fake state.
@@ -113,6 +122,7 @@ int testPaneCount();
 int testSignInCount();
 int testVolumeCount();
 int testVolumeValue();
+int testColdPlayCount();
 #endif
 
 } // namespace music::ui
