@@ -12,7 +12,11 @@ icon, a small panel in Edge Island's palette, and a Brave app-mode window
   by deleting this folder and the Start menu entry.
 - Source: `src\music\` (plus the existing `src\text.cpp`, unmodified, for type).
 - Build: `build-music.cmd` → `bin\EdgeIslandMusic.exe`.
-- Install / uninstall: `install-music.ps1`, `install-music.ps1 -Uninstall`.
+- Install / uninstall: `install-music.ps1`, `install-music.ps1 -Uninstall`. The
+  installer asks a running copy to quit (`EdgeIslandMusic.exe --quit`) before it
+  replaces the binary, so the pane is never killed mid-write.
+- Installed build: SHA-256 `e7759e0d27e3d825d2b22e2532d0b323586ab3ab4bb9cc1e34da02a8637be6a5`,
+  committed as `7d6611b`.
 - Your state: `%LOCALAPPDATA%\EdgeIsland\music\` (settings, cached playlists,
   and `brave-profile`, the pane's own Brave profile).
 - Your test harness at `%LOCALAPPDATA%\ytm-auth-test\` was not read or modified.
@@ -40,12 +44,19 @@ Private bytes summed over every process in the pane's job object, from
 
 | State | Private bytes | Processes |
 | --- | --- | --- |
-| App window on `about:blank` (empty) | 244 MB / 300 MB (two runs) | 7–8 |
-| YouTube Music loaded, not playing | 492 MB / 675 MB (noisy) | 9–10 |
-| Playing a music video, pane visible, 1280×900 | **827 MB** | 10 |
+| App window on `about:blank` (empty) | 243–317 MB (4 runs) | 7–8 |
+| YouTube Music loaded, not playing | 492–755 MB (6 runs) | 9–10 |
+| Playing a music video, pane visible, 1280×900 | **827–871 MB** (3 runs) | 10 |
 | Playing, pane visible, 1024×720 | **757 MB** | 10 |
 | After close | 0 | 0 |
 | The panel itself | 3 MB | 1 |
+
+The spread is real, not measurement error: the same state measured 492 MB and
+755 MB across runs, because the home page decides how much it shows (shelves,
+artwork, an ad slot) and the pane keeps caching for as long as it runs. Treat
+the playing figure as ~830–870 MB at the default window and compare like with
+like. Every figure is private bytes summed over the pane's whole process tree
+(browser, GPU, network, renderers, utility), read from the job object.
 
 Timings: pane window up in 0.50 s; close 0.30–0.34 s; a beforeunload handler was
 armed, one prompt was auto-accepted, and the browser still closed by itself with
@@ -78,8 +89,13 @@ That line is read-only, from the profile on disk:
 `1.0.24219` is the newest `manifest.json` version among the
 `Brave Ad Block Updater` components, and the date is the newest
 `! Last modified:` header inside those lists. On a fresh profile the updater
-installed 8 lists within 20–25 s (172 ms in one measured run once the profile
+installed 8 lists within 20–25 s (156–172 ms in measured runs once the profile
 existed), with EasyPrivacy's header reading `07 Dec 2026 03:31 UTC`.
+
+It then updated itself again on its own, with no action from the app: a later
+run on a rebuilt profile reported **1.0.24219 → 1.0.24220** and a newest header
+of `07 Dec 2026 04:36 UTC`, 8 lists both times. That is the auto-update path
+proven on the pane's profile, not just the initial fetch.
 
 To check it yourself:
 
@@ -138,6 +154,10 @@ candidate rather than an assumption.
   premium/library items were not tested.
 - **The tray icon and its menu**: implemented, but only the panel was captured;
   the notification area was not inspected. Left click should toggle the panel.
+- **The merge of two libraries**: the sync path itself is verified end to end
+  (`library.ok=1`, a background page on each origin, and it reports "Brave is
+  signed out" rather than inventing lists), but everything past sign-in is not,
+  because this profile has no account.
 - **Panel on another DPI or a second display**: not checked.
 - **The panel's own install path changed during the session**: it first went
   into `Programs\Edge Island\music`, which the taskbar app's own installer
