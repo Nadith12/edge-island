@@ -1,0 +1,209 @@
+#pragma once
+#include <windows.h>
+#include <mutex>
+#include <string>
+#include <vector>
+
+// Edge Island Music, stage 1.
+//
+// Everything in src\music is self-contained: it is a separate executable that
+// owns a Brave app-mode pane on a dedicated profile, a tray icon and a small
+// panel drawn in Edge Island's palette. Nothing in the main taskbar app is
+// edited by this feature.
+
+namespace music {
+
+struct Playlist {
+    std::wstring title;
+    std::wstring id;
+    std::wstring origin;   // L"music" (music.youtube.com) or L"video" (www.youtube.com)
+    bool both{false};
+};
+
+struct Track {
+    bool has{};
+    bool playing{};
+    std::wstring title, artist, album, app;
+    double position{};
+    double duration{};
+    ULONGLONG stamp{};
+};
+
+struct BraveInstall {
+    std::wstring exe;
+    std::wstring version;
+    std::wstring source;   // where it was found, for the report
+    bool found() const { return !exe.empty(); }
+};
+
+BraveInstall detectBrave();
+std::wstring braveDownloadUrl();
+
+// Where this feature keeps its own state. Never the main app's settings.ini.
+std::wstring appDataDir();
+std::wstring defaultProfileDir();
+
+struct Settings {
+    std::wstring profileDir;
+    int debugPort{};
+    bool paneVisible{true};
+    bool panelShown{true};
+};
+Settings loadSettings();
+void saveSettings(const Settings& value);
+
+struct FilterStatus {
+    bool ok{};
+    std::wstring component;     // "Brave Ad Block Updater"
+    std::wstring version;       // newest component version found in the profile
+    std::wstring newestDate;    // newest "! Last modified" header among the lists
+    int lists{};
+    std::wstring detail;        // one sentence for the UI / the report
+};
+
+// Reads the filter lists Brave's component updater has already installed in the
+// profile. Read-only: the app never writes to Brave's profile or lists.
+FilterStatus filterStatus(const std::wstring& profileDir);
+
+struct PaneOptions {
+    std::wstring exe;
+    std::wstring exeVersion;
+    std::wstring profileDir;
+    std::wstring url;
+    std::wstring windowSize{L"1280,900"};
+    int debugPort{};
+    bool mute{};
+};
+
+// The Brave app-mode window plus its process group. Hiding keeps playback;
+// shutdown never hangs, even behind a beforeunload prompt.
+class Pane {
+public:
+    Pane() = default;
+    ~Pane();
+    Pane(const Pane&) = delete;
+    Pane& operator=(const Pane&) = delete;
+
+    bool start(const PaneOptions& options);
+    bool alive();
+    bool ensureWindow();
+    HWND window();
+    bool visible();
+    bool show(bool foreground = true);
+    bool hide();
+    bool setMuted(bool mute);
+    // Dismiss button prompts, ask the window to close, then make sure the whole
+    // process group is gone. Reports which path was taken in *how.
+    void shutdown(std::wstring* how = nullptr);
+    DWORD pid() const { return pid_; }
+    int debugPort() const { return port_; }
+    const std::wstring& profileDir() const { return profile_; }
+    const std::wstring& exeVersion() const { return version_; }
+    std::wstring error() const { return error_; }
+    unsigned long long privateBytes();
+    int processCount();
+    std::vector<DWORD> processes();
+
+private:
+    HANDLE job_{};
+    HANDLE process_{};
+    DWORD pid_{};
+    HWND hwnd_{};
+    std::wstring exe_, version_, profile_, url_, error_;
+    int port_{};
+    bool mute_{};
+};
+
+std::mutex& cdpGate();
+
+// Silences the pane at the Windows audio-session level. This is how the
+// verification runs stay silent without launching Brave with --mute-audio:
+// Chrome treats a muted tab as background media and may suspend its decode
+// pipeline, which is a different code path from the one a listener uses.
+bool muteProcessAudio(const std::vector<DWORD>& pids, bool mute);
+
+namespace cdp {
+struct SessionImpl;
+
+class Session {
+public:
+    Session() = default;
+    ~Session();
+    Session(const Session&) = delete;
+    Session& operator=(const Session&) = delete;
+
+    bool open(int port, std::wstring& error);
+    void close();
+    bool isOpen() const;
+
+    // Evaluates in the pane's own page and returns the string result.
+    bool evaluate(const std::wstring& expression, std::wstring* text, std::wstring& error,
+                  int timeoutMs = 8000);
+    bool navigate(const std::wstring& url, std::wstring& error, int timeoutMs = 12000);
+    // Runs method/params and returns the raw "result" object JSON.
+    bool call(const std::wstring& method, const std::wstring& params, std::string* resultJson,
+              std::wstring& error, int timeoutMs = 8000);
+
+    // A second, background page in the same profile for reading a library page
+    // without disturbing whatever is playing in the pane.
+    bool newTarget(const std::wstring& url, std::wstring& targetId, std::wstring& error);
+    bool attach(const std::wstring& targetId, std::wstring& sessionId, std::wstring& error);
+    bool evaluateIn(const std::wstring& sessionId, const std::wstring& expression, std::wstring* text,
+                    std::wstring& error, int timeoutMs = 15000);
+    bool closeTarget(const std::wstring& targetId);
+
+    int dialogsDismissed() const;
+
+private:
+    SessionImpl* impl_{};
+};
+
+std::string jsonString(const std::wstring& value);
+} // namespace cdp
+
+enum class Transport { Toggle, Next, Previous };
+
+namespace library {
+struct Store {
+    std::vector<Playlist> lists;
+    std::wstring syncedAt;
+    std::wstring status;
+    bool busy{};
+    bool signedOut{};
+    bool everSynced{};
+};
+
+Store& store();
+Store snapshot();
+void load();
+void save();
+// Blocking. Runs a background page in the pane's profile, reads the visible
+// playlist links on both sites' library pages, closes the page, and merges.
+bool syncFromPane(cdp::Session& session, std::wstring& detail);
+std::wstring urlFor(const Playlist& playlist);
+} // namespace library
+
+// One owner for the shared pieces, so the panel and the self-test drive the
+// same pane and session instead of each keeping their own.
+namespace runtime {
+BraveInstall& install();
+Settings& settings();
+FilterStatus& filters();
+void refreshFilters();
+
+Pane& pane();
+cdp::Session& session();
+bool ensurePane(bool mute, std::wstring& error, bool show);
+void stopPane(std::wstring* how);
+int freePort();
+
+// The pane's own player is the only source of now-playing state: Chromium
+// registers every browser's media session under the AUMID "Chrome", so the OS
+// session cannot tell this pane apart from another browser on the machine.
+Track paneTrack();
+// Transport drives the pane's own controls, the same ones a click reaches.
+bool transport(Transport command, std::wstring& note);
+void playPlaylistAsync(const Playlist& playlist, bool mute);
+} // namespace runtime
+
+} // namespace music

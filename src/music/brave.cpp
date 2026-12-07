@@ -1,0 +1,548 @@
+// Brave discovery, the app-mode pane process group, and the read-only filter
+// list report. This module never modifies Brave: it launches the installed
+// executable with its own user-data-dir and reads files Brave already wrote.
+#include "music.h"
+
+#include <audiopolicy.h>
+#include <mmdeviceapi.h>
+#include <psapi.h>
+#include <shellapi.h>
+#include <shlobj.h>
+#include <wrl/client.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cwchar>
+#include <filesystem>
+#include <fstream>
+#include <thread>
+#include <vector>
+
+#pragma comment(lib, "psapi.lib")
+#pragma comment(lib, "version.lib")
+
+namespace music {
+
+namespace {
+
+std::wstring environment(const wchar_t* name) {
+    wchar_t buffer[32768]{};
+    DWORD length = GetEnvironmentVariableW(name, buffer, ARRAYSIZE(buffer));
+    return length && length < ARRAYSIZE(buffer) ? std::wstring(buffer, length) : std::wstring();
+}
+
+std::wstring fileVersion(const std::wstring& path) {
+    DWORD handle = 0;
+    DWORD size = GetFileVersionInfoSizeW(path.c_str(), &handle);
+    if (!size) return {};
+    std::vector<unsigned char> data(size);
+    if (!GetFileVersionInfoW(path.c_str(), 0, size, data.data())) return {};
+    VS_FIXEDFILEINFO* info = nullptr;
+    UINT length = 0;
+    if (!VerQueryValueW(data.data(), L"\\", reinterpret_cast<void**>(&info), &length) || !info) return {};
+    wchar_t text[64]{};
+    swprintf_s(text, L"%u.%u.%u.%u", HIWORD(info->dwFileVersionMS), LOWORD(info->dwFileVersionMS),
+               HIWORD(info->dwFileVersionLS), LOWORD(info->dwFileVersionLS));
+    return text;
+}
+
+std::wstring appPathFromRegistry(HKEY root) {
+    wchar_t value[32768]{};
+    DWORD bytes = sizeof(value);
+    if (RegGetValueW(root, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\brave.exe", nullptr,
+                     RRF_RT_REG_SZ, nullptr, value, &bytes) != ERROR_SUCCESS)
+        return {};
+    std::wstring path = value;
+    if (path.size() > 1 && path.front() == L'"' && path.back() == L'"') path = path.substr(1, path.size() - 2);
+    return path;
+}
+
+bool isFile(const std::wstring& path) {
+    std::error_code ec;
+    return std::filesystem::is_regular_file(path, ec);
+}
+
+struct WindowSearch {
+    DWORD pid{};
+    HWND visible{};
+    long long visibleArea{};
+    HWND any{};
+    long long anyArea{};
+};
+
+BOOL CALLBACK findWindow(HWND window, LPARAM param) {
+    auto* search = reinterpret_cast<WindowSearch*>(param);
+    DWORD pid = 0;
+    GetWindowThreadProcessId(window, &pid);
+    if (pid != search->pid) return TRUE;
+    wchar_t class_name[64]{};
+    if (!GetClassNameW(window, class_name, ARRAYSIZE(class_name))) return TRUE;
+    if (wcscmp(class_name, L"Chrome_WidgetWin_1") != 0) return TRUE;
+    RECT rect{};
+    if (!GetWindowRect(window, &rect)) return TRUE;
+    long long area = (long long)(rect.right - rect.left) * (rect.bottom - rect.top);
+    if (IsWindowVisible(window)) {
+        if (area > search->visibleArea) {
+            search->visibleArea = area;
+            search->visible = window;
+        }
+    }
+    if (area > search->anyArea) {
+        search->anyArea = area;
+        search->any = window;
+    }
+    return TRUE;
+}
+
+struct ComponentInfo {
+    std::wstring name;
+    std::wstring version;
+};
+
+// Reads the two scalar fields this report needs out of a small manifest.json.
+bool readManifest(const std::wstring& path, ComponentInfo& out) {
+    std::ifstream file(std::filesystem::path(path), std::ios::binary);
+    if (!file) return false;
+    std::string text((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+    auto field = [&](const char* key) -> std::string {
+        auto at = text.find(key);
+        if (at == std::string::npos) return {};
+        at = text.find(':', at);
+        if (at == std::string::npos) return {};
+        auto open = text.find('"', at);
+        if (open == std::string::npos) return {};
+        auto close = text.find('"', open + 1);
+        if (close == std::string::npos) return {};
+        return text.substr(open + 1, close - open - 1);
+    };
+    auto name = field("\"name\"");
+    auto version = field("\"version\"");
+    if (name.empty()) return false;
+    out.name.assign(name.begin(), name.end());
+    out.version.assign(version.begin(), version.end());
+    return true;
+}
+
+int monthFromName(const std::string& text) {
+    static const char* names[] = {"jan", "feb", "mar", "apr", "may", "jun",
+                                  "jul", "aug", "sep", "oct", "nov", "dec"};
+    for (int i = 0; i < 12; ++i) {
+        if (text.size() >= 3 &&
+            _strnicmp(text.c_str(), names[i], 3) == 0) return i;
+    }
+    return -1;
+}
+
+// "2026-12-07 00:00 UTC" or "07 Dec 2026 03:31 UTC" -> sortable number.
+long long stampFromHeader(const std::string& line) {
+    int year = 0, month = 0, day = 0, hour = 0, minute = 0;
+    if (sscanf_s(line.c_str(), "%d-%d-%d %d:%d", &year, &month, &day, &hour, &minute) < 3) {
+        char monthName[16]{};
+        int matched = sscanf_s(line.c_str(), "%d %15s %d %d:%d", &day, monthName,
+                               unsigned(ARRAYSIZE(monthName)), &year, &hour, &minute);
+        if (matched < 3)
+            matched = sscanf_s(line.c_str(), "%d %15s %d", &day, monthName,
+                               unsigned(ARRAYSIZE(monthName)), &year);
+        if (matched < 3) return 0;
+        int index = monthFromName(monthName);
+        if (index < 0) return 0;
+        month = index + 1;
+    }
+    if (year < 2000 || year > 2200 || month < 1 || month > 12 || day < 1 || day > 31) return 0;
+    return ((long long)year * 10000 + month * 100 + day) * 10000 + hour * 100 + minute;
+}
+
+int compareVersions(const std::wstring& left, const std::wstring& right) {
+    size_t li = 0, ri = 0;
+    while (li < left.size() || ri < right.size()) {
+        long long lv = 0, rv = 0;
+        while (li < left.size() && left[li] != L'.') { if (left[li] >= L'0' && left[li] <= L'9') lv = lv * 10 + (left[li] - L'0'); ++li; }
+        while (ri < right.size() && right[ri] != L'.') { if (right[ri] >= L'0' && right[ri] <= L'9') rv = rv * 10 + (right[ri] - L'0'); ++ri; }
+        if (lv != rv) return lv < rv ? -1 : 1;
+        if (li < left.size()) ++li;
+        if (ri < right.size()) ++ri;
+    }
+    return 0;
+}
+
+std::wstring describeStamp(long long stamp) {
+    if (stamp <= 0) return {};
+    long long date = stamp / 10000;
+    long long time = stamp % 10000;
+    wchar_t buffer[64]{};
+    swprintf_s(buffer, L"%lld-%02lld-%02lld %02lld:%02lld", date / 10000, (date / 100) % 100, date % 100,
+               time / 100, time % 100);
+    return buffer;
+}
+
+std::wstring joinPath(const std::wstring& left, const wchar_t* right) {
+    if (left.empty()) return right;
+    return left + L"\\" + right;
+}
+
+} // namespace
+
+std::mutex& cdpGate() {
+    static std::mutex gate;
+    return gate;
+}
+
+BraveInstall detectBrave() {
+    BraveInstall install;
+    std::vector<std::pair<std::wstring, std::wstring>> candidates;
+    auto registry = appPathFromRegistry(HKEY_CURRENT_USER);
+    if (!registry.empty()) candidates.push_back({registry, L"HKCU App Paths"});
+    registry = appPathFromRegistry(HKEY_LOCAL_MACHINE);
+    if (!registry.empty()) candidates.push_back({registry, L"HKLM App Paths"});
+    auto local = environment(L"LOCALAPPDATA");
+    if (!local.empty())
+        candidates.push_back({local + L"\\BraveSoftware\\Brave-Browser\\Application\\brave.exe", L"%LOCALAPPDATA%"});
+    for (const wchar_t* base : {L"ProgramFiles", L"ProgramFiles(x86)"}) {
+        auto root = environment(base);
+        if (!root.empty())
+            candidates.push_back({root + L"\\BraveSoftware\\Brave-Browser\\Application\\brave.exe", base});
+    }
+    for (const auto& candidate : candidates) {
+        if (!isFile(candidate.first)) continue;
+        install.exe = candidate.first;
+        install.source = candidate.second;
+        install.version = fileVersion(candidate.first);
+        break;
+    }
+    return install;
+}
+
+std::wstring braveDownloadUrl() { return L"https://brave.com/download/"; }
+
+std::wstring appDataDir() {
+    PWSTR base = nullptr;
+    std::wstring result;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &base)) && base) {
+        result = std::wstring(base) + L"\\EdgeIsland\\music";
+        CoTaskMemFree(base);
+    }
+    if (result.empty()) {
+        auto local = environment(L"LOCALAPPDATA");
+        if (!local.empty()) result = local + L"\\EdgeIsland\\music";
+    }
+    std::error_code ec;
+    std::filesystem::create_directories(result, ec);
+    return result;
+}
+
+std::wstring defaultProfileDir() { return joinPath(appDataDir(), L"brave-profile"); }
+
+Settings loadSettings() {
+    Settings value;
+    value.profileDir = defaultProfileDir();
+    const std::wstring ini = joinPath(appDataDir(), L"music.ini");
+    wchar_t profile[32768]{};
+    if (GetPrivateProfileStringW(L"Music", L"ProfileDir", L"", profile, ARRAYSIZE(profile), ini.c_str()) > 0)
+        value.profileDir = profile;
+    value.debugPort = GetPrivateProfileIntW(L"Music", L"DebugPort", 0, ini.c_str());
+    value.paneVisible = GetPrivateProfileIntW(L"Music", L"PaneVisible", 1, ini.c_str()) != 0;
+    value.panelShown = GetPrivateProfileIntW(L"Music", L"PanelShown", 1, ini.c_str()) != 0;
+    if (value.profileDir.empty()) value.profileDir = defaultProfileDir();
+    return value;
+}
+
+void saveSettings(const Settings& value) {
+    const std::wstring ini = joinPath(appDataDir(), L"music.ini");
+    WritePrivateProfileStringW(L"Music", L"ProfileDir", value.profileDir.c_str(), ini.c_str());
+    wchar_t port[16]{};
+    swprintf_s(port, L"%d", value.debugPort);
+    WritePrivateProfileStringW(L"Music", L"DebugPort", port, ini.c_str());
+    WritePrivateProfileStringW(L"Music", L"PaneVisible", value.paneVisible ? L"1" : L"0", ini.c_str());
+    WritePrivateProfileStringW(L"Music", L"PanelShown", value.panelShown ? L"1" : L"0", ini.c_str());
+}
+
+FilterStatus filterStatus(const std::wstring& profileDir) {
+    FilterStatus status;
+    std::error_code ec;
+    if (profileDir.empty() || !std::filesystem::is_directory(profileDir, ec)) {
+        status.detail = L"The profile folder does not exist yet.";
+        return status;
+    }
+    long long newest = 0;
+    int lists = 0;
+    std::wstring newestVersion;
+    std::wstring componentName;
+    // Brave keeps each component in <profile>\<extension id>\<version>\, with
+    // manifest.json and list.txt side by side inside the version folder.
+    for (const auto& entry : std::filesystem::directory_iterator(profileDir, ec)) {
+        if (ec) break;
+        if (!entry.is_directory(ec)) continue;
+        std::error_code inner;
+        for (const auto& version : std::filesystem::directory_iterator(entry.path(), inner)) {
+            if (inner || !version.is_directory(inner)) continue;
+            const auto manifest = version.path() / "manifest.json";
+            if (!isFile(manifest.wstring())) continue;
+            ComponentInfo info;
+            if (!readManifest(manifest.wstring(), info)) continue;
+            if (info.name.rfind(L"Brave Ad Block Updater", 0) != 0) continue;
+            if (newestVersion.empty() || compareVersions(info.version, newestVersion) > 0)
+                newestVersion = info.version;
+            componentName = L"Brave Ad Block Updater";
+            const auto list = version.path() / "list.txt";
+            if (!isFile(list.wstring())) continue;
+            std::ifstream file(list, std::ios::binary);
+            if (!file) continue;
+            ++lists;
+            std::string line;
+            int examined = 0;
+            while (std::getline(file, line) && examined < 12) {
+                ++examined;
+                if (line.rfind("! Last modified:", 0) != 0) continue;
+                long long stamp = stampFromHeader(line.substr(16));
+                if (stamp > newest) newest = stamp;
+                break;
+            }
+        }
+    }
+    status.component = componentName;
+    status.version = newestVersion;
+    status.lists = lists;
+    status.newestDate = describeStamp(newest);
+    status.ok = lists > 0;
+    if (status.ok) {
+        wchar_t detail[512]{};
+        swprintf_s(detail, L"%d lists installed by Brave's component updater; newest list header %ls.",
+                   lists, status.newestDate.c_str());
+        status.detail = detail;
+    } else {
+        status.detail = L"No ad-block lists in this profile yet (Brave installs them on first run).";
+    }
+    return status;
+}
+
+Pane::~Pane() { shutdown(nullptr); }
+
+bool Pane::start(const PaneOptions& options) {
+    shutdown(nullptr);
+    error_.clear();
+    exe_ = options.exe;
+    version_ = options.exeVersion;
+    profile_ = options.profileDir;
+    url_ = options.url.empty() ? L"https://music.youtube.com/" : options.url;
+    port_ = options.debugPort;
+    mute_ = options.mute;
+
+    std::error_code ec;
+    std::filesystem::create_directories(profile_, ec);
+
+    job_ = CreateJobObjectW(nullptr, nullptr);
+    if (job_) {
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        SetInformationJobObject(job_, JobObjectExtendedLimitInformation, &limits, sizeof(limits));
+    }
+
+    std::wstring command = L"\"" + exe_ + L"\" --app=\"" + url_ + L"\" --user-data-dir=\"" + profile_ + L"\"" +
+                           L" --profile-directory=Default --no-first-run --no-default-browser-check" +
+                           L" --disable-session-crashed-bubble --hide-crash-restore-bubble --force-dark-mode" +
+                           L" --window-size=" + options.windowSize;
+    if (port_ > 0) command += L" --remote-debugging-port=" + std::to_wstring(port_);
+    // Verification runs only: the flag silences output without telling the page
+    // its media is muted, so Chromium keeps its normal playback path.
+    if (mute_) command += L" --mute-audio";
+
+    STARTUPINFOW startup{sizeof(STARTUPINFOW)};
+    PROCESS_INFORMATION process{};
+    std::vector<wchar_t> buffer(command.begin(), command.end());
+    buffer.push_back(0);
+    if (!CreateProcessW(exe_.c_str(), buffer.data(), nullptr, nullptr, FALSE, CREATE_SUSPENDED, nullptr,
+                        nullptr, &startup, &process)) {
+        error_ = L"Could not start Brave (error " + std::to_wstring(GetLastError()) + L").";
+        return false;
+    }
+    // A job is what makes "close" end renderers, the GPU process and the
+    // utility processes together, and what guarantees no orphan is left if this
+    // app is killed. It is best-effort only if the OS refuses to assign.
+    if (job_) AssignProcessToJobObject(job_, process.hProcess);
+    process_ = process.hProcess;
+    pid_ = process.dwProcessId;
+    ResumeThread(process.hThread);
+    CloseHandle(process.hThread);
+
+    ULONGLONG deadline = GetTickCount64() + 30000;
+    while (GetTickCount64() < deadline) {
+        if (ensureWindow()) break;
+        if (WaitForSingleObject(process_, 0) == WAIT_OBJECT_0) {
+            error_ = L"Brave exited before its window appeared.";
+            return false;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    }
+    if (!hwnd_) {
+        error_ = L"Brave started but its window did not appear within 30 s.";
+        return false;
+    }
+    if (mute_) setMuted(true);
+    return true;
+}
+
+bool Pane::alive() {
+    if (!process_) return false;
+    if (WaitForSingleObject(process_, 0) == WAIT_OBJECT_0) return false;
+    return true;
+}
+
+bool Pane::ensureWindow() {
+    if (hwnd_ && IsWindow(hwnd_)) return true;
+    hwnd_ = nullptr;
+    if (!pid_) return false;
+    WindowSearch search;
+    search.pid = pid_;
+    EnumWindows(findWindow, reinterpret_cast<LPARAM>(&search));
+    hwnd_ = search.visible ? search.visible : search.any;
+    return hwnd_ != nullptr;
+}
+
+HWND Pane::window() {
+    ensureWindow();
+    return hwnd_;
+}
+
+bool Pane::visible() {
+    HWND window = ensureWindow() ? hwnd_ : nullptr;
+    return window && IsWindowVisible(window);
+}
+
+bool Pane::show(bool foreground) {
+    HWND window = ensureWindow() ? hwnd_ : nullptr;
+    if (!window) return false;
+    if (IsIconic(window)) ShowWindow(window, SW_RESTORE);
+    ShowWindow(window, SW_SHOW);
+    if (foreground) {
+        SetWindowPos(window, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+        SetForegroundWindow(window);
+    }
+    return true;
+}
+
+bool Pane::setMuted(bool mute) {
+    // Both layers: the launch flag silences the output, and this silences the
+    // process' own audio session in case the flag is ever dropped.
+    if (!mute_) return true;
+    return muteProcessAudio(processes(), mute);
+}
+
+bool muteProcessAudio(const std::vector<DWORD>& pids, bool mute) {
+    if (pids.empty()) return false;
+    using Microsoft::WRL::ComPtr;
+    ComPtr<IMMDeviceEnumerator> enumerator;
+    if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                               IID_PPV_ARGS(&enumerator))) ||
+        !enumerator)
+        return false;
+    ComPtr<IMMDevice> device;
+    if (FAILED(enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &device)) || !device) return false;
+    ComPtr<IAudioSessionManager2> manager;
+    if (FAILED(device->Activate(__uuidof(IAudioSessionManager2), CLSCTX_ALL, nullptr,
+                               reinterpret_cast<void**>(manager.GetAddressOf()))) ||
+        !manager)
+        return false;
+    ComPtr<IAudioSessionEnumerator> sessions;
+    if (FAILED(manager->GetSessionEnumerator(&sessions)) || !sessions) return false;
+    int count = 0;
+    if (FAILED(sessions->GetCount(&count))) return false;
+    bool touched = false;
+    for (int i = 0; i < count; ++i) {
+        ComPtr<IAudioSessionControl> control;
+        if (FAILED(sessions->GetSession(i, &control)) || !control) continue;
+        ComPtr<IAudioSessionControl2> control2;
+        if (FAILED(control.As(&control2)) || !control2) continue;
+        DWORD pid = 0;
+        if (FAILED(control2->GetProcessId(&pid))) continue;
+        if (std::find(pids.begin(), pids.end(), pid) == pids.end()) continue;
+        ComPtr<ISimpleAudioVolume> volume;
+        if (FAILED(control.As(&volume)) || !volume) continue;
+        if (SUCCEEDED(volume->SetMute(mute ? TRUE : FALSE, nullptr))) touched = true;
+    }
+    return touched;
+}
+
+bool Pane::hide() {
+    HWND window = ensureWindow() ? hwnd_ : nullptr;
+    if (!window) return false;
+    // Hiding keeps the renderer and the audio pipeline alive: that is what lets
+    // playback continue at the measured idle cost. Never use TerminateProcess
+    // here, and never close the window.
+    ShowWindow(window, SW_HIDE);
+    return true;
+}
+
+std::vector<DWORD> Pane::processes() {
+    std::vector<DWORD> result;
+    if (!job_) {
+        if (pid_ && alive()) result.push_back(pid_);
+        return result;
+    }
+    JOBOBJECT_BASIC_PROCESS_ID_LIST list{};
+    DWORD returned = 0;
+    const DWORD size = DWORD(sizeof(list) + sizeof(ULONG_PTR) * 512);
+    std::vector<unsigned char> buffer(size, 0);
+    auto* ids = reinterpret_cast<JOBOBJECT_BASIC_PROCESS_ID_LIST*>(buffer.data());
+    if (!QueryInformationJobObject(job_, JobObjectBasicProcessIdList, ids, size, &returned)) return result;
+    for (DWORD i = 0; i < ids->NumberOfProcessIdsInList && i < 512; ++i) {
+        if (ids->ProcessIdList[i]) result.push_back(DWORD(ids->ProcessIdList[i]));
+    }
+    return result;
+}
+
+int Pane::processCount() { return int(processes().size()); }
+
+unsigned long long Pane::privateBytes() {
+    unsigned long long total = 0;
+    for (DWORD pid : processes()) {
+        HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+        if (!process) continue;
+        PROCESS_MEMORY_COUNTERS_EX counters{};
+        counters.cb = sizeof(counters);
+        if (K32GetProcessMemoryInfo(process, reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&counters),
+                                    sizeof(counters)))
+            total += counters.PrivateUsage;
+        CloseHandle(process);
+    }
+    return total;
+}
+
+void Pane::shutdown(std::wstring* how) {
+    std::wstring report;
+    bool graceful = false;
+    if (process_) {
+        HWND window = ensureWindow() ? hwnd_ : nullptr;
+        if (window) {
+            // Hide first so the pane cannot flash a white frame on its way out.
+            ShowWindow(window, SW_HIDE);
+            PostMessageW(window, WM_CLOSE, 0, 0);
+        }
+        if (WaitForSingleObject(process_, 2600) == WAIT_OBJECT_0) {
+            graceful = true;
+            report = L"the browser closed by itself";
+        } else {
+            report = L"the browser did not exit in 2.6 s; the process group was ended";
+        }
+    }
+    if (job_) {
+        // Even after a graceful exit, ending the job guarantees no renderer or
+        // GPU process is left behind, which is the measured requirement.
+        TerminateJobObject(job_, 0);
+    } else if (process_) {
+        TerminateProcess(process_, 0);
+    }
+    if (process_) {
+        WaitForSingleObject(process_, 3000);
+        CloseHandle(process_);
+        process_ = nullptr;
+    }
+    if (job_) {
+        CloseHandle(job_);
+        job_ = nullptr;
+    }
+    pid_ = 0;
+    hwnd_ = nullptr;
+    if (how) *how = graceful ? report + L" (no prompt)" : report;
+}
+
+} // namespace music
