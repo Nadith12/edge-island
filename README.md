@@ -12,7 +12,7 @@ Edge Island is a Windows shell replacement that turns the taskbar into a rounded
   `docs/audit.md` §12 for the exact matrix and the remaining real-10 smoke test.
 - **x64 only.** There is no 32-bit or ARM64 build.
 - **Brave must already be installed** for the Music page. Edge Island never bundles, downloads or silently installs a browser; if Brave is missing, the page shows a **Get Brave** link.
-- Windows **N** editions need the [Media Feature Pack](https://support.microsoft.com/windows/media-feature-pack-for-windows-10-n-editions) before starting Edge Island. The executable imports the Windows Media Foundation libraries (`MFPlat.dll`, `MFReadWrite.dll` and `MF.dll`), which the N editions omit.
+- Windows **N** editions need the [Media Feature Pack](https://support.microsoft.com/windows/media-feature-pack-for-windows-10-n-editions) before starting Edge Island. **Edge Island cannot start without it.** The executable imports the Windows Media Foundation libraries (`MFPlat.dll`, `MFReadWrite.dll` and `MF.dll`), which the N editions omit; Windows reports the missing DLL before the app starts.
 
 ## Install
 
@@ -265,11 +265,11 @@ The source archive ships `tests/island_harness.cpp` and `tests/build_harness.cmd
 - **A Windows 10 taskbar moved to the top or side** is hidden, but the Edge
   Island dock stays at the bottom. The island is always top-centre.
 - **Windows N editions** need the Media Feature Pack before Edge Island can
-  start; Media Foundation is a hard import.
-- **The Brave video pane is not shown during ordinary listening.** It opens on
-  demand for sign-in, playlist editing or browser work. Expect roughly
-  600–750 MB while a video/player session is running; hidden audio-only
-  sessions can be lower.
+  start; Media Foundation is a hard import, and the app cannot run without it.
+- **The Brave video pane is off by default** and is not shown during ordinary
+  listening. It opens on demand for sign-in, playlist editing or browser work.
+  Expect roughly 600–750 MB while a video/player session is running; hidden
+  audio-only sessions can be lower.
 - **Ad-free playback is best effort.** It relies on the Brave profile's own
   ad-block lists. Edge Island does not add a second blocker and cannot
   guarantee that every ad or sponsor segment is removed.

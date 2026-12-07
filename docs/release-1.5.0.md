@@ -16,8 +16,9 @@ on the real kernel build.
 - **Brave must already be installed** for the Music page. Edge Island never
   bundles or downloads a browser; without Brave the page shows **Get Brave**.
 - Windows **N** editions need the **Media Feature Pack** before Edge Island can
-  start. Media Foundation (`MFPlat.dll`, `MFReadWrite.dll`, `MF.dll`) is a hard
-  import; Windows reports the missing DLL before the app starts.
+  start. **Edge Island cannot start without it.** Media Foundation
+  (`MFPlat.dll`, `MFReadWrite.dll`, `MF.dll`) is a hard import; Windows reports
+  the missing DLL before the app starts.
 - There is no 32-bit or ARM64 build.
 
 Windows 10 support is runtime-gated, but this release was verified on Windows 11
@@ -87,15 +88,15 @@ folder too if you want to erase them.
 
 ## Known limitations
 
-- Video/ad-free playback is best effort. The Brave pane is not drawn during
-  ordinary listening; open it on demand. Ad removal relies on Brave's own
-  ad-block lists; Edge Island does not add a second blocker or guarantee that
-  every ad/sponsor segment is removed.
+- The **Brave video pane is off by default** and is not drawn during ordinary
+  listening; open it on demand. Ad-free playback is best effort: removal relies
+  on Brave's own ad-block lists, Edge Island does not add a second blocker, and
+  not every ad/sponsor segment is guaranteed to be removed.
 - Windows 10 was simulated, not run on hardware in this release.
 - A Windows 10 taskbar moved to the top or side is hidden, but the dock stays
   at the bottom; the island is always top-centre.
-- Windows N editions need the Media Feature Pack. This is a hard import, not
-  an in-app download.
+- Windows N editions need the Media Feature Pack; Edge Island cannot start
+  without it. This is a hard import, not an in-app download.
 - Windows 11 does not expose third-party taskbar pinning, so Pin/Unpin is not
   offered.
 - Notifications read Windows' internal toast database; a future Windows update
