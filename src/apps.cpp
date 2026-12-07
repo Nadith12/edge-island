@@ -1,4 +1,5 @@
 #include "apps.h"
+#include "os.h"
 #include <dwmapi.h>
 #include <shlobj.h>
 #include <shlwapi.h>
@@ -198,20 +199,63 @@ void shellKeys(WORD modifier,WORD key) {
     SendInput(n,inputs,sizeof(INPUT));
 }
 
+bool notificationFlyoutWindow(HWND window) {
+    if (!window) return false;
+    RECT rect{};
+    // A shell CoreWindow host can be larger than its visible flyout (transparent
+    // margins). Prefer the installed window region, then fall back to the outer
+    // rect for hosts that have no region. All coordinates are made screen-space.
+    HRGN region = CreateRectRgn(0,0,0,0);
+    int regionType = region ? GetWindowRgn(window,region) : ERROR;
+    if (regionType != ERROR) {
+        if (regionType == NULLREGION) { if (region) DeleteObject(region); return false; }
+        RECT box{}, outer{};
+        if (GetRgnBox(region,&box) != ERROR && GetWindowRect(window,&outer)) {
+            // Region coordinates are relative to the window origin.
+            rect = {outer.left+box.left,outer.top+box.top,outer.left+box.right,outer.top+box.bottom};
+        }
+    }
+    if (region) DeleteObject(region);
+    if (rect.right <= rect.left || rect.bottom <= rect.top) {
+        if (!GetWindowRect(window,&rect)) return false;
+    }
+    MONITORINFO mi{sizeof(mi)};
+    if (!GetMonitorInfoW(MonitorFromWindow(window,MONITOR_DEFAULTTONEAREST),&mi)) return false;
+    int width = rect.right - rect.left;
+    int height = rect.bottom - rect.top;
+    int workWidth = mi.rcWork.right - mi.rcWork.left;
+    UINT dpi = GetDpiForWindow(window); if (!dpi) dpi = 96;
+    int minWidth = MulDiv(220,dpi,96), minHeight = MulDiv(200,dpi,96);
+    return rect.right >= mi.rcWork.right - 2 && width >= minWidth &&
+           height >= minHeight && workWidth > 0 && width < workWidth * 3 / 4;
+}
+
 bool notificationCentreVisible() {
     HWND front = GetForegroundWindow();
     if (!front) return false;
     wchar_t cls[128]{}; GetClassNameW(front,cls,128);
-    bool classic=!wcscmp(cls,L"Windows.UI.Core.CoreWindow");
-    bool island=!wcscmp(cls,L"XamlExplorerHostIslandWindow");
-    if (!classic && !island) return false;
-    if (island) {
-        // That class also hosts the widgets board. Only accept it when the window
-        // names itself as the notification centre; a localised title falls through
-        // to the documented URI fallback rather than reporting a false success.
-        wchar_t title[160]{}; GetWindowTextW(front,title,160);
-        if (!wcsstr(title,L"Notification")) return false;
+    // Both Windows 10 Action Center and Windows 11 Notification Center are
+    // right-edge flyouts. A right-edge shape disambiguates the shell's other
+    // XAML windows, and avoids relying on an English window title: localised
+    // 22H2/23H2 titles used to look closed even when the flyout was open.
+    bool rightFlyout = notificationFlyoutWindow(front);
+    bool known = false;
+    for (const wchar_t* expected : os::notificationCentreClasses()) {
+        if (_wcsicmp(cls, expected)) continue;
+        known = true;
+        if (!_wcsicmp(expected, L"XamlExplorerHostIslandWindow")) {
+            // That class also hosts the widgets board. A title match or the
+            // right-edge shape is enough; widgets are not a right-edge flyout.
+            wchar_t title[160]{}; GetWindowTextW(front,title,160);
+            if (!wcsstr(title,L"Notification") && !rightFlyout) return false;
+        } else if (!rightFlyout) {
+            // A classic CoreWindow from ShellExperienceHost can be another shell
+            // surface. Only accept the right-edge Action Center flyout.
+            return false;
+        }
+        break;
     }
+    if (!known) return false;
     DWORD pid{}; GetWindowThreadProcessId(front,&pid);
     HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,FALSE,pid);
     if (!process) return false;
@@ -222,11 +266,11 @@ bool notificationCentreVisible() {
 }
 
 NoticeRoute openNotificationCentre() {
-    // Win+N is Microsoft's documented shortcut for the notification centre on
-    // both Windows 10 and 11. If it is already open, the same key closes it.
+    // Windows 10 uses Win+A for Action Center; Windows 11 uses Win+N for
+    // Notification Center. If it is already open, the same key closes it.
     bool wasOpen = notificationCentreVisible();
     bool wanted = !wasOpen;
-    shellKeys(VK_LWIN,'N');
+    shellKeys(VK_LWIN,os::notificationShortcut());
     for (int i=0;i<16;++i) {
         Sleep(30);
         if (notificationCentreVisible()==wanted) return NoticeRoute::Shortcut;

@@ -5,6 +5,7 @@
 #include "docklayout.h"
 #include "launcher.h"
 #include "content.h"
+#include "os.h"
 #include "editor.h"
 #include "trim.h"
 #include "instruments.h"
@@ -612,12 +613,18 @@ void drawControls(Canvas& c,View& v,float dx,float dy){
     auto label=battery<=100 ? percent(battery) : L"Power";
     control(5,label.c_str(),s.battery.ACLineStatus==1?L"Plugged in":s.battery.ACLineStatus==0?L"On battery":L"Settings",0xe83e,false,Battery,0xff104321);
     c.box(12,138,367,33,12,tile);
-    const wchar_t* modes[]={L"Battery",L"Balanced",L"Performance"};
-    for(int i=0;i<3;++i){
-        float x=15.f+i*121;
-        if(s.power==i) c.box(x,141,116,26,10,white);
-        c.text(modes[i],x,140,116,28,11.3f,s.power==i?black:muted,true,true);
-        v.hit(Mode0+i,x+dx,138+dy,120,33);
+    if(os::supportsPowerModes()){
+        const wchar_t* modes[]={L"Battery",L"Balanced",L"Performance"};
+        for(int i=0;i<3;++i){
+            float x=15.f+i*121;
+            if(s.power==i) c.box(x,141,116,26,10,white);
+            c.text(modes[i],x,140,116,28,11.3f,s.power==i?black:muted,true,true);
+            v.hit(Mode0+i,x+dx,138+dy,120,33);
+        }
+    }else{
+        // Power modes are a Windows 11 API. Show one honest line instead of
+        // three buttons that can only fail when clicked.
+        c.text(L"Power mode needs Windows 11",21,138,349,33,10.5f,muted,false,true);
     }
     c.g.Restore(transform);
 }
@@ -1212,12 +1219,12 @@ void invoke(View& v,int action,float x,float y){
         // click to Notices instead of the centre.
         if(v.kind==Surface::Dock && !(GetAsyncKeyState(VK_SHIFT)&0x8000)){
             if(openNotificationCentre()==NoticeRoute::None)
-                content::notice(L"Notification centre didn't open",L"Windows refused both Win+N and ms-actioncenter");
+                content::notice(L"Notification centre didn't open",L"Windows refused the shortcut and ms-actioncenter");
         }else selectPage(Page::Notices);
         break;
     case Clock:
         if(openNotificationCentre()==NoticeRoute::None)
-            content::notice(L"Notification centre didn't open",L"Windows refused both Win+N and ms-actioncenter");
+            content::notice(L"Notification centre didn't open",L"Windows refused the shortcut and ms-actioncenter");
         break;
     case Desktop:shellKeys(VK_LWIN,'D');break;
     case Options:showPanel(true,v);break;
@@ -2144,7 +2151,8 @@ int WINAPI wWinMain(HINSTANCE h,HINSTANCE,PWSTR arguments,int){
     RegisterApplicationRestart(nullptr,0);
     SetUnhandledExceptionFilter(reportCrash);
     std::set_terminate(reportTerminate);
-    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    bool perMonitorDpi = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) != FALSE;
+    if(!perMonitorDpi) SetProcessDPIAware();
     OleInitialize(nullptr);
     GdiplusStartupInput startup; ULONG_PTR gdip{};
     if(GdiplusStartup(&gdip,&startup,nullptr)!=Ok) return 1;
@@ -2170,6 +2178,8 @@ int WINAPI wWinMain(HINSTANCE h,HINSTANCE,PWSTR arguments,int){
     trayIcon.uCallbackMessage=TrayMessage;trayIconHandle=loadTrayIcon();trayIcon.hIcon=trayIconHandle;
     wcscpy_s(trayIcon.szTip,L"Edge Island " EDGE_ISLAND_VERSION);Shell_NotifyIconW(NIM_ADD,&trayIcon);
     content::init(island.hwnd);
+    if(!perMonitorDpi)
+        content::notice(L"Display scaling is limited",L"Windows refused per-monitor DPI; restart Edge Island.");
     if(firstRun){
         content::notice(L"Welcome to Edge Island",L"Hover the top centre for controls.");
         // Creating settings.ini also marks the welcome as seen, so a person who

@@ -87,6 +87,144 @@ int main() {
     geometry();
     std::printf("geometry\n");
 
+    // Exercise both OS branches through the same gate the product uses. The
+    // fake build only changes the build-number decisions; the rest of the test
+    // still runs on this real Windows machine.
+    {
+        wchar_t oldFake[64]{};
+        DWORD oldLength = GetEnvironmentVariableW(L"EDGEISLAND_FAKE_OS", oldFake, ARRAYSIZE(oldFake));
+        const bool hadFake = oldLength > 0;
+        auto setFake = [&](const wchar_t* value) {
+            SetEnvironmentVariableW(L"EDGEISLAND_FAKE_OS", value);
+            os::resetForTests();
+        };
+        setFake(L"not-a-version");
+        check(!os::version().fake && os::version().build >= 10240,
+              "an invalid fake-OS value falls back to the real kernel build");
+        setFake(L"10.0.19045");
+        check(os::version().build == 19045 && !os::isWindows11(),
+              "the fake OS selects the Windows 10 build path");
+        check(!os::supportsRoundedCorners(), "Windows 10 does not take the DWM rounded-corner path");
+        check(!os::supportsPowerModes(), "Windows 10 does not offer Windows 11 power modes");
+        check(!os::supportsNotifyIconSnapshots(), "Windows 10 skips the Windows 11 tray snapshots");
+        check(os::notificationShortcut() == L'A', "Windows 10 uses Win+A for Action Center");
+        check(std::wstring(os::trayOverflowClasses()[0]) == L"NotifyIconOverflowWindow",
+              "Windows 10 looks for the classic tray overflow first");
+        check(std::wstring(os::notificationCentreClasses()[0]) == L"Windows.UI.Core.CoreWindow",
+              "Windows 10 looks for the classic Action Center window first");
+
+        auto modesDrawn = [&] {
+            Bitmap surface(383, 182, PixelFormat32bppPARGB);
+            Graphics graphics(&surface);
+            Canvas canvas{graphics};
+            View panelView(Surface::Panel);
+            panelView.width = 383.f;
+            panelView.height = 182.f;
+            auto saved = state.controls;
+            state.controls = {};
+            drawControls(canvas, panelView, 0, 0);
+            state.controls = saved;
+            for (auto& hit : panelView.hits)
+                if (hit.action >= Mode0 && hit.action <= Mode2) return true;
+            return false;
+        };
+        check(!modesDrawn(), "Windows 10 paints no dead power-mode buttons");
+
+        HWND shapeWindow = CreateWindowExW(0, L"STATIC", L"", WS_POPUP, 0, 0, 300, 200,
+                                           nullptr, nullptr, instance, nullptr);
+        check(shapeWindow != nullptr, "created a probe window for the corner fallback");
+        auto tenShape = applyWindowShape(shapeWindow, 300, 200);
+        check(tenShape == WindowShape::RoundedRegion,
+              "Windows 10 uses the rounded-region fallback instead of DWM corners");
+        HRGN shapeRegion = CreateRectRgn(0, 0, 1, 1);
+        int shapeType = shapeRegion ? GetWindowRgn(shapeWindow, shapeRegion) : ERROR;
+        if (shapeRegion) DeleteObject(shapeRegion);
+        check(shapeType != ERROR, "the Windows 10 fallback installs a real window region");
+
+        setFake(L"11.0.22621");
+        check(applyWindowShape(shapeWindow, 300, 200) == WindowShape::DwmCorners,
+              "Windows 11 takes the DWM rounded-corner path");
+        RECT work{}; SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+        SetWindowRgn(shapeWindow, nullptr, TRUE);
+        SetWindowPos(shapeWindow, nullptr, work.right - 400, work.top + 80, 400, 500,
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+        check(notificationFlyoutWindow(shapeWindow),
+              "a right-edge flyout shape is recognised as the notification centre");
+        SetWindowPos(shapeWindow, nullptr, work.left + 100, work.top + 80, 400, 500,
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+        check(!notificationFlyoutWindow(shapeWindow),
+              "a centred shell window is not mistaken for the notification centre");
+        SetWindowPos(shapeWindow, nullptr, work.left, work.top,
+                     work.right - work.left, work.bottom - work.top,
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+        HRGN visibleRegion = CreateRectRgn(work.right - work.left - 400, 0,
+                                           work.right - work.left, work.bottom - work.top);
+        bool regionSet = visibleRegion && SetWindowRgn(shapeWindow, visibleRegion, TRUE);
+        if (!regionSet && visibleRegion) DeleteObject(visibleRegion);
+        check(regionSet && notificationFlyoutWindow(shapeWindow),
+              "a large transparent host with a right-edge visible region is accepted");
+        HRGN fullRegion = CreateRectRgn(0, 0, work.right - work.left, work.bottom - work.top);
+        regionSet = fullRegion && SetWindowRgn(shapeWindow, fullRegion, TRUE);
+        if (!regionSet && fullRegion) DeleteObject(fullRegion);
+        check(regionSet && !notificationFlyoutWindow(shapeWindow),
+              "a full-width host region is rejected even when its right edge touches the work area");
+        SetWindowRgn(shapeWindow, nullptr, TRUE);
+        SetWindowPos(shapeWindow, nullptr, work.right - 1, work.top + 80, 1, 1,
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+        check(!notificationFlyoutWindow(shapeWindow),
+              "a 1x1 right-edge placeholder is not a notification centre");
+        if (shapeWindow) DestroyWindow(shapeWindow);
+        check(os::isWindows11() && os::supportsRoundedCorners() && os::supportsPowerModes(),
+              "Windows 11 enables the rounded-corner and power-mode paths");
+        check(os::supportsNotifyIconSnapshots(), "Windows 11 uses tray-icon snapshots");
+        check(os::notificationShortcut() == L'N', "Windows 11 uses Win+N for Notification Center");
+        check(std::wstring(os::trayOverflowClasses()[0]) == L"TopLevelWindowForOverflowXamlIsland",
+              "Windows 11 looks for the XAML tray overflow first");
+        check(std::wstring(os::notificationCentreClasses()[0]) == L"XamlExplorerHostIslandWindow",
+              "Windows 11 looks for the XAML notification centre first");
+        check(modesDrawn(), "Windows 11 paints the three power-mode buttons");
+
+        setFake(L"11.0.22631");
+        check(os::version().build == 22631 && os::isWindows11() &&
+                  os::notificationShortcut() == L'N' &&
+                  std::wstring(os::notificationCentreClasses()[0]) == L"XamlExplorerHostIslandWindow",
+              "the 23H2 build keeps the Windows 11 shortcut and XAML route");
+        setFake(L"11.0.26100");
+        check(os::version().build == 26100 && os::isWindows11() &&
+                  std::wstring(os::trayOverflowClasses()[0]) == L"TopLevelWindowForOverflowXamlIsland",
+              "a 24H2-style build remains on the Windows 11 tray path");
+
+        if (hadFake) SetEnvironmentVariableW(L"EDGEISLAND_FAKE_OS", oldFake);
+        else SetEnvironmentVariableW(L"EDGEISLAND_FAKE_OS", nullptr);
+        os::resetForTests();
+        check(os::version().build >= 10240, "the real kernel build is readable after the fake-OS test");
+
+        std::ifstream launcherSource("src/launcher.cpp", std::ios::binary);
+        std::ifstream appsSource("src/apps.cpp", std::ios::binary);
+        std::ifstream taskbarSource("src/taskbar.cpp", std::ios::binary);
+        std::ifstream mainSource("src/main.cpp", std::ios::binary);
+        std::string launcherText((std::istreambuf_iterator<char>(launcherSource)), std::istreambuf_iterator<char>());
+        std::string appsText((std::istreambuf_iterator<char>(appsSource)), std::istreambuf_iterator<char>());
+        std::string taskbarText((std::istreambuf_iterator<char>(taskbarSource)), std::istreambuf_iterator<char>());
+        std::string mainText((std::istreambuf_iterator<char>(mainSource)), std::istreambuf_iterator<char>());
+        check(launcherText.find("os::supportsRoundedCorners") != std::string::npos &&
+                  launcherText.find("CreateRoundRectRgn") != std::string::npos &&
+                  launcherText.find("applyWindowShape(window") != std::string::npos,
+              "the launcher gates DWM corners, keeps a Windows 10 region fallback and calls it on show");
+        check(appsText.find("os::notificationShortcut") != std::string::npos,
+              "the notification-centre route uses the OS-specific shortcut");
+        check(taskbarText.find("os::trayOverflowClasses") != std::string::npos &&
+                  taskbarText.find("if(!os::supportsNotifyIconSnapshots())return index") != std::string::npos,
+              "the tray overflow gates both the class order and the Windows 11 registry store");
+        check(taskbarText.find("Notification Chevron") != std::string::npos &&
+                  taskbarText.find("L\"1502\"") != std::string::npos,
+              "the tray chevron includes the Windows 10 UIA identity");
+        check(mainText.find("Power mode needs Windows 11") != std::string::npos &&
+                  mainText.find("Display scaling is limited") != std::string::npos &&
+                  mainText.find("SetProcessDPIAware") != std::string::npos,
+              "the Controls fallback and DPI fallback messages are wired in main.cpp");
+    }
+
     const auto monitorList = monitorDevices();
     check(!monitorList.empty(), "enumerated at least one real display");
     check(island.device == monitor.szDevice, "primary island is tied to the real primary display");

@@ -1,13 +1,16 @@
 # Edge Island 1.4.0 — product audit
 
-Audited 2026-12-07 against the tree on top of piece 3 (`89fc128`). This document
-describes the program as it actually is after the piece-4 repairs, not the
+Audited 2026-12-07 against the tree on top of piece 4 (`f52db98`). This document
+describes the program as it actually is after the piece-5 repairs, not the
 version that existed before them. It is written for a reader who has never seen
 the source.
 
-The audit was done on the only available Windows session (Windows 11, x64,
-one 1920×1080 display at 96 DPI). The interactive desktop was locked for most of
-the work, so visual click-through of the installed build was not possible. The
+The audit was done on the only available Windows session (real Windows 11,
+x64, build 26300, one 1920×1080 display at 96 DPI). **No Windows 10 VM, second
+machine or Hyper-V/virtual-machine manager exists here.** Windows 10 decision
+branches were exercised with the test-only `EDGEISLAND_FAKE_OS` switch described
+in §12; that is not a Windows 10 run. The interactive desktop was locked for most
+of the work, so visual click-through of the installed build was not possible. The
 harness, the off-screen layout probe and the silent browser probe did run; see
 [Verification](#12-verification-and-what-is-not-proven) for the exact limits.
 
@@ -44,7 +47,7 @@ The main surfaces, in plain words:
 | **Island settings / Quick controls panel** | Bell or clock right-click, tray icon, dock quick controls | Floating panel: seven persisted switches, brightness for that display, screenshot/video folders, allowed notification apps, Windows taskbar settings, status line |
 | **App right-click menu** | Right-click an app icon in the dock | The app's recent Windows destinations, open windows, graceful **Close window** / **Close all windows** |
 | **Bell / clock menu** | Right-click the dock bell or clock, or left/right-click the tray icon | Island settings, Quick controls, Music, Edge Island notices, Windows notification settings, Exit |
-| **Windows notification centre route** | Left-click the dock bell or clock | Sends Win+N, falls back to `ms-actioncenter:`; a failure posts a notice instead of doing nothing |
+| **Windows notification centre route** | Left-click the dock bell or clock | Sends Win+A on Windows 10 or Win+N on Windows 11, falls back to `ms-actioncenter:`; a failure posts a notice instead of doing nothing |
 | **Music page** | Second island tab (globe, `0xe774`), dock cover, or the bell/clock **Music** row | The YouTube Music player: transport, shuffle/repeat, YouTube volume, now-playing, Sync, both libraries, sign-in, pane control |
 | **Browser panel** | Pane button on the Music page; also opened for sign-in | A frameless-looking Brave tool window beside the island with a 36 px Edge Island caption strip; playback continues hidden or after the island closes |
 | **Tray icon** | Notification area | Same small menu as the bell/clock right-click; the app's own icon, not a generic one |
@@ -77,11 +80,11 @@ an icon raises its label/tooltip; clicking a running app restores it, clicking
 the active app minimises it, and clicking a launcher target starts it.
 
 The tray chevron opens Edge Island's own drawer, not Explorer's. It uses the
-Windows UI Automation tree plus the read-only
-`HKCU\Control Panel\NotifyIconSettings` snapshots to show the hidden icons,
-then invokes the real button. If either route fails, the drawer says **Could not
-open the Windows tray** or **Could not read the Windows tray** instead of
-showing an empty box.
+Windows UI Automation tree; on Windows 11 it also reads the read-only
+`HKCU\Control Panel\NotifyIconSettings` snapshots (skipped on Windows 10) to
+show the hidden icons, then invokes the real button. If either route fails, the
+drawer says **Could not open the Windows tray** or **Could not read the Windows
+tray** instead of showing an empty box.
 
 ### Island
 
@@ -179,9 +182,10 @@ menu says what it can actually do.
 
 ### Bell / clock menu and Windows notification centre
 
-Left-click the dock bell or clock sends Win+N through `SendInput`; if Windows
-refuses, it tries `ms-actioncenter:`. If both fail, it posts **Notification
-centre didn't open**. Shift-click the bell opens Edge Island's own Notices
+Left-click the dock bell or clock sends **Win+A on Windows 10** (Action Center)
+or **Win+N on Windows 11** (Notification Center) through `SendInput`; if
+Windows refuses, it tries `ms-actioncenter:`. If both fail, it posts
+**Notification centre didn't open**. Shift-click the bell opens Edge Island's own Notices
 page. Right-click the bell or clock opens a native popup with six rows:
 **Island settings**, **Quick controls**, **Music**, **Edge Island
 notifications**, **Windows notification settings**, **Exit Edge Island**. The
@@ -261,14 +265,14 @@ attempted, deliberately.
 ## 3. File map
 
 This is every file under `src/` at the time of this audit. Counts are real
-`wc -l` counts, not estimates. Total: **42 files, 15,367 lines**.
+`wc -l` counts, not estimates. Total: **44 files, 15,613 lines**.
 
 | File | Lines | Owns / draws / talks to |
 | --- | ---: | --- |
 | `appmenu.cpp` | 564 | Custom rounded app right-click menu; recent/window rows, placement, height budget, keyboard hook, capture, launch fallback |
 | `appmenu.h` | 23 | Menu open/close/activate surface used by `main.cpp` |
-| `apps.cpp` | 246 | Enumerates Start/apps and running windows, resolves icons, sorts dock apps, opens/activates them, emits Win-key chords |
-| `apps.h` | 22 | `DockApp` and app enumeration/open declarations |
+| `apps.cpp` | 290 | Enumerates Start/apps and running windows, resolves icons, sorts dock apps, opens/activates them, emits Win+A/Win+N notification chords and shell keys; right-edge visible-region notification check |
+| `apps.h` | 25 | `DockApp`, app enumeration/open and notification-route declarations |
 | `card-actions.inl` | 245 | Island page hit actions: notices, shelf, clips, widgets, controls, capture, calls, settings, feedback timer; the page-level action switch |
 | `cards.inl` | 723 | Island page drawing and layout, settings rows, page selection, page height, feedback, clipboard/call/player card bodies |
 | `content.cpp` | 435 | Clipboard history and files, shelf model/copy, drag-and-drop target, notices, screenshot/video path policy, file picking |
@@ -278,9 +282,9 @@ This is every file under `src/` at the time of this audit. Counts are real
 | `editor.h` | 8 | `editor::openShot` / `editor::close` contract |
 | `instruments.cpp` | 226 | WMI temperature, battery/network/weather sampling, audio device enumeration/test tone, camera snapshot, toast app index |
 | `instruments.h` | 26 | `Stats`, `Calls`, notice/toast and sensor APIs |
-| `launcher.cpp` | 310 | Start/app launcher window, search, icon grid, power/account menu, app activation |
-| `launcher.h` | 7 | Launcher show/hide/dispose contract |
-| `main.cpp` | 2,206 | Process lifecycle, three window classes, dock/island/panel drawing and layout, hooks, timers, invoke/actions, persisted prefs, taskbar replacement, tray icon, first run, cleanup |
+| `launcher.cpp` | 326 | Start/app launcher window, search, icon grid, power/account menu, app activation; DWM or rounded-region shape |
+| `launcher.h` | 11 | Launcher show/hide/dispose and testable `applyWindowShape` contract |
+| `main.cpp` | 2,216 | Process lifecycle, three window classes, dock/island/panel drawing and layout, hooks, timers, invoke/actions, persisted prefs, taskbar replacement, tray icon, first run, cleanup; Controls power-mode gate and DPI fallback |
 | `monitor.cpp` | 680 | Monitor enumeration, work areas, DPI, display labels, DDC/CI and gamma brightness backends, WMI monitor identity |
 | `monitor.h` | 44 | Monitor/display/brightness declarations |
 | `music/brave.cpp` | 1,679 | Brave discovery and launch, pane window/process job, caption strip, geometry, focus/crash handling, clean quit, pane lifetime |
@@ -292,13 +296,15 @@ This is every file under `src/` at the time of this audit. Counts are real
 | `music/runtime.cpp` | 1,205 | Warm/cold pane start, settings persistence, playback/session maintenance, CDP operations, playlist switch queue, volume restore, memory pressure |
 | `notice-actions.cpp` | 544 | Resolves notice payload actions: URLs, files, AUMIDs, executable activation and shell fallbacks |
 | `notice-actions.h` | 26 | Captured notice action API |
+| `os.cpp` | 104 | Real kernel version via `RtlGetVersion`, test-only fake build override, Windows 10/11 gates, shortcut and shell-class lists |
+| `os.h` | 30 | `Version`, build predicates and test reset API |
 | `paint.h` | 37 | `Canvas` drawing primitives: rounded boxes, text, glyphs, strokes, hit registration, GDI+ wrappers |
 | `recorder.cpp` | 668 | Screen capture at 15 fps, system-audio loopback, Media Foundation H.264/AAC writer, MP4 trim; capture worker/audio thread |
 | `recorder.h` | 16 | Recording start/stop/check/duration/trim contract |
 | `screen.h` | 71 | Monitor rect/hit/display helpers used by drawing and tests |
-| `system.cpp` | 302 | System worker: WinRT media session/controls, battery/network/audio controls, brightness commands, volume/mute, refresh events |
+| `system.cpp` | 304 | System worker: WinRT media session/controls, battery/network/audio controls, brightness commands, volume/mute, refresh events; Windows 11-only power mode gate |
 | `system.h` | 38 | `Snapshot`, `Media`, `Controls`, commands and worker API |
-| `taskbar.cpp` | 532 | Hides/restores Explorer taskbars, crash guard process, hidden-tray drawer (UIAutomation + registry snapshots), taskbar icon invocation |
+| `taskbar.cpp` | 565 | Hides/restores Explorer taskbars, crash guard process, hidden-tray drawer (OS-specific class order, Windows 10 chevron identity, UIAutomation, Windows 11 registry snapshots/live capture with restore-on-missing-image), taskbar icon invocation |
 | `taskbar.h` | 10 | Taskbar replacement/guard/overflow contract |
 | `text.cpp` | 660 | DirectWrite/GDI+ text layout, measuring, truncation, glyph fallback, cache and shutdown |
 | `text.h` | 32 | Text run/measure/truncate APIs |
@@ -388,7 +394,7 @@ environment overrides instead (see §4.7).
 | --- | --- | --- |
 | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Edge Island` | read/write/delete | Per-user startup. Value is the quoted installed EXE path, or a packaged shell activation for the legacy package. |
 | `HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run\Edge Island` | read/write/delete | Windows' enabled/disabled switch for that Run entry. Edge Island reads the first DWORD's bit 0; disabling writes approval only after removing Run so a failed disable cannot re-enable. |
-| `HKCU\Control Panel\NotifyIconSettings` and its subkeys `ExecutablePath`, `InitialTooltip`, `IconGuid`, `IconSnapshot` | read-only | Hidden-tray drawer's icon/tool label and bitmap snapshot, matched by UIA automation id/name. |
+| `HKCU\Control Panel\NotifyIconSettings` and its subkeys `ExecutablePath`, `InitialTooltip`, `IconGuid`, `IconSnapshot` | read-only, Windows 11 only | Hidden-tray drawer's icon/tool label and bitmap snapshot, matched by UIA automation id/name. Skipped on Windows 10, which relies on UIA/live capture. |
 | `HKCU\Software\Microsoft\Windows\CurrentVersion\App Paths\brave.exe` and the HKLM equivalent | read-only | Brave discovery. |
 | `HKLM\Software\Microsoft\Windows\CurrentVersion\App Paths\brave.exe` | read-only | Same. |
 
@@ -549,6 +555,42 @@ identity is being removed) or background updater is installed.
 
 ## 6. Runtime dependencies and missing-dependency behavior
 
+### 6.1 Windows version and feature matrix
+
+The app's declared minimum is **Windows 10 2004 (build 19041), x64**. The
+minimum column below is the first Windows build that provides the API or shell
+feature, not a new app requirement. "Sim 10" means the `EDGEISLAND_FAKE_OS`
+run described in §12; it executes the decision branch on this real Windows 11
+machine, not on Windows 10 hardware.
+
+| Feature / API | Minimum build | Current handling | Tested where |
+| --- | --- | --- | --- |
+| App process and `SetProcessDpiAwarenessContext(PER_MONITOR_AWARE_V2)` | 10.0.15063 (1703); app requires 19041 | Called once before windows; a refusal falls back to `SetProcessDPIAware` and posts **Display scaling is limited**. The fallback is system-aware, not per-monitor, so mixed-DPI displays may still be imperfect. | Real Win11 26300; fallback source check. Not tested on 10. |
+| `GetDpiForWindow` / `GetDpiForMonitor` | 10.0.14393 / 6.3.9600 | Per-window scale; `GetDpiForMonitor` falls back to system DPI. | Real Win11; synthetic 150% checks in layout probe. |
+| Layered windows, `UpdateLayeredWindow`, topmost band | 6000 (Vista) / 2000-era APIs | All custom surfaces are layered `WS_EX_TOOLWINDOW`/topmost; no 11-only composition API. | Real Win11 harness and layout probe. |
+| Taskbar replacement: hide `Shell_TrayWnd` / `Shell_SecondaryTrayWnd` | 19041 (app minimum); shell classes on 10/11 | No AppBar registration. A guard process hides the stock bars and restores them on exit; the dock is always drawn at the **monitor bottom**. A Windows 10 taskbar moved to the top/side is hidden and the dock remains at the bottom by design. | Real Win11; **no real Win10 shell**. |
+| Hidden-tray overflow | 19041 (10, `NotifyIconOverflowWindow`); 22000 (11, `TopLevelWindowForOverflowXamlIsland`) | OS-specific class order; UIA buttons, then live screen capture. Windows 11 `NotifyIconSettings` snapshots are skipped on 10. Failure shows **Could not open/read the Windows tray**, never an empty grid. | Real Win11; sim 10 class order; no real Win10 UIA tree. |
+| Notification centre | 19041 (10: Win+A + `Windows.UI.Core.CoreWindow` / `ShellExperienceHost.exe`); 22000 (11: Win+N + `XamlExplorerHostIslandWindow` / `ShellHost.exe`) | OS-specific shortcut and class order; a right-edge visible region (or the English title) avoids the widgets board and localised false negatives; `ms-actioncenter:` second route; **Notification centre didn't open** if both fail. | Real Win11; sim 10 shortcut/class order; no real Win10 shell. |
+| Toast store (`wpndatabase.db` via `winsqlite3.dll`) | 19041 (inbox on supported 10/11) | Dynamic SQLite; missing library/database/schema reports **Notification database unavailable**. Read-only schema-sensitive path, not a public contract. | Real Win11; no real Win10 schema test. |
+| `UserNotificationListener` (legacy packaged path) | 10.0.14393; needs package identity | **Not used by the unpackaged build.** The old route returns `0x800B0109` without a trusted identity; the active reader is the toast store. No permission prompt is requested. | Source/README; not exercised. |
+| Toast suppression (`ToastNotifier.Hide`, `History.Remove`) | 10.0.14393 (WinRT notifications); Win11 | Post-hoc only; failure is shown as refusal in the panel. Allowed-app list is exact AUMID from the same store. | Real Win11; no real Win10. |
+| Do Not Disturb / quiet state (`SHQueryUserNotificationState`) | 7600 (Windows 7) | Read-only state label; no write or DND automation. | Real Win11. |
+| Power modes (`PowerGet/SetUserConfigured*PowerMode`) | 22000 (Windows 11; dynamic `powrprof.dll`) | Gated by build. Windows 10 shows one line **Power mode needs Windows 11**, with no dead buttons; Windows 11 keeps Battery/Balanced/Performance. | Sim 10 + real Win11; sim 11 22621/22631/26100. |
+| Brightness — internal panel (`WmiMonitorBrightness`) | 6000 (Vista) | WMI first; if unavailable, gamma; UI says **None** if nothing works. | Real Win11; no real Win10 hardware. |
+| Brightness — external DDC/CI (`GetMonitorBrightness`) | 6000 (Vista) | DDC first; gamma fallback labelled **Dim**; no redirect to another display. | Real Win11 external monitor; no real Win10 hardware. |
+| Gamma fallback (`SetDeviceGammaRamp`) | 5.0.2195 (Windows 2000) | Last resort, restored at exit; failure reports no control. | Real Win11 harness. |
+| DWM rounded corners (`DWMWA_WINDOW_CORNER_PREFERENCE`) | Windows 11 22000 | Gated. Windows 10 uses `SetWindowRgn` with the same radius; Windows 11 uses DWM. No 11-only call on 10. | Sim 10 region path; sim 11 DWM path; real Win11. |
+| Acrylic / Mica / `SetWindowCompositionAttribute` | 10240 acrylic / 22000 Mica if used | **Not used.** The island draws its own rounded, layered surfaces. | Real Win11. |
+| Start at sign-in | 7600 for HKCU Run; app requires 19041 | No Task Scheduler or StartupTask. Toggle writes/deletes the Run value; failure says **Windows blocked the sign-in setting**. | Real Win11; no real Win10. |
+| Single instance + taskbar guard | 19041 (app minimum) | Local mutex and `--taskbar-guard` child process; no service or scheduled task. | Real Win11. |
+| Brave discovery + launch | 19041 | Optional; missing shows the player's Brave state and **Get Brave** link. No WebView2/Edge/Chrome fallback. | Real Win11 with Brave; missing-Brave source path. |
+| Media Foundation (`MFStartup`, H.264/AAC) | 19041 with Media Feature Pack on N | **Hard imports**. N editions without the pack fail in the loader before `wWinMain` with the missing DLL name; install the Media Feature Pack. If the encoder fails after startup, recording reports the stage/HRESULT; trim reports **Could not trim this recording.** | Real Win11; no N edition. |
+| File dialogs (`IFileOpenDialog`) / Explorer verbs / `IApplicationDocumentLists` | 6002 (Vista) / 7600 (Windows 7) | Standard shell dialogs; recent lists are best-effort and fall back to live windows; a missing shell launch reports a one-line failure. | Real Win11; no real Win10. |
+| Windows 11 22H2 / 23H2 / 24H2 shell variants | 22621 / 22631 / 26100 | No per-release branches are needed: the XAML notification/tray classes are tried first and the Windows 10 classic classes are the fallback; the shortcut stays Win+N. All three build decisions are asserted. | Sim 22621, 22631 and 26100; real 26300. |
+| Windows 11 taskbar button layout / centred icons | 22000 | Irrelevant while replacement is on: the stock taskbar is hidden and Edge Island draws its own dock. With replacement off, Explorer owns its normal layout. No emulation of 11 taskbar buttons. | Real Win11. |
+
+### 6.2 External dependencies
+
 | Dependency | Required? | If missing |
 | --- | --- | --- |
 | Windows 10 2004+ / Windows 11, x64 | Yes | No install/start. No 32-bit or ARM64 build. |
@@ -577,7 +619,10 @@ listed in §7.
 
 | Limitation | Status |
 | --- | --- |
+| **There is no real Windows 10 machine or VM on this host.** Windows 10 branches are exercised by `EDGEISLAND_FAKE_OS=10.0.19045` on Windows 11 26300 and by the harness assertions; this is not a Windows 10 hardware/VM run. A real 10 run is still needed for the Explorer tray/UIA tree, Action Center window class, toast database and DWM compositor. | **Verification limit**, not a code choice. |
 | Hiding the stock taskbar relies on a helper. If both app and helper are killed, Explorer's bar can remain hidden until Explorer restarts/sign-out. The app restores on normal exit; the helper restores on parent exit and sweeps every second. | **Deliberate**, bounded risk; no UI can restore Explorer after a double kill. |
+| On Windows 10, a taskbar moved to the top or side is hidden, but Edge Island's dock still occupies the bottom edge. The island itself is always top-centre. Supporting 10's vertical/top taskbar positions would require a different dock layout. | **Deliberate** design limit, for Nadith. |
+| Windows 10's hidden-tray overflow is a classic `NotifyIconOverflowWindow`; if its UIA tree is unavailable, the drawer reports **Could not read the Windows tray** rather than showing an empty grid. The live-screen fallback is best-effort and may miss icons promoted out of the overflow. | **Known platform limitation**. |
 | Tray overflow depends on Explorer's UIA tree and undocumented-in-practice registry snapshots. Windows 11 builds can change it. Failure is messaged, not an empty drawer. | **Deliberate** platform dependency. |
 | Windows has no public API for the notification centre database. The reader is read-only and schema-sensitive; a future Windows build can break it. No listener permission, inline actions, backfill or guaranteed banner suppression. | **Deliberate**; docs say so. |
 | Suppression is post-hoc: a banner can flash before `ToastNotifier.Hide`, and DND/lock-screen/full-screen Windows behavior can prevent it. Allow-list matching is exact AUMID. | **Deliberate**; the panel names the reason. |
@@ -602,9 +647,9 @@ listed in §7.
 | `Page::Settings` is the gear tab's older settings page, not dead code (the earlier working note calling it unreachable was wrong). | **Documentation correction**; keep until Nadith decides. |
 | `islandTabs` still carries historical action values for slots 5–9; only the icon and the index-based click route are used. The extra metadata is harmless but misleading to a future editor. | **Technical debt**, not user-visible. |
 
-## 8. What piece 4 found and fixed
+## 8. What pieces 4 and 5 found and fixed
 
-The audit was done surface by surface. These are the changes in this pass,
+The audit was done surface by surface. These are the changes in these passes,
 with the reason each was a real defect rather than a new feature.
 
 ### Fixed defects
@@ -678,9 +723,54 @@ with the reason each was a real defect rather than a new feature.
     line. The tick now restarts that timer when the explanation expires, so the
     next notice is not cut to roughly 1.9 s.
 
+### Piece 5 OS gates and defects fixed
+
+- **Windows 10's notification centre shortcut was wrong.** `apps.cpp` always
+  sent Win+N. Windows 10 uses **Win+A** for Action Center; Win+N is Windows 11's
+  Notification Center. The shortcut is now selected from the real kernel build,
+  and the existing `ms-actioncenter:` fallback remains the second route. This
+  was a real user-visible defect on Windows 10, not just an untested path.
+- **The launcher called a Windows 11-only DWM attribute unguarded.**
+  `DWMWA_WINDOW_CORNER_PREFERENCE` begins at build 22000. Windows 10 now gets a
+  `SetWindowRgn` rounded region with the same radius; Windows 11 keeps DWM
+  rounded corners. The path is exposed as `applyWindowShape` so the harness
+  executes both branches.
+- **Windows 10 drew three dead power-mode buttons.** The power APIs are loaded
+  dynamically from `powrprof.dll`, but the Controls row still offered Battery /
+  Balanced / Performance on 10. On 10 the row now paints one line,
+  **Power mode needs Windows 11**, and creates no `Mode0`–`Mode2` hits.
+  `system.cpp` also refuses the call before touching the API.
+- **Windows 10 tray overflow and snapshots used Windows 11 assumptions.** The
+  class probe tried `TopLevelWindowForOverflowXamlIsland` first and the snapshot
+  reader always opened `NotifyIconSettings`. The class order is now
+  generation-specific (`NotifyIconOverflowWindow` first on 10) and the
+  11-only registry snapshots are skipped on 10, leaving the UIA/live-screen
+  fallback. Windows 11 still tries XAML first and uses snapshots. The Windows 10
+  chevron UIA identity (`Notification Chevron`, automation id `1502`) was added,
+  and Windows 10 no longer parks the flyout off-screen before the live-pixel
+  capture, which would have produced blank icons.
+- **The notification-centre check relied on an English title.** On Windows 11
+  the XAML host also runs the widgets board; the old code accepted it only when
+  its title contained `Notification`, so a localised 22H2/23H2 title could be
+  reported closed after the shortcut succeeded. The check now also accepts a
+  right-edge visible region (not a left-side widgets board; the host's transparent
+  margins are ignored), and the classic Windows 10 `CoreWindow` path requires
+  the same right-edge region instead of accepting any shell CoreWindow.
+- **DPI-awareness refusal was silent.** `SetProcessDpiAwarenessContext`'s result
+  is now checked; a refusal falls back to `SetProcessDPIAware` and posts
+  **Display scaling is limited** with a restart instruction. This is a
+  best-effort message, not a claim that a policy can be overridden.
+- **A single real-build gate now backs every one of these doors.** `src/os.h` /
+  `src/os.cpp` read `RtlGetVersion` and expose `isWindows11`, rounded corners,
+  power modes, tray snapshots, the notification shortcut and the two shell
+  class lists. The manifest is not trusted for any of them. `EDGEISLAND_FAKE_OS`
+  (test-only) overrides just the build decision.
+- **The docs claimed Win+N on Windows 10.** README and audit now say Win+A on
+  10 and Win+N on 11, with `ms-actioncenter:` as the fallback.
+
 ### Added harness checks
 
-Six checks were added, all with a concrete failure they catch:
+Six checks were added in piece 4, all with a concrete failure they catch:
 
 - a no-link notice is retained and its message is present (two checks);
 - a no-link banner is retained, closes and shows the same message (two checks);
@@ -689,8 +779,31 @@ Six checks were added, all with a concrete failure they catch:
 
 No check was removed, renamed or weakened. Before piece 4 the harness was
 **370 passed / 0 failed** on one display and **401** equivalent with a second
-display. After the six additions it is **376 passed / 0 failed** on one display
+display. After the six additions it was **376 passed / 0 failed** on one display
 and **407** equivalent (376 + the same 31 skipped secondary checks).
+
+Piece 5 adds **32 checks**, all against real branches or wiring:
+
+- fake-10 version, rounded-corner, power-mode and tray-snapshot gates false;
+- fake-10 Win+A shortcut and classic Action Center/tray class order;
+- fake-10 Controls paints no dead power buttons;
+- fake-10 launcher installs a real rounded window region;
+- fake-11 (22621) version, DWM corners, power modes and snapshots true;
+- fake-11 Win+N and XAML notification/tray class order;
+- fake-11 Controls paints the three power buttons and DWM corner path;
+- 23H2 build 22631 keeps the Win+N/XAML route;
+- 24H2-style 26100 remains on the Windows 11 tray path;
+- right-edge visible regions are accepted; full-width hosts, centred shell
+  windows and 1×1 placeholders rejected;
+- invalid fake value falls back to the real build;
+- after clearing the override the real kernel build is readable;
+- source wiring checks for the DWM/region call, notification shortcut, tray-class
+  order, Windows 11 snapshot gate, Windows 10 chevron identity, Controls power
+  line and DPI fallback.
+
+Final piece-5 harness: **408 passed / 0 failed** on one display; **439**
+equivalent with the same 31 skipped secondary checks. The normal run and the
+`EDGEISLAND_FAKE_OS=10.0.19045` run both report 408/0.
 
 ### Judged not worth changing, with reasons
 
@@ -828,6 +941,12 @@ These are product/design choices, not repairs; they are not implemented here.
    destination needs an Edge Island message on top of the shell's own dialog.
 7. **Accessibility.** Add labels/UIA for the custom island controls and test a
    screen reader. This is a larger pass than one night's audit.
+8. **Run the real Windows 10 build once.** The 10 branch is simulated here; a
+   real Windows 10 19041/22H2 machine is still needed to confirm the Action Center
+   window class, classic tray overflow/UIA, toast database and DWM compositor.
+9. **Windows 10 taskbar position.** Decide whether a top/side Windows 10
+   taskbar should make Edge Island move its dock or refuse replacement with a
+   message, instead of leaving the dock on the bottom edge.
 
 ## 12. Verification and what is not proven
 
@@ -837,14 +956,35 @@ These are product/design choices, not repairs; they are not implemented here.
   with the second display's 31 checks.
 - After piece 4: **376 passed / 0 failed** on one display; **407** equivalent
   (376 + 31 skipped checks).
-- Six checks added; no checks removed, renamed or weakened. The 31 secondary
+- After piece 5: **408 passed / 0 failed** on one display; **439** equivalent
+  (408 + 31 skipped checks).
+- 32 checks added; no checks removed, renamed or weakened. The 31 secondary
   checks are skipped because this machine has one display and cover the second
   island's window/top-edge and both brightness paths.
+
+### Simulated Windows 10
+
+There is no Windows 10 VM or second machine on this host. The test-only
+`EDGEISLAND_FAKE_OS` environment variable changes the build number used by every
+new OS gate; the process still runs on real Windows 11 26300. The harness was run
+both with no override and with `EDGEISLAND_FAKE_OS=10.0.19045`:
+
+- normal (real 11): **408 passed / 0 failed**;
+- fake 10: **408 passed / 0 failed**.
+
+The fake block inside the harness also selects **11.0.22621**, **11.0.22631** and
+**11.0.26100** to cover 22H2, 23H2 and 24H2-style builds. This executes the branch decisions,
+the Controls paint and the DWM/region branch; it does not reproduce a Windows 10
+Explorer, UIA tree, toast database or DWM compositor. Those remain on the
+real-Windows-10 list below.
 
 ### Layout probe (real windows, one display)
 
 Measured after the music-copy change; the probe is deterministic and does not
-need the lock screen:
+need the lock screen. It was run once normally and once with
+`EDGEISLAND_FAKE_OS=10.0.19045` set in the parent process; both runs produced
+the same geometry. The probe has no OS-version branch of its own, so this is a
+regression check, not a Windows 10 shell test.
 
 - island open: pane right **1176,0–1920,1072**;
 - island moved to x=40: pane **464,0–1744,1072**;
@@ -860,13 +1000,14 @@ need the lock screen:
 The probe set a non-default Windows volume (37), muted music, and restored it;
 it did not use or change the real endpoint through the music path:
 
-- first track after a cold row click: **4.80 s** (latest run; 4.7–5.4 s
-  across runs);
-- warm: **2.94 s** (latest; 2.9–4.4 s across runs);
-- after **Quit browser**: **4.83 s** (latest; 4.3–4.8 s across runs);
+- normal run: cold **4.94 s**, warm **3.66 s**, after **Quit browser** **4.55 s**;
+- `EDGEISLAND_FAKE_OS=10.0.19045` run (the probe itself has no OS gate): cold
+  **4.64 s**, warm **3.61 s**, after **4.66 s**;
 - one Brave root process, one hidden tool window, no taskbar/Alt+Tab entry;
-- pane private bytes **473 / 582 / 487 MB** across the three starts (latest);
-- saved volume read back **37**;
+- pane private bytes normal **427 / 511 / 532 MB**; fake-10 run **421 / 513 /
+  523 MB**;
+- saved volume read back **37** in both runs; the Windows endpoint before and
+  after was the same device with volume 1.0 and mute false;
 - caption strip hidden with the pane; Quit leaves 0 processes.
 
 ### What the locked session prevented verifying
@@ -879,10 +1020,14 @@ it did not use or change the real endpoint through the music path:
   are synthetic checks only.
 - Screen-reader/UIA behavior of the custom controls.
 - The actual appearance of the first-run banner on the installed copy.
+- **A real Windows 10 machine or VM.** None exists here. The fake-OS runs
+  execute the build decision and paint/DWM branches on Windows 11 26300; they
+  cannot prove the Windows 10 Action Center class, classic tray UIA tree, toast
+  database or DWM compositor. This is the largest remaining verification gap.
 
-Those are the only unproven items. The build, harness, layout probe and silent
-cold probe all exited 0. No claim is made here that a locked screen was clicked
-through.
+The build, harness (normal and fake 10), layout probe (normal and fake 10) and
+silent cold probe (normal and fake 10) all exited 0. No claim is made here that
+a locked screen was clicked through, or that Windows 10 hardware was used.
 
 ## 13. Where to look next
 

@@ -2,6 +2,7 @@
 #include "content.h"
 #include "paint.h"
 #include "system.h"
+#include "os.h"
 #include <shlobj.h>
 #include <dwmapi.h>
 #include <windowsx.h>
@@ -260,6 +261,21 @@ LRESULT CALLBACK procedure(HWND w,UINT msg,WPARAM wp,LPARAM lp){
     return DefWindowProcW(w,msg,wp,lp);
 }
 }
+WindowShape applyWindowShape(HWND target,int shapeWidth,int shapeHeight){
+    if(!target || shapeWidth<=0 || shapeHeight<=0)return WindowShape::None;
+    if(os::supportsRoundedCorners()){
+        DWORD corner=DWMWCP_ROUNDSMALL;
+        if(SUCCEEDED(DwmSetWindowAttribute(target,DWMWA_WINDOW_CORNER_PREFERENCE,&corner,sizeof(corner))))
+            return WindowShape::DwmCorners;
+        // A compositor/policy refusal falls through to the same region fallback
+        // rather than leaving square corners.
+    }
+    int radius=MulDiv(18,GetDpiForWindow(target),96);
+    HRGN region=CreateRoundRectRgn(0,0,shapeWidth+1,shapeHeight+1,radius,radius);
+    if(!region)return WindowShape::None;
+    if(!SetWindowRgn(target,region,TRUE)){DeleteObject(region);return WindowShape::None;}
+    return WindowShape::RoundedRegion;
+}
 void closeLauncher(){
     bool wasOpen=window && IsWindowVisible(window);
     powerMenu=false;powerSelected=-1;if(wasOpen)ShowWindow(window,SW_HIDE);
@@ -280,7 +296,6 @@ void showLauncher(HWND owner,POINT anchor,bool below,const std::vector<DockApp>&
         inputBrush=CreateSolidBrush(RGB(18,18,20));
         edit=CreateWindowExW(0,L"EDIT",L"",WS_CHILD|WS_VISIBLE|ES_AUTOHSCROLL,0,0,1,1,window,nullptr,cls.hInstance,nullptr);
         SetWindowSubclass(edit,editProc,1,0);
-        DWORD corner=DWMWCP_ROUNDSMALL;DwmSetWindowAttribute(window,DWMWA_WINDOW_CORNER_PREFERENCE,&corner,sizeof(corner));
         wchar_t username[256]{};DWORD n=ARRAYSIZE(username);GetUserNameW(username,&n);account=username;
     }
     if(font){SendMessageW(edit,WM_SETFONT,0,FALSE);DeleteObject(font);}
@@ -292,6 +307,7 @@ void showLauncher(HWND owner,POINT anchor,bool below,const std::vector<DockApp>&
     int px=int(width*scale),py=int(height*scale);
     int left=std::clamp(int(anchor.x-px/2),int(r.left),int(r.right-px));
     SetWindowPos(window,HWND_TOPMOST,left,below?anchor.y:anchor.y-py,px,py,SWP_SHOWWINDOW);
+    applyWindowShape(window,px,py);
     SetForegroundWindow(window);
     if(GetForegroundWindow()!=window){
         // A background process can be refused activation; share the foreground queue briefly to take it.

@@ -9,6 +9,7 @@
 #include <commctrl.h>
 #include <shlwapi.h>
 #include "paint.h"
+#include "os.h"
 using Microsoft::WRL::ComPtr;
 namespace {
 HANDLE guard{},stop{};
@@ -39,8 +40,13 @@ void CALLBACK onShow(HWINEVENTHOOK,DWORD,HWND w,LONG object,LONG child,DWORD,DWO
     if(object==OBJID_WINDOW && child==CHILDID_SELF) hideBar(w,0);
 }
 HWND overflow(){
-    HWND w=FindWindowW(L"TopLevelWindowForOverflowXamlIsland",nullptr);
-    return w?w:FindWindowW(L"NotifyIconOverflowWindow",nullptr);
+    // Windows 11 hosts hidden icons in a XAML island; Windows 10 uses the
+    // classic NotifyIconOverflowWindow. Try the running generation first, then
+    // the other class as a fallback for shell updates that change hosts.
+    for(const wchar_t* name:os::trayOverflowClasses()){
+        if(HWND w=FindWindowW(name,nullptr))return w;
+    }
+    return nullptr;
 }
 ComPtr<IUIAutomationElement> chevron;
 HWND opened{};
@@ -281,7 +287,12 @@ std::wstring regText(HKEY key,const wchar_t* name){
     value.resize(wcsnlen(value.c_str(),value.size()));return value;
 }
 std::vector<IconRecord> iconIndex(){
-    std::vector<IconRecord> index;HKEY base{};
+    std::vector<IconRecord> index;
+    // Do not even open the Windows 11-only registry store on Windows 10. The
+    // caller falls back to UIA/live capture; reading an absent key is not a
+    // useful version test and made the gate harder to see.
+    if(!os::supportsNotifyIconSnapshots())return index;
+    HKEY base{};
     if(RegOpenKeyExW(HKEY_CURRENT_USER,L"Control Panel\\NotifyIconSettings",0,KEY_READ,&base)!=ERROR_SUCCESS)return index;
     for(DWORD i=0;;++i){
         wchar_t name[100]{};DWORD len=100;auto result=RegEnumKeyExW(base,i,name,&len,nullptr,nullptr,nullptr,nullptr);
@@ -294,6 +305,10 @@ std::vector<IconRecord> iconIndex(){
     RegCloseKey(base);return index;
 }
 std::unique_ptr<Gdiplus::Bitmap> savedImage(const std::vector<IconRecord>& index,std::wstring& name,const std::wstring& automationId){
+    // The NotifyIconSettings snapshot store is a Windows 11 addition. On 10,
+    // keep using the live UIA rect and screen capture instead of reading a
+    // registry key that cannot exist.
+    if(!os::supportsNotifyIconSnapshots())return {};
     const IconRecord* best{};int score=0;
     for(auto& item:index){
         int n=0;
@@ -446,7 +461,10 @@ void prepareTrayOverflow(){
     ComPtr<IUIAutomation> uia;ComPtr<IUIAutomationElement> root;
     if(FAILED(CoCreateInstance(CLSID_CUIAutomation,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&uia))))return;
     struct Match {PROPERTYID property;const wchar_t* value;};
-    const Match keys[]={{UIA_AutomationIdPropertyId,L"Chevron"},{UIA_ClassNamePropertyId,L"SystemTray.ChevronIconView"},
+    const Match keys[]={{UIA_AutomationIdPropertyId,L"Chevron"},
+        {UIA_AutomationIdPropertyId,L"1502"},
+        {UIA_ClassNamePropertyId,L"SystemTray.ChevronIconView"},
+        {UIA_NamePropertyId,L"Notification Chevron"},
         {UIA_NamePropertyId,L"Show hidden icons"},{UIA_NamePropertyId,L"Show more system tray icons"}};
     for(HWND host:trayRoots(bar)){
         root.Reset();if(FAILED(uia->ElementFromHandle(host,&root)) || !root)continue;
@@ -493,12 +511,27 @@ void showTrayOverflow(HWND owner,POINT anchor,bool below){
     auto& r=mi.rcMonitor;
     if(w){
         opened=w;GetWindowRect(w,&original);
-        // Explorer lays its overflow out against the stock taskbar Edge Island has
-        // hidden, so the flyout can show misaligned rows. Park it off-screen while
-        // its buttons are read; the app's own drawer is the only panel to show.
-        SetWindowPos(w,nullptr,-32000,-32000,0,0,SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE);
+        // Windows 11 has registry snapshots, so its flyout can be parked while the
+        // UIA tree is read. Windows 10 has no snapshots and captures pixels from
+        // the live flyout, so leave it on-screen or every icon would be blank.
+        const bool snapshots=os::supportsNotifyIconSnapshots();
+        if(snapshots)
+            SetWindowPos(w,nullptr,-32000,-32000,0,0,SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE);
         bool collected=false;
         for(int n=0;n<3 && !(collected=collectTray(w));++n)Sleep(40);
+        // A snapshot can be absent for an individual icon even on Windows 11. If
+        // any button has no bitmap, put the flyout back on-screen and collect again
+        // so its live-pixel fallback runs instead of drawing initials/placeholder.
+        auto missingImage=[&]{
+            for(auto& b:buttons)if(!b.image)return true;
+            return false;
+        };
+        if(snapshots && collected && missingImage()){
+            SetWindowPos(w,nullptr,original.left,original.top,0,0,SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE);
+            Sleep(120);
+            collected=false;
+            for(int n=0;n<3 && !(collected=collectTray(w));++n)Sleep(50);
+        }
         if(!collected){
             // A shell that only exposes its tree on the monitor gets the old path.
             SetWindowPos(w,nullptr,original.left,original.top,0,0,SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE);

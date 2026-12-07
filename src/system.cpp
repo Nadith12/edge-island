@@ -4,6 +4,7 @@
 #include <mmdeviceapi.h>
 #include <endpointvolume.h>
 #include "monitor.h"
+#include "os.h"
 #include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.Media.Control.h>
 #include <winrt/Windows.Storage.Streams.h>
@@ -56,6 +57,7 @@ struct Devices {
     HMODULE powerLib{LoadLibraryExW(L"powrprof.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32)};
     ~Devices() { if (powerLib) FreeLibrary(powerLib); }
     int power(bool ac, int choice = -1) {
+        if (!os::supportsPowerModes()) return -1;
         using Get = DWORD(WINAPI*)(GUID*);
         using Set = DWORD(WINAPI*)(const GUID*);
         if (!powerLib) return -1;
