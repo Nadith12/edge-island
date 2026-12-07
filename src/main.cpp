@@ -980,8 +980,7 @@ ContextTarget contextTarget(Surface kind,int action,size_t appIndex,size_t appCo
 // Music and make the Music row open Windows settings.
 constexpr int NotificationsPage=2001, WindowsNotificationSettings=2002;
 
-// The dock's bell/clock menu is now the only place the four island commands
-// live, apart from the tray icon, which is Exit's second home.
+// The tray icon opens this same menu, which is Exit's second home.
 HMENU buildNotificationMenu(){
     HMENU m=CreatePopupMenu();
     AppendMenuW(m,MF_STRING,Options,L"Island settings");
@@ -1000,17 +999,35 @@ View* notificationMenuIsland(View& source){
     if(View* local=islandForDevice(source.device))return local;
     return island.hwnd?&island:nullptr;
 }
+// One tested mapping from every menu row to the action it performs.
+enum class NotificationCommand { None, IslandSettings, QuickControls, Music, Notices, WindowsSettings, Exit };
+NotificationCommand notificationCommand(int id){
+    if(id==Options)return NotificationCommand::IslandSettings;
+    if(id==Quick)return NotificationCommand::QuickControls;
+    if(id==Music)return NotificationCommand::Music;
+    if(id==NotificationsPage)return NotificationCommand::Notices;
+    if(id==WindowsNotificationSettings)return NotificationCommand::WindowsSettings;
+    if(id==Quit)return NotificationCommand::Exit;
+    return NotificationCommand::None;
+}
 void showNotificationMenu(View& source){
     HMENU m=buildNotificationMenu();
     POINT p{};GetCursorPos(&p);SetForegroundWindow(source.hwnd);menuOpen=true;
     int id=TrackPopupMenu(m,TPM_RETURNCMD|TPM_RIGHTBUTTON,p.x,p.y,0,source.hwnd,nullptr);
     menuOpen=false;DestroyMenu(m);
-    if(id==NotificationsPage){
-        if(View* target=notificationMenuIsland(source))invoke(*target,int(TabFirst)+int(Page::Notices),0,0);
-    }else if(id==WindowsNotificationSettings)openUri(L"ms-settings:notifications");
-    else if(id==Music){
+    switch(notificationCommand(id)){
+    case NotificationCommand::IslandSettings:invoke(source,Options,0,0);break;
+    case NotificationCommand::QuickControls:invoke(source,Quick,0,0);break;
+    case NotificationCommand::Music:
         if(View* target=notificationMenuIsland(source))invoke(*target,Music,0,0);
-    }else if(id)invoke(source,id,0,0);
+        break;
+    case NotificationCommand::Notices:
+        if(View* target=notificationMenuIsland(source))invoke(*target,int(TabFirst)+int(Page::Notices),0,0);
+        break;
+    case NotificationCommand::WindowsSettings:openUri(L"ms-settings:notifications");break;
+    case NotificationCommand::Exit:invoke(source,Quit,0,0);break;
+    case NotificationCommand::None:break;
+    }
 }
 void showToastAllowMenu(){
     auto known=instruments::toastApps();

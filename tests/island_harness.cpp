@@ -854,6 +854,13 @@ int main() {
         check(item(5, WindowsNotificationSettings, L"Windows notification settings"), "the bell menu still opens Windows notification settings");
         check(item(7, Quit, L"Exit Edge Island"), "the bell menu still exits Edge Island");
         DestroyMenu(m);
+        check(notificationCommand(Options) == NotificationCommand::IslandSettings, "the settings row dispatches Island settings");
+        check(notificationCommand(Quick) == NotificationCommand::QuickControls, "the quick row dispatches Quick controls");
+        check(notificationCommand(Music) == NotificationCommand::Music, "the music row dispatches Music");
+        check(notificationCommand(NotificationsPage) == NotificationCommand::Notices, "the notices row dispatches the Notices page");
+        check(notificationCommand(WindowsNotificationSettings) == NotificationCommand::WindowsSettings, "the settings row dispatches Windows settings");
+        check(notificationCommand(Quit) == NotificationCommand::Exit, "the last row dispatches Exit");
+        check(notificationCommand(0) == NotificationCommand::None, "an unknown menu id dispatches nothing");
     }
 
     ini.clear();
