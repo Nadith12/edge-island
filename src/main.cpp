@@ -988,6 +988,13 @@ void applyPreference(int action){
     }
     renderDocks(); renderIslands(); render(panel);
 }
+// WM_CONTEXTMENU carries screen coordinates while every other mouse message
+// carries client coordinates. Convert once so the same hit tests work for both.
+POINT contextClientPoint(HWND hwnd,LPARAM lp){
+    POINT p{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)};
+    if(p.x!=-1 || p.y!=-1)ScreenToClient(hwnd,&p);
+    return p;
+}
 // Every surface's right-click resolves here. There is deliberately no island
 // menu: an unclaimed surface returns None and the click ends there.
 enum class ContextTarget { None, AppMenu, NotificationMenu, ClearCaptureSlot };
@@ -1809,8 +1816,14 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
         v->pressed=0;v->sliderPreview=-1;pressedNoticeSerial=0;return 0;
     case WM_CONTEXTMENU:{
         if(v->kind==Surface::Island)focusIsland(*v);
-        int action=GET_X_LPARAM(lp)==-1?v->hot:v->at(x,y);
-        bool captureSlot=v->kind==Surface::Island && page==Page::Capture && v->hot>=SlotFirst && v->hot<SlotFirst+6;
+        // The keyboard menu key sends (-1,-1); a mouse right-click sends screen
+        // coordinates, so both must be normalised before v->at() is asked.
+        int action=v->hot;
+        if(GET_X_LPARAM(lp)!=-1){
+            POINT hit=contextClientPoint(hwnd,lp);
+            action=v->at(float(hit.x)/v->scale,float(hit.y)/v->scale);
+        }
+        bool captureSlot=v->kind==Surface::Island && page==Page::Capture && action>=SlotFirst && action<SlotFirst+6;
         size_t appIndex=action>=AppFirst?size_t(action-AppFirst):size_t(-1);
         switch(contextTarget(v->kind,action,appIndex,apps.size(),captureSlot)){
         case ContextTarget::AppMenu:{
@@ -1819,7 +1832,7 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
             if(!appmenu::show(hwnd,point,apps[appIndex]))menuOpen=false;
             break;}
         case ContextTarget::NotificationMenu:showNotificationMenu(*v);break;
-        case ContextTarget::ClearCaptureSlot:{auto i=v->hot-SlotFirst;slots[i].clear();saveCardValue(L"Shortcuts",std::to_wstring(i),L"");render(*v);break;}
+        case ContextTarget::ClearCaptureSlot:{auto i=action-SlotFirst;slots[i].clear();saveCardValue(L"Shortcuts",std::to_wstring(i),L"");render(*v);break;}
         case ContextTarget::None:break;
         }
         return 0;}

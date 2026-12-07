@@ -12,7 +12,7 @@ Edge Island is a Windows shell replacement that turns the taskbar into a rounded
 
 ## Install
 
-1. Download **`EdgeIsland-1.3.6-win64.zip`** from the release.
+1. Download **`EdgeIsland-1.3.7-win64.zip`** from the release.
 2. Extract **`EdgeIslandSetup.exe`** anywhere and run it.
 3. Edge Island opens on the taskbar. That is the whole install.
 
@@ -70,6 +70,7 @@ Pin and unpin are absent for the same reason. Windows 11 no longer honours the s
 - **Left-click** the dock's bell, or the clock: Windows' own notification centre. Edge Island sends the documented **Win+N** shortcut, waits for the shell's flyout to own the foreground, and falls back to `ms-actioncenter:` if the key was refused. If the centre is already open, the same click closes it. If both routes are refused, Edge Island posts a notice saying so rather than pretending it opened.
 - **Right-click** the bell or the clock: one small menu holding **Island settings**, **Quick controls**, **Music**, **Edge Island notifications**, **Windows notification settings** and **Exit Edge Island**.
 - **Right-click the tray icon** opens the same menu, which is Exit's second home.
+- **Hit-testing** uses the point Windows reports with the right-click — `WM_CONTEXTMENU`'s screen coordinates, converted to the dock's client space — so a real click resolves to the button the pointer is over. Version 1.3.6 compared those screen coordinates against client-space rectangles, which made every real right-click resolve to nothing; 1.3.7 converts the point first, and the harness checks the conversion.
 - **Shift-click** the bell: Edge Island's own Notices page.
 - **The island and the dock surface have no context menu.** Right-clicking the island, its bars, or an empty part of the dock now raises nothing at all. Right-click an app icon for that app's menu, or the bell/clock for the menu above. Nothing from the old island menu was dropped; the four commands moved there.
 - The **bell tab inside the island** still opens Edge Island's Notices page, and clicking a notification banner still opens that notification. The click-to-open behaviour that the Notices card relies on is unchanged.
@@ -113,11 +114,11 @@ The allow list stores exact AUMIDs under `[Notifications]` in `settings.ini`; it
 
 | File | Contents |
 | --- | --- |
-| `EdgeIsland-1.3.6-win64.zip` | **`EdgeIslandSetup.exe`** only. This is the complete per-user installer. |
-| `EdgeIsland-1.3.6-source.zip` | Source, tests, package assets, build scripts and this README. |
+| `EdgeIsland-1.3.7-win64.zip` | **`EdgeIslandSetup.exe`** only. This is the complete per-user installer. |
+| `EdgeIsland-1.3.7-source.zip` | Source, tests, package assets, build scripts and this README. |
 | `SHA256SUMS.txt` | SHA-256 of both release archives. |
 
-The app reports its version in **Island settings** (next to the title) and in the tray icon tooltip: **Edge Island 1.3.6**. Setup reports **1.3.6** in its file properties.
+The app reports its version in **Island settings** (next to the title) and in the tray icon tooltip: **Edge Island 1.3.7**. Setup reports **1.3.7** in its file properties.
 
 ## Build from source
 
@@ -156,14 +157,14 @@ The source archive includes `tests/`, including the harness. The full MSIX packa
 
 ### Tests
 
-The harness includes the production `main.cpp`, so its settings, layout and menu-placement checks run against the real code. It reports **292 checks**. Measured on this machine, the 1.3.4 tree's harness reports **252**; the 1.3.5 and 1.3.6 work adds **40** checks: menu placement at all four work-area edges and the height budget, eleven keyboard mappings and hook pass-through cases, ten right-click routing cases that prove the island menu is unreachable, the bell menu's six commands across eight rows, and seven command-mapping cases for those rows. The **221** figure in the 1.3.4 notes did not match the harness that was actually shipped: that tests folder already contained 31 more assertions than the note claimed, and none were removed. The count below is measured, not asserted.
+The harness includes the production `main.cpp`, so its settings, layout and menu-placement checks run against the real code. It reports **297 checks**. Measured on this machine, the 1.3.4 tree's harness reports **252**; the 1.3.5–1.3.7 work adds **45** checks: menu placement at all four work-area edges and the height budget, eleven keyboard mappings and hook pass-through cases, ten right-click routing cases that prove the island menu is unreachable, the bell menu's six commands across eight rows, seven command-mapping cases for those rows, and five cases for the screen-to-client conversion of a real context-menu point. The **221** figure in the 1.3.4 notes did not match the harness that was actually shipped: that tests folder already contained 31 more assertions than the note claimed, and none were removed. The count below is measured, not asserted.
 
 ```bat
 tests\build_harness.cmd
 work\island_harness8.exe
 ```
 
-It reports **292 checks passed, 0 failed** on this machine. The harness covers:
+It reports **297 checks passed, 0 failed** on this machine. The harness covers:
 
 - notification delivery while suppression is active (payload retention),
 - per-app allow-list decisions and exact AUMID matching,

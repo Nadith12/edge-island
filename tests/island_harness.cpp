@@ -840,6 +840,24 @@ int main() {
         check(contextTarget(K::Island, NoAction, None, 4, false) == ContextTarget::None, "the island surface raises no island menu");
         check(contextTarget(K::Island, SlotFirst, None, 4, true) == ContextTarget::ClearCaptureSlot, "an island capture slot still clears on right-click");
         check(contextTarget(K::Island, Bell, None, 4, false) == ContextTarget::None, "no island hit area reaches the notification menu");
+        {
+            WNDCLASSW probeClass{};
+            probeClass.lpfnWndProc = DefWindowProcW;
+            probeClass.hInstance = instance;
+            probeClass.lpszClassName = L"EdgeIsland.ContextProbe";
+            RegisterClassW(&probeClass);
+            HWND probeWindow = CreateWindowExW(0, L"EdgeIsland.ContextProbe", L"", WS_POPUP, 300, 200, 400, 100, nullptr, nullptr, instance, nullptr);
+            check(probeWindow != nullptr, "created a window for the context-menu point test");
+            View probeView(Surface::Dock);
+            probeView.hit(Bell, 500, 0, 60, 40);
+            POINT mapped = contextClientPoint(probeWindow, MAKELPARAM(820, 220));
+            check(mapped.x == 520 && mapped.y == 20, "WM_CONTEXTMENU screen point is converted to client space");
+            check(probeView.at(float(mapped.x), float(mapped.y)) == Bell, "the converted context point finds the bell");
+            check(probeView.at(820, 220) == Action::None, "the raw screen point would have missed the bell");
+            POINT keyboard = contextClientPoint(probeWindow, MAKELPARAM(-1, -1));
+            check(keyboard.x == -1 && keyboard.y == -1, "the keyboard menu sentinel is not converted");
+            if (probeWindow) DestroyWindow(probeWindow);
+        }
 
         HMENU m = buildNotificationMenu();
         wchar_t text[80]{};
