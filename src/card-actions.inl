@@ -11,7 +11,18 @@ void pulseCard(){
         renderIslands();
     }
     const bool hadFeedback=!feedback.empty();
-    if(GetTickCount64()>=messageUntil){feedback.clear();bannerFeedback=false;}
+    if(GetTickCount64()>=messageUntil){
+        feedback.clear();
+        // closeBanner started the next notice's timer before this explanation
+        // was visible. Give that notice its full dwell after the line expires.
+        if(bannerFeedback){
+            bannerFeedback=false;
+            if(bannerShowing && !bannerQueue.empty()){
+                KillTimer(island.hwnd,BannerTimeout);
+                SetTimer(island.hwnd,BannerTimeout,4500,nullptr);
+            }
+        }
+    }
     // The floating panels draw the same transient line. Repaint while a message
     // is live and once more when it expires; do not repaint a dead panel forever.
     if(panel.visible && (hadFeedback || GetTickCount64()<messageUntil))render(panel);

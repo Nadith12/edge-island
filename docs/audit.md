@@ -40,7 +40,8 @@ The main surfaces, in plain words:
 | **Dock / taskbar** | Always visible at the bottom when **Replace Windows taskbar** is on | Running apps and Start, pinned/recent app icons, a now-playing cover and transport, quick controls, clock, notification bell, hidden-tray drawer, desktop-peek strip |
 | **Island** | Pointer at top centre (800 ms) or click the quiet top strip; stays open while used | Ten icon tabs: system now-playing, the YouTube Music player, Edge Island notices, the shelf, clipboard clips, system widgets, quick controls, capture, camera/audio test, and a settings page |
 | **Notice banner** | Any content notice, or a new Windows notification while the app runs | One queued 4.5 s banner per island; body opens the notice, dots open the Notices page, dismissal is not deletion |
-| **Island settings / Quick controls panel** | Gear tab, bell or clock right-click, tray icon, dock quick controls | Floating panel: seven persisted switches, brightness for that display, screenshot/video folders, allowed notification apps, Windows taskbar settings, status line |
+| **Island settings page** | Gear tab | Older in-island card: seven switches, screenshot/video folder pickers, notification access |
+| **Island settings / Quick controls panel** | Bell or clock right-click, tray icon, dock quick controls | Floating panel: seven persisted switches, brightness for that display, screenshot/video folders, allowed notification apps, Windows taskbar settings, status line |
 | **App right-click menu** | Right-click an app icon in the dock | The app's recent Windows destinations, open windows, graceful **Close window** / **Close all windows** |
 | **Bell / clock menu** | Right-click the dock bell or clock, or left/right-click the tray icon | Island settings, Quick controls, Music, Edge Island notices, Windows notification settings, Exit |
 | **Windows notification centre route** | Left-click the dock bell or clock | Sends Win+N, falls back to `ms-actioncenter:`; a failure posts a notice instead of doing nothing |
@@ -49,7 +50,9 @@ The main surfaces, in plain words:
 | **Tray icon** | Notification area | Same small menu as the bell/clock right-click; the app's own icon, not a generic one |
 | **Start / app launcher** | Island Start tab or dock Start | Full-screen-style app grid with search and power/account commands |
 | **Clipboard shelf and clips** | Island shelf and clips tabs | Files dragged or copied for the session; copy back to a folder; session only |
-| **Capture** | Island capture tab or its dock entry | Full-screen screenshot, Snipping Tool region capture, screen recording with system audio, trim |
+| **Capture** | Island capture tab or its dock entry | Full-screen screenshot, Snipping Tool region capture, screen recording with system audio |
+| **Screenshot editor** | Automatically after a full-screen capture | Full-screen image with crop handles, pen/arrow/box tools, undo/clear/full, four colours, **Copy**, **Save** and **Cancel**; status line for copy/save failure |
+| **Trim recording dialog** | Last-clip/trim action on the Clips page | A centred 620×300 window with start/end range and a **Trim** action; failure stays in the window status line |
 | **Widgets / Calls** | Island tabs | CPU/GPU/battery/network/weather and a camera/microphone/speaker test |
 
 The important negative: **the Windows taskbar is still the real shell**. Edge
@@ -132,6 +135,12 @@ message rather than a silent click.
 
 ### Island settings and Quick controls panel
 
+The **gear tab** opens `Page::Settings`, the older in-island card: seven
+switches, screenshot/video folder pickers, and a notification-access button.
+It is not the floating panel. The bell/clock **Island settings** row, the tray
+menu and the dock quick-controls button open the larger floating panel
+described below. This is a real duplicate surface, listed for Nadith in §11.
+
 The floating panel is a separate layered window. It is owned by the display's
 island for placement, but is a top-level tool window. It has:
 
@@ -180,6 +189,25 @@ tray icon opens the same menu.
 
 The Windows notification settings row opens `ms-settings:notifications`. The
 bell menu row mapping is covered by the harness.
+
+### Screenshot editor
+
+A full-screen capture opens `editor::openShot` on a full-screen tool window,
+not a file dialog. The captured display is shown with a draggable crop and eight
+handles; the toolbar has **Crop**, **Pen**, **Arrow**, **Box**, **Undo**,
+**Clear**, **Full**, four colour swatches, and **Copy**, **Save**, **Cancel**.
+Escape cancels. Copy reports success or **Could not copy to the clipboard**;
+Save writes a PNG to the chosen screenshot folder and reports success or
+**Could not save the screenshot**. The editor is one-way: it does not reopen a
+saved image.
+
+### Trim recording dialog
+
+The Clips page can open `trim::open` on the current recording. The 620×300
+tool window is centred on the primary display, shows the clip range and start/
+end trimming, and runs the Media Foundation trim on one worker. Success posts a
+notice with the new filename; failure stays visible as **Could not trim this
+recording.** and leaves the source file alone.
 
 ### Music page
 
@@ -233,7 +261,7 @@ attempted, deliberately.
 ## 3. File map
 
 This is every file under `src/` at the time of this audit. Counts are real
-`wc -l` counts, not estimates. Total: **42 files, 15,356 lines**.
+`wc -l` counts, not estimates. Total: **42 files, 15,367 lines**.
 
 | File | Lines | Owns / draws / talks to |
 | --- | ---: | --- |
@@ -241,13 +269,13 @@ This is every file under `src/` at the time of this audit. Counts are real
 | `appmenu.h` | 23 | Menu open/close/activate surface used by `main.cpp` |
 | `apps.cpp` | 246 | Enumerates Start/apps and running windows, resolves icons, sorts dock apps, opens/activates them, emits Win-key chords |
 | `apps.h` | 22 | `DockApp` and app enumeration/open declarations |
-| `card-actions.inl` | 234 | Island page hit actions: notices, shelf, clips, widgets, controls, capture, calls, settings, feedback timer; the page-level action switch |
+| `card-actions.inl` | 245 | Island page hit actions: notices, shelf, clips, widgets, controls, capture, calls, settings, feedback timer; the page-level action switch |
 | `cards.inl` | 723 | Island page drawing and layout, settings rows, page selection, page height, feedback, clipboard/call/player card bodies |
 | `content.cpp` | 435 | Clipboard history and files, shelf model/copy, drag-and-drop target, notices, screenshot/video path policy, file picking |
 | `content.h` | 50 | `Path`, `Notice`, clipboard/shelf/content APIs |
 | `docklayout.h` | 106 | Dock geometry constants and pure layout/hit math used by drawing and tests |
-| `editor.cpp` | 443 | Small in-place text editor window (city/name entry), caret, IME/key handling |
-| `editor.h` | 8 | Editor open/commit/cancel contract |
+| `editor.cpp` | 443 | Full-screen screenshot annotation editor: crop handles, pen/arrow/box, undo/clear/full, colours, copy/save/cancel |
+| `editor.h` | 8 | `editor::openShot` / `editor::close` contract |
 | `instruments.cpp` | 226 | WMI temperature, battery/network/weather sampling, audio device enumeration/test tone, camera snapshot, toast app index |
 | `instruments.h` | 26 | `Stats`, `Calls`, notice/toast and sensor APIs |
 | `launcher.cpp` | 310 | Start/app launcher window, search, icon grid, power/account menu, app activation |
@@ -276,8 +304,8 @@ This is every file under `src/` at the time of this audit. Counts are real
 | `text.h` | 32 | Text run/measure/truncate APIs |
 | `toasts.cpp` | 456 | Read-only toast database via `winsqlite3`, XML payload parsing, app labels, WinRT hide/history removal, suppression state |
 | `toasts.h` | 33 | Toast poller start/stop, apps, state and pending events |
-| `trim.cpp` | 194 | One-worker asynchronous video trim job and completion message |
-| `trim.h` | 7 | Trim request API |
+| `trim.cpp` | 194 | Centred trim-recording window, range handles, one-worker Media Foundation trim job and completion/failure status |
+| `trim.h` | 7 | `trim::open` / `close` / `shutdown` contract |
 | `version.h` | 4 | `EDGE_ISLAND_VERSION` string (`1.4.0`) |
 
 `src/cards.inl` and `src/card-actions.inl` are included by `main.cpp` and compile
@@ -533,7 +561,7 @@ identity is being removed) or background updater is installed.
 | Windows UI Automation / Explorer tray | Optional for hidden tray | Drawer says **Could not read/open the Windows tray**; no icon grid. Main app works. |
 | WMI / PDH / DXVA2 | Optional | Sensors show unavailable/gaps; CPU/GPU temperature can report no provider. |
 | Media Foundation media session (WinRT) | Optional | Dock now-playing/transport has no active session; transport feedback says unavailable. |
-| Default browser / URL association | Needed for external links | Shell may do nothing; player's **Get Brave** reports a failed launch. Settings subpages can still fail silently (see limitations). |
+| Default browser / URL association | Needed for external links | Shell may do nothing; player's **Get Brave** reports a failed launch. Taskbar/notification/privacy Settings pages, launcher rows and app starts report a one-line failure; the app menu's last shell fallback leaves the error to Explorer's own dialog. |
 | Snipping Tool (`ms-screenclip:`) | Optional | Region capture reports **Windows Snipping Tool could not open**; full-screen capture still uses the app's own path. |
 | Camera / microphone / notification permission | Optional | Calls page says unavailable; notices may show access off. No crash. |
 | Default audio output | Optional for recording | Recording continues without sound; the result is reported and the partial file is handled. |
@@ -627,7 +655,8 @@ with the reason each was a real defect rather than a new feature.
     message. It now closes the banner, opens the owner island (so the line is
     visible even from a closed-island banner), shows **This notice has nothing
     to open** / **Could not open this notice**, and keeps the notice in the
-    list. A queued banner waits until the line expires.
+    list. A queued banner waits until the line expires, then gets its full
+    4.5 s dwell (the old queue timer had already been running underneath).
 15. **A dock on a display without an island had a dead play button.** With no
     media and a secondary dock, `Toggle` did nothing. It now opens the primary
     player page through `openPlayerPage`, the same route as the bell menu. A
@@ -644,6 +673,10 @@ with the reason each was a real defect rather than a new feature.
     **Settings could not be saved** when the ini path or write fails. The music
     volume path reports **Player volume could not be saved**; the remaining
     music geometry/shuffle writes are listed in §7.
+19. **A queued notice after a banner explanation was shown too briefly.**
+    `closeBanner` had already started its 4.5 s timer under the 2.6 s feedback
+    line. The tick now restarts that timer when the explanation expires, so the
+    next notice is not cut to roughly 1.9 s.
 
 ### Added harness checks
 
@@ -827,12 +860,12 @@ need the lock screen:
 The probe set a non-default Windows volume (37), muted music, and restored it;
 it did not use or change the real endpoint through the music path:
 
-- first track after a cold row click: **4.75 s** (latest run; 4.7–5.4 s
+- first track after a cold row click: **4.80 s** (latest run; 4.7–5.4 s
   across runs);
-- warm: **3.05 s** (latest; 2.9–4.4 s earlier);
-- after **Quit browser**: **4.55 s** (latest; 4.3–4.8 s earlier);
+- warm: **2.94 s** (latest; 2.9–4.4 s across runs);
+- after **Quit browser**: **4.83 s** (latest; 4.3–4.8 s across runs);
 - one Brave root process, one hidden tool window, no taskbar/Alt+Tab entry;
-- pane private bytes **426 / 545 / 532 MB** across the three starts (latest);
+- pane private bytes **473 / 582 / 487 MB** across the three starts (latest);
 - saved volume read back **37**;
 - caption strip hidden with the pane; Quit leaves 0 processes.
 
