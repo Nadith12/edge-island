@@ -65,6 +65,10 @@ hidden against 7.8% with hardware rendering. If that ever needs fixing, the
 right move is to decode the audio-only stream (see stage 3, item 1) rather than
 to give the memory back.
 
+Stage 3 (see `music-stage-3.md`) did the dock wiring, recorded that the pane
+remembers its geometry, and settled DRM: this Brave has no Widevine CDM, so
+protected video cannot play in the pane at all (ClearKey EME works).
+
 Everything below was the original stage 2 list and is still worth doing:
 
 ## Stage 2b — make it feel finished with a real account
@@ -76,11 +80,11 @@ Everything below was the original stage 2 list and is still worth doing:
 2. Playlist covers and counts; a search field over the merged list.
 3. Queue: show the pane's current queue (`navigator.mediaSession` has no queue,
    but YT Music's player exposes one) — read-only in stage 2, editable in stage 3.
-4. Dock integration: one hook in the taskbar app so the island's Music tile opens
-   this panel instead of the current built-in music card. This needs a small edit
-   in `src\main.cpp` (the `Music` hit) — coordinate with whoever owns `main.cpp`,
-   do not do it from inside `src\music`.
-5. Remember pane geometry and hide-on-start preference in `music.ini`.
+4. ~~Dock integration~~ **done in stage 3**: `openMusicPanel()` in
+   `src\main.cpp` (bell/clock Music row at line 1046, island cover tile at 1104).
+   The island's own Music page stays reachable from its Music tab.
+5. ~~Remember pane geometry~~ **done in stage 3** (`PaneLeft/Top/Right/Bottom`);
+   `StartHidden=1` hides the panel at launch.
 6. Measure and decide the window default from the stage-1 table (757 MB at
    1024×720 vs 827 MB at 1280×900) with Nadith's actual listening habits.
 

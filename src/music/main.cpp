@@ -436,6 +436,12 @@ int runBench(bool mute) {
 
     auto& pane = music::runtime::pane();
     auto& session = music::runtime::session();
+    auto logRect = [&](const wchar_t* tag) {
+        RECT rect{};
+        if (HWND window = pane.window()) GetWindowRect(window, &rect);
+        log(L"%ls=%ld,%ld,%ld,%ld", tag, rect.left, rect.top, rect.right, rect.bottom);
+    };
+    logRect(L"pane.start_rect");
 
     auto snapshot = [&](const wchar_t* tag) {
         unsigned long long total = pane.privateBytes();
@@ -575,6 +581,14 @@ int runBench(bool mute) {
     Sleep(6000);
     snapshot(L"shown");
 
+    // 6b. Move the pane somewhere unmistakable, so the next run's start_rect
+    // proves the geometry was remembered rather than re-defaulted.
+    if (HWND window = pane.window()) {
+        SetWindowPos(window, nullptr, 200, 150, 1000, 750, SWP_NOZORDER | SWP_NOACTIVATE);
+        Sleep(1200);
+        logRect(L"pane.moved_rect");
+    }
+
     // 7. Close.
     auto closeStart = GetTickCount64();
     std::wstring how;
@@ -674,7 +688,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     music::library::load();
 
     if (!music::panel::create(instance, mute)) return 1;
-    music::panel::show(settings.panelShown);
+    // StartHidden keeps the panel in the tray at launch; a Music click still
+    // brings it back, because that path shows the window rather than the setting.
+    music::panel::show(settings.panelShown && !settings.startHidden);
 
     if (settings.paneVisible && music::runtime::install().found()) {
         // Start the pane without blocking the message loop.

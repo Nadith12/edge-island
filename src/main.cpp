@@ -149,6 +149,31 @@ void openStartMenu(View& source);
 void invoke(View& v,int action,float x,float y);
 
 void openUri(const wchar_t* path){ ShellExecuteW(nullptr,L"open",path,nullptr,nullptr,SW_SHOWNORMAL); }
+// Edge Island's Music entry points (the bell/clock menu's Music row and the
+// island's cover tile) open the separate music panel. The panel is its own
+// executable with its own single-instance guard, so this only has to find it or
+// start it: two quick clicks cannot make two copies, and a click while the panel
+// is already up just brings it forward instead of fighting it.
+void openMusicPanel(){
+    if(HWND musicPanel=FindWindowW(L"EdgeIslandMusicPanel",nullptr)){
+        if(!IsWindowVisible(musicPanel))ShowWindowAsync(musicPanel,SW_SHOW);
+        PostMessageW(musicPanel,WM_APP+9,0,0);
+        SetForegroundWindow(musicPanel);
+        return;
+    }
+    wchar_t module[MAX_PATH]{};GetModuleFileNameW(nullptr,module,MAX_PATH);
+    std::wstring folder=module;size_t at=folder.find_last_of(L'\\');
+    if(at!=std::wstring::npos)folder.resize(at);
+    wchar_t local[MAX_PATH]{};std::wstring installed;
+    if(SHGetFolderPathW(nullptr,CSIDL_LOCAL_APPDATA,nullptr,0,local)==S_OK)
+        installed=std::wstring(local)+L"\\Programs\\Edge Island Music\\EdgeIslandMusic.exe";
+    const std::array<std::wstring,2> paths{installed,folder+L"\\EdgeIslandMusic.exe"};
+    for(const auto& path:paths){
+        if(path.empty()||GetFileAttributesW(path.c_str())==INVALID_FILE_ATTRIBUTES)continue;
+        ShellExecuteW(nullptr,L"open",path.c_str(),nullptr,folder.c_str(),SW_SHOWNORMAL);
+        return;
+    }
+}
 std::wstring percent(int v){ return v<0 ? L"—" : std::to_wstring(v)+L"%"; }
 std::wstring timeText(bool date=false){
     SYSTEMTIME now{}; GetLocalTime(&now); wchar_t buffer[80]{};
@@ -1018,9 +1043,7 @@ void showNotificationMenu(View& source){
     switch(notificationCommand(id)){
     case NotificationCommand::IslandSettings:invoke(source,Options,0,0);break;
     case NotificationCommand::QuickControls:invoke(source,Quick,0,0);break;
-    case NotificationCommand::Music:
-        if(View* target=notificationMenuIsland(source))invoke(*target,Music,0,0);
-        break;
+    case NotificationCommand::Music:openMusicPanel();break;
     case NotificationCommand::Notices:
         if(View* target=notificationMenuIsland(source))invoke(*target,int(TabFirst)+int(Page::Notices),0,0);
         break;
@@ -1076,7 +1099,9 @@ void invoke(View& v,int action,float x,float y){
     case Start:
         if(v.kind==Surface::Dock){openStartMenu(v);break;}
         dismiss();closeTrayOverflow();showLauncher(dock.hwnd,anchor,fromTop,apps);break;
-    case Music:if(page==Page::Music && v.goal==1)animate(v,0);else selectPage(Page::Music);break;
+    // The cover tile opens the panel now; the island's own music page is still
+    // reachable from its Music tab, which goes through the TabFirst branch above.
+    case Music:openMusicPanel();break;
     case ControlsTab:
         if(v.kind==Surface::Island)focusIsland(v);
         selectPage(Page::Controls);break;

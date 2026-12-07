@@ -79,6 +79,8 @@ bool ensurePane(bool mute, std::wstring& error, bool show) {
     options.url = L"https://music.youtube.com/";
     options.debugPort = port;
     options.mute = mute;
+    options.hasRestore = currentSettings.hasPaneRect;
+    options.restoreRect = currentSettings.paneRect;
     options.gpuAccel = currentSettings.gpuAccel;
     std::vector<wchar_t> gpu(8);
     DWORD gpuLength = GetEnvironmentVariableW(L"EDGEISLAND_MUSIC_GPU", gpu.data(), DWORD(gpu.size()));
@@ -110,6 +112,8 @@ bool ensurePane(bool mute, std::wstring& error, bool show) {
 }
 
 void stopPane(std::wstring* how) {
+    // Pane::shutdown writes the geometry itself, because the panel's Close and
+    // the measurement runs close the pane without coming through here.
     currentSession.close();
     currentPane.shutdown(how);
     started = false;

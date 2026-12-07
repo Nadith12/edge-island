@@ -243,6 +243,18 @@ Settings loadSettings() {
     value.paneVisible = GetPrivateProfileIntW(L"Music", L"PaneVisible", 1, ini.c_str()) != 0;
     value.panelShown = GetPrivateProfileIntW(L"Music", L"PanelShown", 1, ini.c_str()) != 0;
     value.gpuAccel = GetPrivateProfileIntW(L"Music", L"GpuAccel", 0, ini.c_str()) != 0;
+    value.startHidden = GetPrivateProfileIntW(L"Music", L"StartHidden", 0, ini.c_str()) != 0;
+    value.paneRect.left = GetPrivateProfileIntW(L"Music", L"PaneLeft", 0, ini.c_str());
+    value.paneRect.top = GetPrivateProfileIntW(L"Music", L"PaneTop", 0, ini.c_str());
+    value.paneRect.right = GetPrivateProfileIntW(L"Music", L"PaneRight", 0, ini.c_str());
+    value.paneRect.bottom = GetPrivateProfileIntW(L"Music", L"PaneBottom", 0, ini.c_str());
+    // A rect that does not overlap any display is a monitor change, not a place
+    // to open a window: ignore it rather than putting the pane off-screen.
+    if (value.paneRect.right - value.paneRect.left >= 640 && value.paneRect.bottom - value.paneRect.top >= 480) {
+        RECT overlap{};
+        RECT virtualScreen{-32768, -32768, 32768, 32768};
+        if (IntersectRect(&overlap, &value.paneRect, &virtualScreen)) value.hasPaneRect = true;
+    }
     if (value.profileDir.empty()) value.profileDir = defaultProfileDir();
     return value;
 }
@@ -256,6 +268,18 @@ void saveSettings(const Settings& value) {
     WritePrivateProfileStringW(L"Music", L"PaneVisible", value.paneVisible ? L"1" : L"0", ini.c_str());
     WritePrivateProfileStringW(L"Music", L"PanelShown", value.panelShown ? L"1" : L"0", ini.c_str());
     WritePrivateProfileStringW(L"Music", L"GpuAccel", value.gpuAccel ? L"1" : L"0", ini.c_str());
+    WritePrivateProfileStringW(L"Music", L"StartHidden", value.startHidden ? L"1" : L"0", ini.c_str());
+    if (value.hasPaneRect) {
+        auto write = [&](const wchar_t* key, long number) {
+            wchar_t text[16]{};
+            _itow_s(number, text, 10);
+            WritePrivateProfileStringW(L"Music", key, text, ini.c_str());
+        };
+        write(L"PaneLeft", value.paneRect.left);
+        write(L"PaneTop", value.paneRect.top);
+        write(L"PaneRight", value.paneRect.right);
+        write(L"PaneBottom", value.paneRect.bottom);
+    }
 }
 
 FilterStatus filterStatus(const std::wstring& profileDir) {
@@ -342,7 +366,6 @@ bool Pane::start(const PaneOptions& options) {
     std::wstring command = L"\"" + exe_ + L"\" --app=\"" + url_ + L"\" --user-data-dir=\"" + profile_ + L"\"" +
                            L" --profile-directory=Default --no-first-run --no-default-browser-check" +
                            L" --disable-session-crashed-bubble --hide-crash-restore-bubble --force-dark-mode" +
-                           L" --window-size=" + options.windowSize +
                            // Measured in stage 2: the GPU process was the single
                            // largest part of the pane (231-473 MB against 21-23 MB
                            // without it) and it kept its buffers while the pane was
@@ -356,6 +379,15 @@ bool Pane::start(const PaneOptions& options) {
         const std::wstring disabled = L" --disable-gpu";
         auto at = command.find(disabled);
         if (at != std::wstring::npos) command.erase(at, disabled.size());
+    }
+    if (options.hasRestore) {
+        // Put the pane back where it was last closed: same screen, same size.
+        command += L" --window-position=" + std::to_wstring(options.restoreRect.left) + L"," +
+                   std::to_wstring(options.restoreRect.top) + L" --window-size=" +
+                   std::to_wstring(options.restoreRect.right - options.restoreRect.left) + L"," +
+                   std::to_wstring(options.restoreRect.bottom - options.restoreRect.top);
+    } else {
+        command += L" --window-size=" + options.windowSize;
     }
     if (port_ > 0) command += L" --remote-debugging-port=" + std::to_wstring(port_);
     // Verification runs only: the flag silences output without telling the page
@@ -647,6 +679,17 @@ void Pane::shutdown(std::wstring* how) {
     if (process_) {
         HWND window = ensureWindow() ? hwnd_ : nullptr;
         if (window) {
+            // Remember where it was, so the next start reopens on the same
+            // screen at the same size. Done here rather than in the caller so
+            // every close path (tray Quit, the panel's Close button, a script)
+            // remembers it.
+            RECT rect{};
+            if (GetWindowRect(window, &rect) && rect.right > rect.left + 640 && rect.bottom > rect.top + 480) {
+                Settings saved = loadSettings();
+                saved.paneRect = rect;
+                saved.hasPaneRect = true;
+                saveSettings(saved);
+            }
             // Hide first so the pane cannot flash a white frame on its way out.
             ShowWindow(window, SW_HIDE);
             PostMessageW(window, WM_CLOSE, 0, 0);
