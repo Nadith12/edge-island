@@ -472,6 +472,7 @@ bool show(HWND owner, POINT anchor, const DockApp& app) {
     close();
     ensureClass();
     ownerWindow = owner;
+    icon = app.icon;
     buildModel(app);
     layout();
     scale = std::max(.75f, float(GetDpiForWindow(owner)) / 96.f);
