@@ -146,7 +146,8 @@ View* islandAtPoint(POINT pt);
 View* islandForDevice(const std::wstring& device);
 void closeStartMenu();
 void openStartMenu(View& source);
-void menu(HWND owner,View& source);
+void invoke(View& v,int action,float x,float y);
+
 void openUri(const wchar_t* path){ ShellExecuteW(nullptr,L"open",path,nullptr,nullptr,SW_SHOWNORMAL); }
 std::wstring percent(int v){ return v<0 ? L"—" : std::to_wstring(v)+L"%"; }
 std::wstring timeText(bool date=false){
@@ -962,15 +963,41 @@ void applyPreference(int action){
     }
     renderDocks(); renderIslands(); render(panel);
 }
-void showNotificationMenu(){
+// Every surface's right-click resolves here. There is deliberately no island
+// menu: an unclaimed surface returns None and the click ends there.
+enum class ContextTarget { None, AppMenu, NotificationMenu, ClearCaptureSlot };
+ContextTarget contextTarget(Surface kind,int action,size_t appIndex,size_t appCount,bool captureSlot){
+    if(kind==Surface::Dock){
+        if(action>=AppFirst && appIndex<appCount)return ContextTarget::AppMenu;
+        if(action==Bell || action==Clock)return ContextTarget::NotificationMenu;
+        return ContextTarget::None;
+    }
+    if(kind==Surface::Island && captureSlot)return ContextTarget::ClearCaptureSlot;
+    return ContextTarget::None;
+}
+
+// The dock's bell/clock menu is now the only place the four island commands
+// live, apart from the tray icon, which is Exit's second home.
+HMENU buildNotificationMenu(){
     HMENU m=CreatePopupMenu();
+    AppendMenuW(m,MF_STRING,Options,L"Island settings");
+    AppendMenuW(m,MF_STRING,Quick,L"Quick controls");
+    AppendMenuW(m,MF_STRING,Music,L"Music");
+    AppendMenuW(m,MF_SEPARATOR,0,nullptr);
     AppendMenuW(m,MF_STRING,1,L"Edge Island notifications");
     AppendMenuW(m,MF_STRING,2,L"Windows notification settings");
+    AppendMenuW(m,MF_SEPARATOR,0,nullptr);
+    AppendMenuW(m,MF_STRING,Quit,L"Exit Edge Island");
+    return m;
+}
+void showNotificationMenu(){
+    HMENU m=buildNotificationMenu();
     POINT p{};GetCursorPos(&p);SetForegroundWindow(dock.hwnd);menuOpen=true;
     int id=TrackPopupMenu(m,TPM_RETURNCMD|TPM_RIGHTBUTTON,p.x,p.y,0,dock.hwnd,nullptr);
     menuOpen=false;DestroyMenu(m);
     if(id==1)selectPage(Page::Notices);
     else if(id==2)openUri(L"ms-settings:notifications");
+    else if(id)invoke(dock,id,0,0);
 }
 void showToastAllowMenu(){
     auto known=instruments::toastApps();
@@ -1077,15 +1104,6 @@ void invoke(View& v,int action,float x,float y){
     case VideoFolderOption:chooseCaptureFolder(false,v.hwnd);break;
     case Quit:PostQuitMessage(0);break;
     }
-}
-void menu(HWND owner,View& source){
-    HMENU m=CreatePopupMenu();
-    AppendMenuW(m,MF_STRING,Options,L"Island settings"); AppendMenuW(m,MF_STRING,Quick,L"Quick controls");
-    AppendMenuW(m,MF_STRING,Music,L"Music"); AppendMenuW(m,MF_SEPARATOR,0,nullptr);
-    AppendMenuW(m,MF_STRING,Quit,L"Exit Edge Island");
-    POINT p; GetCursorPos(&p); menuOpen=true;SetForegroundWindow(owner);
-    int id=TrackPopupMenu(m,TPM_RETURNCMD|TPM_RIGHTBUTTON,p.x,p.y,0,owner,nullptr);
-    menuOpen=false;DestroyMenu(m); if(id) invoke(source,id,0,0);
 }
 bool ownForeground(){
     HWND w=GetForegroundWindow(); if(!w) return false;
@@ -1734,14 +1752,18 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
     case WM_CONTEXTMENU:{
         if(v->kind==Surface::Island)focusIsland(*v);
         int action=GET_X_LPARAM(lp)==-1?v->hot:v->at(x,y);
-        if(v->kind==Surface::Dock && action>=AppFirst && size_t(action-AppFirst)<apps.size()){
+        bool captureSlot=v->kind==Surface::Island && page==Page::Capture && v->hot>=SlotFirst && v->hot<SlotFirst+6;
+        size_t appIndex=action>=AppFirst?size_t(action-AppFirst):size_t(-1);
+        switch(contextTarget(v->kind,action,appIndex,apps.size(),captureSlot)){
+        case ContextTarget::AppMenu:{
             POINT point{};GetCursorPos(&point);
             menuOpen=true;
-            if(!appmenu::show(hwnd,point,apps[size_t(action-AppFirst)]))menuOpen=false;
-            return 0;
+            if(!appmenu::show(hwnd,point,apps[appIndex]))menuOpen=false;
+            break;}
+        case ContextTarget::NotificationMenu:showNotificationMenu();break;
+        case ContextTarget::ClearCaptureSlot:{auto i=v->hot-SlotFirst;slots[i].clear();saveCardValue(L"Shortcuts",std::to_wstring(i),L"");render(*v);break;}
+        case ContextTarget::None:break;
         }
-        if(v->kind==Surface::Dock && (action==Bell || action==Clock)){showNotificationMenu();return 0;}
-        if(v->kind==Surface::Island && page==Page::Capture && v->hot>=SlotFirst && v->hot<SlotFirst+6){auto i=v->hot-SlotFirst;slots[i].clear();saveCardValue(L"Shortcuts",std::to_wstring(i),L"");render(*v);}else menu(hwnd,*v);
         return 0;}
     case WM_ACTIVATE:if(v==&panel && LOWORD(wp)==WA_INACTIVE && !menuOpen && !modalCard) dismiss();return 0;
     case WM_KEYDOWN:
@@ -1833,7 +1855,7 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
         }loadCover();syncElapsed();renderDocks();renderIslands();render(panel);return 0;
     case appmenu::Closed:menuOpen=false;renderDocks();renderIslands();return 0;
     case ForegroundChanged:refreshFront();return 0;
-    case TrayMessage:if(lp==WM_RBUTTONUP || lp==WM_LBUTTONUP) menu(dock.hwnd,dock);return 0;
+    case TrayMessage:if(lp==WM_RBUTTONUP || lp==WM_LBUTTONUP) showNotificationMenu();return 0;
     case WM_DISPLAYCHANGE:
         if(dock.hwnd && island.hwnd){
             // A source name can be reused by a different panel after a topology

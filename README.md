@@ -12,7 +12,7 @@ Edge Island is a Windows shell replacement that turns the taskbar into a rounded
 
 ## Install
 
-1. Download **`EdgeIsland-1.3.5-win64.zip`** from the release.
+1. Download **`EdgeIsland-1.3.6-win64.zip`** from the release.
 2. Extract **`EdgeIslandSetup.exe`** anywhere and run it.
 3. Edge Island opens on the taskbar. That is the whole install.
 
@@ -47,7 +47,8 @@ Open **Island settings** from the island's gear button, the dock's right-click m
 | Dock magnification | **Island settings → Magnify dock icons** | Magnifies dock icons around the pointer. |
 | Windows toast cleanup (best effort) | **Island settings → Don't show Windows toasts** (off by default) | Edge Island reads the toast, attempts to hide the active banner with `ToastNotifier.Hide`, and removes it from Windows' history with `History.Remove`. The notification still appears in Edge Island's Notices card; use **Allowed apps → Choose** to let a chosen app keep its own banner. This is a post-hoc dismissal, not a pre-display filter, and cross-app hiding is not guaranteed. |
 | App menu on right-click | Right-click any app icon in the dock | A rounded Edge Island menu with the app's Windows-recorded recent destinations, its live windows, and graceful **Close window** / **Close all windows**. See [Right-clicking an app icon](#right-clicking-an-app-icon). |
-| Windows notification centre | Left-click the dock's bell or clock | Opens Windows' own notification centre with the documented Win+N shortcut, falling back to `ms-actioncenter:`. **Shift-click** the bell or right-click it for Edge Island's own Notices. |
+| Windows notification centre | Left-click the dock's bell or clock | Opens Windows' own notification centre with the documented Win+N shortcut, falling back to `ms-actioncenter:`. **Shift-click** the bell for Edge Island's own Notices. **Right-click** the bell or clock for the one small menu that holds Island settings, Quick controls, Music, notices and Exit. |
+| Island/taskbar right-click | Right-click the island, its bars or an empty part of the dock | Nothing. The island context menu is gone. The four commands it held are in the bell/clock menu; Exit is also on the tray icon. |
 
 ## Right-clicking an app icon
 
@@ -67,8 +68,10 @@ Pin and unpin are absent for the same reason. Windows 11 no longer honours the s
 ## The notification button
 
 - **Left-click** the dock's bell, or the clock: Windows' own notification centre. Edge Island sends the documented **Win+N** shortcut, waits for the shell's flyout to own the foreground, and falls back to `ms-actioncenter:` if the key was refused. If the centre is already open, the same click closes it. If both routes are refused, Edge Island posts a notice saying so rather than pretending it opened.
-- **Right-click** the bell or the clock: a small menu with **Edge Island notifications** and **Windows notification settings**.
+- **Right-click** the bell or the clock: one small menu holding **Island settings**, **Quick controls**, **Music**, **Edge Island notifications**, **Windows notification settings** and **Exit Edge Island**.
+- **Right-click the tray icon** opens the same menu, which is Exit's second home.
 - **Shift-click** the bell: Edge Island's own Notices page.
+- **The island and the dock surface have no context menu.** Right-clicking the island, its bars, or an empty part of the dock now raises nothing at all. Right-click an app icon for that app's menu, or the bell/clock for the menu above. Nothing from the old island menu was dropped; the four commands moved there.
 - The **bell tab inside the island** still opens Edge Island's Notices page, and clicking a notification banner still opens that notification. The click-to-open behaviour that the Notices card relies on is unchanged.
 
 ## Notifications, plainly
@@ -110,11 +113,11 @@ The allow list stores exact AUMIDs under `[Notifications]` in `settings.ini`; it
 
 | File | Contents |
 | --- | --- |
-| `EdgeIsland-1.3.5-win64.zip` | **`EdgeIslandSetup.exe`** only. This is the complete per-user installer. |
-| `EdgeIsland-1.3.5-source.zip` | Source, tests, package assets, build scripts and this README. |
+| `EdgeIsland-1.3.6-win64.zip` | **`EdgeIslandSetup.exe`** only. This is the complete per-user installer. |
+| `EdgeIsland-1.3.6-source.zip` | Source, tests, package assets, build scripts and this README. |
 | `SHA256SUMS.txt` | SHA-256 of both release archives. |
 
-The app reports its version in **Island settings** (next to the title) and in the tray icon tooltip: **Edge Island 1.3.5**. Setup reports **1.3.5** in its file properties.
+The app reports its version in **Island settings** (next to the title) and in the tray icon tooltip: **Edge Island 1.3.6**. Setup reports **1.3.6** in its file properties.
 
 ## Build from source
 
@@ -153,21 +156,23 @@ The source archive includes `tests/`, including the harness. The full MSIX packa
 
 ### Tests
 
-The harness includes the production `main.cpp`, so its settings, layout and menu-placement checks run against the real code. It reports **268 checks**. Measured on this machine, the 1.3.4 tree's harness reports **252**; this release adds **16** checks (menu placement at all four work-area edges, placement at the work-area height budget, six keyboard mappings, and five hook-pass-through cases for Alt/Win/Ctrl shortcuts). The **221** figure in the 1.3.4 notes did not match the harness that was actually shipped: that tests folder already contained 31 more assertions than the note claimed, and none were removed. The count below is measured, not asserted.
+The harness includes the production `main.cpp`, so its settings, layout and menu-placement checks run against the real code. It reports **285 checks**. Measured on this machine, the 1.3.4 tree's harness reports **252**; the 1.3.5 and 1.3.6 work adds **33** checks: menu placement at all four work-area edges and the height budget, eleven keyboard mappings and hook pass-through cases, ten right-click routing cases that prove the island menu is unreachable, and the bell menu's seven entries. The **221** figure in the 1.3.4 notes did not match the harness that was actually shipped: that tests folder already contained 31 more assertions than the note claimed, and none were removed. The count below is measured, not asserted.
 
 ```bat
 tests\build_harness.cmd
 work\island_harness8.exe
 ```
 
-It reports **268 checks passed, 0 failed** on this machine. The harness covers:
+It reports **285 checks passed, 0 failed** on this machine. The harness covers:
 
 - notification delivery while suppression is active (payload retention),
 - per-app allow-list decisions and exact AUMID matching,
 - the master toggle's default, persistence, and reload behavior,
 - the OS-refuses case (Windows hiding banners or locking the screen),
 - payload parsing, app labels, settings label fit, and status honesty,
-- app-menu placement inside the work area and its keyboard mapping.
+- app-menu placement inside the work area and its keyboard mapping,
+- right-click routing: app icons open the app menu, the bell and clock open the small menu, and the island, its bars and empty dock space raise nothing,
+- the bell menu's four moved island commands, notices, settings and Exit.
 
 The source archive ships `tests/island_harness.cpp` and `tests/build_harness.cmd`; the binary is not shipped.
 

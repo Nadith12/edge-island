@@ -824,6 +824,38 @@ int main() {
         check(!appmenu::hookHandles(VK_ESCAPE, true, false, false), "Ctrl+Escape is left to Windows");
     }
 
+    // Item 12: the island context menu is gone. Every right-click resolves to
+    // an app menu, the bell/clock menu, a capture-slot clear, or nothing.
+    {
+        using K = Surface;
+        constexpr size_t None = size_t(-1);
+        constexpr int NoAction = -1;
+        check(contextTarget(K::Dock, AppFirst, 0, 4, false) == ContextTarget::AppMenu, "an app icon right-click opens the app menu");
+        check(contextTarget(K::Dock, AppFirst + 3, 3, 4, false) == ContextTarget::AppMenu, "the last app icon opens the app menu");
+        check(contextTarget(K::Dock, AppFirst + 4, 4, 4, false) == ContextTarget::None, "an empty app slot raises nothing");
+        check(contextTarget(K::Dock, Bell, None, 4, false) == ContextTarget::NotificationMenu, "the bell right-click opens the notification menu");
+        check(contextTarget(K::Dock, Clock, None, 4, false) == ContextTarget::NotificationMenu, "the clock right-click opens the notification menu");
+        check(contextTarget(K::Dock, NoAction, None, 4, false) == ContextTarget::None, "the dock surface raises no island menu");
+        check(contextTarget(K::Island, TabFirst, None, 4, false) == ContextTarget::None, "an island tab raises no island menu");
+        check(contextTarget(K::Island, NoAction, None, 4, false) == ContextTarget::None, "the island surface raises no island menu");
+        check(contextTarget(K::Island, SlotFirst, None, 4, true) == ContextTarget::ClearCaptureSlot, "an island capture slot still clears on right-click");
+        check(contextTarget(K::Island, Bell, None, 4, false) == ContextTarget::None, "no island hit area reaches the notification menu");
+
+        HMENU m = buildNotificationMenu();
+        wchar_t text[80]{};
+        auto item = [&](int i, UINT id, const wchar_t* label) {
+            return GetMenuItemID(m, i) == int(id) && GetMenuStringW(m, i, text, 80, MF_BYPOSITION) > 0 && !wcscmp(text, label);
+        };
+        check(GetMenuItemCount(m) == 8, "the bell menu holds the four island commands plus separators");
+        check(item(0, Options, L"Island settings"), "the bell menu still opens Island settings");
+        check(item(1, Quick, L"Quick controls"), "the bell menu still opens Quick controls");
+        check(item(2, Music, L"Music"), "the bell menu still opens Music");
+        check(item(4, 1, L"Edge Island notifications"), "the bell menu still opens Island notifications");
+        check(item(5, 2, L"Windows notification settings"), "the bell menu still opens Windows notification settings");
+        check(item(7, Quit, L"Exit Edge Island"), "the bell menu still exits Edge Island");
+        DestroyMenu(m);
+    }
+
     ini.clear();
     DeleteFileW(iniPath.c_str());
     extraDocks.clear();
