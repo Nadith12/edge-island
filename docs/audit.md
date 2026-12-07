@@ -638,7 +638,7 @@ listed in §7.
 | Brightness works only where the internal panel or DDC/CI supports it; no redirect to another display. | **Deliberate**. |
 | Only x64 Windows 10 2004+; no 32-bit/ARM64, no admin install, no service/updater/telemetry. | **Deliberate**. |
 | The YouTube sync opens a background read page; a Brave taskbar button can appear for a few seconds. Signed-out switching has stalled for minutes in the benchmark, bounded by `maintainSession`. | **Deliberate known risk**. |
-| A second display's island/top edge is covered by synthetic checks only here because this machine has one display. | **Verification limit**, not a code choice. |
+| The current session has a 1536×960 secondary laptop panel, so the 31 secondary-display checks now run; mixed-DPI and layout transitions are still synthetic rather than a physical hot-plug test. | **Verification limit**, not a code choice. |
 | Custom-drawn controls have limited UI Automation exposure; keyboard navigation exists for the launcher, menus and tray but not every island control. No screen-reader audit was done. | **Known accessibility gap**, for Nadith. |
 | First run is one welcome banner, not a tour; the island tab row is icon-only. | **Deliberate simplicity**; discoverability listed below. |
 | A second launch exits silently because the app is single-instance. | **Deliberate**; no “already running” toast. |
@@ -803,9 +803,9 @@ Piece 5 adds **32 checks**, all against real branches or wiring:
   order, Windows 11 snapshot gate, Windows 10 chevron identity, Controls power
   line and DPI fallback.
 
-Final piece-5 harness: **408 passed / 0 failed** on one display; **439**
-equivalent with the same 31 skipped secondary checks. The normal run and the
-`EDGEISLAND_FAKE_OS=10.0.19045` run both report 408/0.
+Final piece-5 harness: **439 passed / 0 failed** in the current two-display
+session; **408/0** with one display (the same 31 checks skipped). The normal run
+and the `EDGEISLAND_FAKE_OS=10.0.19045` run both report 439/0 here.
 
 ### Judged not worth changing, with reasons
 
@@ -958,11 +958,12 @@ These are product/design choices, not repairs; they are not implemented here.
   with the second display's 31 checks.
 - After piece 4: **376 passed / 0 failed** on one display; **407** equivalent
   (376 + 31 skipped checks).
-- After piece 5: **408 passed / 0 failed** on one display; **439** equivalent
-  (408 + 31 skipped checks).
+- After piece 5: **439 passed / 0 failed** in the current two-display session;
+  **408/0** on one display (408 + the same 31 skipped checks).
 - 32 checks added; no checks removed, renamed or weakened. The 31 secondary
-  checks are skipped because this machine has one display and cover the second
-  island's window/top-edge and both brightness paths.
+  checks cover the second island's window/top-edge and both brightness paths;
+  they run on the current two-display session and are skipped in a one-display
+  session.
 
 ### Simulated Windows 10
 
@@ -971,8 +972,9 @@ There is no Windows 10 VM or second machine on this host. The test-only
 new OS gate; the process still runs on real Windows 11 26300. The harness was run
 both with no override and with `EDGEISLAND_FAKE_OS=10.0.19045`:
 
-- normal (real 11): **408 passed / 0 failed**;
-- fake 10: **408 passed / 0 failed**.
+- normal (real 11): **439 passed / 0 failed**;
+- fake 10: **439 passed / 0 failed**.
+- one-display equivalent: **408 / 0** in both cases.
 
 The fake block inside the harness also selects **11.0.22621**, **11.0.22631** and
 **11.0.26100** to cover 22H2, 23H2 and 24H2-style builds. This executes the branch decisions,
@@ -980,7 +982,7 @@ the Controls paint and the DWM/region branch; it does not reproduce a Windows 10
 Explorer, UIA tree, toast database or DWM compositor. Those remain on the
 real-Windows-10 list below.
 
-### Layout probe (real windows, one display)
+### Layout probe (real windows, primary display)
 
 Measured after the music-copy change; the probe is deterministic and does not
 need the lock screen. It was run once normally and once with
