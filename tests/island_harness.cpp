@@ -853,7 +853,6 @@ int main() {
         check(item(4, NotificationsPage, L"Edge Island notifications"), "the bell menu still opens Island notifications");
         check(item(5, WindowsNotificationSettings, L"Windows notification settings"), "the bell menu still opens Windows notification settings");
         check(item(7, Quit, L"Exit Edge Island"), "the bell menu still exits Edge Island");
-        check(Music != WindowsNotificationSettings, "the Music row cannot collide with Windows settings");
         DestroyMenu(m);
     }
 

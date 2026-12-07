@@ -34,7 +34,7 @@ If the setup executable is already gone, re-download it and run `--uninstall`; d
 
 ## Optional features
 
-Open **Island settings** from the island's gear button, the dock's right-click menu, or the tray icon.
+Open **Island settings** from the island's gear button, the bell or clock right-click menu, or the tray icon.
 
 | Feature | Where to turn it on | What it does |
 | --- | --- | --- |
@@ -156,14 +156,14 @@ The source archive includes `tests/`, including the harness. The full MSIX packa
 
 ### Tests
 
-The harness includes the production `main.cpp`, so its settings, layout and menu-placement checks run against the real code. It reports **286 checks**. Measured on this machine, the 1.3.4 tree's harness reports **252**; the 1.3.5 and 1.3.6 work adds **34** checks: menu placement at all four work-area edges and the height budget, eleven keyboard mappings and hook pass-through cases, ten right-click routing cases that prove the island menu is unreachable, and the bell menu's seven entries plus its command-id collision guard. The **221** figure in the 1.3.4 notes did not match the harness that was actually shipped: that tests folder already contained 31 more assertions than the note claimed, and none were removed. The count below is measured, not asserted.
+The harness includes the production `main.cpp`, so its settings, layout and menu-placement checks run against the real code. It reports **285 checks**. Measured on this machine, the 1.3.4 tree's harness reports **252**; the 1.3.5 and 1.3.6 work adds **33** checks: menu placement at all four work-area edges and the height budget, eleven keyboard mappings and hook pass-through cases, ten right-click routing cases that prove the island menu is unreachable, and the bell menu's six commands across eight rows. The **221** figure in the 1.3.4 notes did not match the harness that was actually shipped: that tests folder already contained 31 more assertions than the note claimed, and none were removed. The count below is measured, not asserted.
 
 ```bat
 tests\build_harness.cmd
 work\island_harness8.exe
 ```
 
-It reports **286 checks passed, 0 failed** on this machine. The harness covers:
+It reports **285 checks passed, 0 failed** on this machine. The harness covers:
 
 - notification delivery while suppression is active (payload retention),
 - per-app allow-list decisions and exact AUMID matching,

@@ -994,14 +994,23 @@ HMENU buildNotificationMenu(){
     AppendMenuW(m,MF_STRING,Quit,L"Exit Edge Island");
     return m;
 }
-void showNotificationMenu(){
+// The page commands need an island on the display the menu was opened from;
+// fall back to the primary island so the entry is never dead.
+View* notificationMenuIsland(View& source){
+    if(View* local=islandForDevice(source.device))return local;
+    return island.hwnd?&island:nullptr;
+}
+void showNotificationMenu(View& source){
     HMENU m=buildNotificationMenu();
-    POINT p{};GetCursorPos(&p);SetForegroundWindow(dock.hwnd);menuOpen=true;
-    int id=TrackPopupMenu(m,TPM_RETURNCMD|TPM_RIGHTBUTTON,p.x,p.y,0,dock.hwnd,nullptr);
+    POINT p{};GetCursorPos(&p);SetForegroundWindow(source.hwnd);menuOpen=true;
+    int id=TrackPopupMenu(m,TPM_RETURNCMD|TPM_RIGHTBUTTON,p.x,p.y,0,source.hwnd,nullptr);
     menuOpen=false;DestroyMenu(m);
-    if(id==NotificationsPage)selectPage(Page::Notices);
-    else if(id==WindowsNotificationSettings)openUri(L"ms-settings:notifications");
-    else if(id)invoke(dock,id,0,0);
+    if(id==NotificationsPage){
+        if(View* target=notificationMenuIsland(source))invoke(*target,int(TabFirst)+int(Page::Notices),0,0);
+    }else if(id==WindowsNotificationSettings)openUri(L"ms-settings:notifications");
+    else if(id==Music){
+        if(View* target=notificationMenuIsland(source))invoke(*target,Music,0,0);
+    }else if(id)invoke(source,id,0,0);
 }
 void showToastAllowMenu(){
     auto known=instruments::toastApps();
@@ -1764,7 +1773,7 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
             menuOpen=true;
             if(!appmenu::show(hwnd,point,apps[appIndex]))menuOpen=false;
             break;}
-        case ContextTarget::NotificationMenu:showNotificationMenu();break;
+        case ContextTarget::NotificationMenu:showNotificationMenu(*v);break;
         case ContextTarget::ClearCaptureSlot:{auto i=v->hot-SlotFirst;slots[i].clear();saveCardValue(L"Shortcuts",std::to_wstring(i),L"");render(*v);break;}
         case ContextTarget::None:break;
         }
@@ -1859,7 +1868,7 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
         }loadCover();syncElapsed();renderDocks();renderIslands();render(panel);return 0;
     case appmenu::Closed:menuOpen=false;renderDocks();renderIslands();return 0;
     case ForegroundChanged:refreshFront();return 0;
-    case TrayMessage:if(lp==WM_RBUTTONUP || lp==WM_LBUTTONUP) showNotificationMenu();return 0;
+    case TrayMessage:if(lp==WM_RBUTTONUP || lp==WM_LBUTTONUP) showNotificationMenu(dock);return 0;
     case WM_DISPLAYCHANGE:
         if(dock.hwnd && island.hwnd){
             // A source name can be reused by a different panel after a topology
