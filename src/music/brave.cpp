@@ -191,11 +191,14 @@ namespace {
 
 struct IslandSearch {
     HWND best{};
+    HWND music{};
     long long area{};
 };
 
 // The island is a WS_POPUP window of class EdgeIsland.Native. The same class is
-// also used for its Music window, so the title is checked as well.
+// also used by the dock and the Controls panel. The top island kept the
+// historical title "Edge Island Music" (the retired panel used a different
+// window class), so prefer it for the pane's anchor and never return Controls.
 BOOL CALLBACK findIsland(HWND window, LPARAM param) {
     auto* search = reinterpret_cast<IslandSearch*>(param);
     wchar_t class_name[64]{};
@@ -203,12 +206,13 @@ BOOL CALLBACK findIsland(HWND window, LPARAM param) {
     if (wcscmp(class_name, L"EdgeIsland.Native") != 0) return TRUE;
     if (!IsWindowVisible(window)) return TRUE;
     wchar_t title[128]{};
-    if (GetWindowTextW(window, title, ARRAYSIZE(title)) && wcscmp(title, L"Edge Island Music") == 0)
-        return TRUE;
+    if (!GetWindowTextW(window, title, ARRAYSIZE(title))) return TRUE;
+    if (wcscmp(title, L"Edge Island Controls") == 0) return TRUE;
     RECT rect{};
     if (!GetWindowRect(window, &rect)) return TRUE;
     long long area = (long long)(rect.right - rect.left) * (rect.bottom - rect.top);
     if (!(GetWindowLongPtrW(window, GWL_STYLE) & WS_MINIMIZE)) {
+        if (wcscmp(title, L"Edge Island Music") == 0) search->music = window;
         if (area > search->area) {
             search->area = area;
             search->best = window;
@@ -227,7 +231,7 @@ int gapFor(HWND island) {
 HWND islandWindow() {
     IslandSearch search;
     EnumWindows(findIsland, reinterpret_cast<LPARAM>(&search));
-    return search.best;
+    return search.music ? search.music : search.best;
 }
 
 BraveInstall detectBrave() {
@@ -283,10 +287,8 @@ Settings loadSettings() {
     if (GetPrivateProfileStringW(L"Music", L"ProfileDir", L"", profile, ARRAYSIZE(profile), ini.c_str()) > 0)
         value.profileDir = profile;
     value.debugPort = GetPrivateProfileIntW(L"Music", L"DebugPort", 0, ini.c_str());
-    value.paneVisible = GetPrivateProfileIntW(L"Music", L"PaneVisible", 1, ini.c_str()) != 0;
-    value.panelShown = GetPrivateProfileIntW(L"Music", L"PanelShown", 1, ini.c_str()) != 0;
+    value.panePid = DWORD(GetPrivateProfileIntW(L"Music", L"PanePid", 0, ini.c_str()));
     value.gpuAccel = GetPrivateProfileIntW(L"Music", L"GpuAccel", 0, ini.c_str()) != 0;
-    value.startHidden = GetPrivateProfileIntW(L"Music", L"StartHidden", 0, ini.c_str()) != 0;
     value.shuffle = GetPrivateProfileIntW(L"Music", L"Shuffle", 0, ini.c_str()) != 0;
     value.loop = GetPrivateProfileIntW(L"Music", L"Loop", 0, ini.c_str());
     value.paneRect.left = GetPrivateProfileIntW(L"Music", L"PaneLeft", 0, ini.c_str());
@@ -310,10 +312,10 @@ void saveSettings(const Settings& value) {
     wchar_t port[16]{};
     swprintf_s(port, L"%d", value.debugPort);
     WritePrivateProfileStringW(L"Music", L"DebugPort", port, ini.c_str());
-    WritePrivateProfileStringW(L"Music", L"PaneVisible", value.paneVisible ? L"1" : L"0", ini.c_str());
-    WritePrivateProfileStringW(L"Music", L"PanelShown", value.panelShown ? L"1" : L"0", ini.c_str());
+    wchar_t panePid[16]{};
+    swprintf_s(panePid, L"%lu", value.panePid);
+    WritePrivateProfileStringW(L"Music", L"PanePid", panePid, ini.c_str());
     WritePrivateProfileStringW(L"Music", L"GpuAccel", value.gpuAccel ? L"1" : L"0", ini.c_str());
-    WritePrivateProfileStringW(L"Music", L"StartHidden", value.startHidden ? L"1" : L"0", ini.c_str());
     WritePrivateProfileStringW(L"Music", L"Shuffle", value.shuffle ? L"1" : L"0", ini.c_str());
     wchar_t loop[8]{};
     swprintf_s(loop, L"%d", value.loop);
@@ -390,7 +392,7 @@ FilterStatus filterStatus(const std::wstring& profileDir) {
     return status;
 }
 
-Pane::~Pane() { shutdown(nullptr); }
+Pane::~Pane() { detach(); }
 
 bool Pane::start(const PaneOptions& options) {
     shutdown(nullptr);
@@ -405,12 +407,10 @@ bool Pane::start(const PaneOptions& options) {
     std::error_code ec;
     std::filesystem::create_directories(profile_, ec);
 
+    // The job groups the pane's processes for reporting. It deliberately has
+    // no kill-on-close limit: the browser must outlive the island, so an
+    // explicit shutdown ends it and detach() only drops the handle.
     job_ = CreateJobObjectW(nullptr, nullptr);
-    if (job_) {
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
-        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        SetInformationJobObject(job_, JobObjectExtendedLimitInformation, &limits, sizeof(limits));
-    }
 
     std::wstring command = L"\"" + exe_ + L"\" --app=\"" + url_ + L"\" --user-data-dir=\"" + profile_ + L"\"" +
                            L" --profile-directory=Default --no-first-run --no-default-browser-check" +
@@ -489,6 +489,66 @@ bool Pane::alive() {
     return true;
 }
 
+bool Pane::attachExisting(DWORD pid, int port, const std::wstring& profile) {
+    if (!pid) return false;
+    HANDLE process = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!process) return false;
+    if (WaitForSingleObject(process, 0) == WAIT_OBJECT_0) {
+        CloseHandle(process);
+        return false;
+    }
+    wchar_t image[MAX_PATH]{};
+    DWORD length = MAX_PATH;
+    if (!QueryFullProcessImageNameW(process, 0, image, &length) || length < 9 ||
+        _wcsicmp(image + length - 9, L"brave.exe") != 0) {
+        CloseHandle(process);
+        return false;
+    }
+    // A fresh Pane has no handles. Never call shutdown() here: the running
+    // browser is the thing this function is trying to keep.
+    if (process_) {
+        CloseHandle(process_);
+        process_ = nullptr;
+    }
+    if (job_) {
+        CloseHandle(job_);
+        job_ = nullptr;
+    }
+    process_ = process;
+    pid_ = pid;
+    port_ = port;
+    profile_ = profile;
+    exe_ = image;
+    version_.clear();
+    hwnd_ = nullptr;
+    mute_ = false;
+    error_.clear();
+    if (!ensureWindow()) {
+        CloseHandle(process_);
+        process_ = nullptr;
+        pid_ = 0;
+        port_ = 0;
+        return false;
+    }
+    return true;
+}
+
+void Pane::detach() {
+    // Closing these handles does not end the browser: the job has no
+    // kill-on-close limit and the process handle is only a handle.
+    if (process_) {
+        CloseHandle(process_);
+        process_ = nullptr;
+    }
+    if (job_) {
+        CloseHandle(job_);
+        job_ = nullptr;
+    }
+    pid_ = 0;
+    hwnd_ = nullptr;
+    port_ = 0;
+}
+
 bool Pane::ensureWindow() {
     if (hwnd_ && IsWindow(hwnd_)) return true;
     hwnd_ = nullptr;
@@ -559,24 +619,30 @@ void Pane::adopt() {
     if (islandWidth < 200 || islandHeight < 32) return;
     RECT pane{};
     GetWindowRect(window, &pane);
-    const int height = pane.bottom - pane.top;
+    int height = pane.bottom - pane.top;
     int width = int((std::max)(long long(pane.right - pane.left), long long(islandWidth)));
     MONITORINFO info{sizeof(MONITORINFO)};
     GetMonitorInfoW(MonitorFromWindow(island, MONITOR_DEFAULTTONEAREST), &info);
     width = (std::min)(width, int(info.rcWork.right - info.rcWork.left));
+    const int minHeight = 480;
     int x = islandRect.left;
     int y = islandRect.bottom + gapFor(island);
     if (x + width > info.rcWork.right) x = info.rcWork.right - width;
     if (x < info.rcWork.left) x = info.rcWork.left;
     // Directly under the island; when the island sits at the bottom of the
     // screen (a dock), the panel goes directly above it instead of being
-    // clamped somewhere unrelated.
-    if (y + height > info.rcWork.bottom) {
-        const int above = islandRect.top - height - gapFor(island);
-        y = above >= info.rcWork.top ? above : info.rcWork.bottom - height;
+    // clamped somewhere unrelated. A pane restored from a previous run can
+    // carry a tiny window rect (an old hidden/iconic state); give the sign-in
+    // surface a usable height rather than inheriting that strip, and cap it to
+    // the space actually available on this monitor.
+    if (y + minHeight > info.rcWork.bottom) {
+        const int above = islandRect.top - minHeight - gapFor(island);
+        y = above >= info.rcWork.top ? above : info.rcWork.bottom - minHeight;
     }
     if (y < info.rcWork.top) y = info.rcWork.top;
-    if (pane.left == x && pane.top == y && pane.right - pane.left == width) return;
+    const int available = info.rcWork.bottom - y;
+    if (available > 0) height = height < minHeight ? available : (std::min)(height, available);
+    if (pane.left == x && pane.top == y && pane.right - pane.left == width && pane.bottom - pane.top == height) return;
     SetWindowPos(window, nullptr, x, y, width, height, SWP_NOZORDER | SWP_NOACTIVATE);
 }
 
@@ -616,8 +682,8 @@ bool Pane::show(bool foreground) {
 
 bool Pane::setMuted(bool mute) {
     // Both layers: the launch flag silences the output, and this silences the
-    // process' own audio session in case the flag is ever dropped.
-    if (!mute_) return true;
+    // process' own audio session in case the flag is ever dropped. An attached
+    // pane may predate this island process, so the launch flag is not a gate.
     return muteProcessAudio(processes(), mute);
 }
 
@@ -820,6 +886,15 @@ std::vector<ProcessMemory> Pane::memoryDetail() {
 void Pane::shutdown(std::wstring* how) {
     std::wstring report;
     bool graceful = false;
+    // A measurement run uses its own profile and must never write the installed
+    // app's settings; the pane geometry in particular, since that is where the
+    // person's pane reopens.
+    const bool measurement = [] {
+        wchar_t value[8]{};
+        return GetEnvironmentVariableW(L"EDGEISLAND_MUSIC_PROFILE", value, ARRAYSIZE(value)) > 0;
+    }();
+    Settings saved = measurement ? Settings{} : loadSettings();
+    bool savedChanged = false;
     if (process_) {
         HWND window = ensureWindow() ? hwnd_ : nullptr;
         if (window) {
@@ -827,20 +902,12 @@ void Pane::shutdown(std::wstring* how) {
             // screen at the same size. Done here rather than in the caller so
             // every close path (tray Quit, the panel's Close button, a script)
             // remembers it.
-            // A measurement run uses its own profile and must never write the
-            // installed app's settings; the pane geometry in particular, since
-            // that is where the person's pane reopens.
-            const bool measurement = [] {
-                wchar_t value[8]{};
-                return GetEnvironmentVariableW(L"EDGEISLAND_MUSIC_PROFILE", value, ARRAYSIZE(value)) > 0;
-            }();
             RECT rect{};
             if (!measurement && GetWindowRect(window, &rect) && rect.right > rect.left + 640 &&
                 rect.bottom > rect.top + 480) {
-                Settings saved = loadSettings();
                 saved.paneRect = rect;
                 saved.hasPaneRect = true;
-                saveSettings(saved);
+                savedChanged = true;
             }
             // Hide first so the pane cannot flash a white frame on its way out.
             ShowWindow(window, SW_HIDE);
@@ -869,6 +936,14 @@ void Pane::shutdown(std::wstring* how) {
         CloseHandle(job_);
         job_ = nullptr;
     }
+    if (!measurement && pid_ && saved.panePid == pid_) {
+        // An explicit close is the one path that should forget the pane. A
+        // detach leaves PanePid in place for the next island to attach.
+        saved.panePid = 0;
+        saved.debugPort = 0;
+        savedChanged = true;
+    }
+    if (savedChanged) saveSettings(saved);
     pid_ = 0;
     hwnd_ = nullptr;
     if (how) *how = graceful ? report + L" (no prompt)" : report;

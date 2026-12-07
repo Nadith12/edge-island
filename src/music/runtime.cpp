@@ -193,7 +193,10 @@ int freePort() {
 
 bool ensurePane(bool mute, std::wstring& error, bool show) {
     std::lock_guard<std::recursive_mutex> operation(operationGate);
-    if (currentPane.alive() && currentSession.isOpen()) return true;
+    if (currentPane.alive() && currentSession.isOpen()) {
+        if (show) currentPane.show(true); else currentPane.hide();
+        return true;
+    }
     if (!braveInstall.found()) braveInstall = detectBrave();
     if (!braveInstall.found()) {
         error = L"Brave is not installed.";
@@ -206,9 +209,32 @@ bool ensurePane(bool mute, std::wstring& error, bool show) {
         documentScriptId.clear();
         if (currentSession.open(currentPane.debugPort(), error)) {
             armDocumentScript(false);
+            if (show) currentPane.show(true); else currentPane.hide();
             return true;
         }
         currentSession.close();
+    }
+    // Attach to the pane a previous island process left playing. Same profile,
+    // same page, same DevTools port; this is what makes playback survive an
+    // island restart and what keeps a second browser off the profile.
+    if (!currentPane.alive() && currentSettings.panePid && currentSettings.debugPort > 0) {
+        if (currentPane.attachExisting(currentSettings.panePid, currentSettings.debugPort,
+                                       currentSettings.profileDir)) {
+            if (currentSession.open(currentPane.debugPort(), error)) {
+                started = true;
+                documentArmed = false;
+                documentScriptId.clear();
+                armDocumentScript(false);
+                if (mute) currentPane.setMuted(true);
+                if (show) currentPane.show(true); else currentPane.hide();
+                refreshFilters();
+                return true;
+            }
+            // The browser outlived its DevTools port and cannot be controlled.
+            // End it before a fresh start so the profile is not left locked.
+            currentSession.close();
+            currentPane.shutdown(nullptr);
+        }
     }
     const int port = freePort();
     PaneOptions options;
@@ -241,6 +267,7 @@ bool ensurePane(bool mute, std::wstring& error, bool show) {
     }
     started = true;
     currentSettings.debugPort = port;
+    currentSettings.panePid = currentPane.pid();
     documentArmed = false;
     documentScriptId.clear();
     for (int attempt = 0; attempt < 20; ++attempt) {
@@ -254,9 +281,11 @@ bool ensurePane(bool mute, std::wstring& error, bool show) {
     wchar_t measurement[8]{};
     if (GetEnvironmentVariableW(L"EDGEISLAND_MUSIC_PROFILE", measurement, ARRAYSIZE(measurement)) == 0) {
         currentSettings.debugPort = port;
+        currentSettings.panePid = currentPane.pid();
         saveSettings(currentSettings);
     }
-    if (show) currentPane.show(true);
+    if (mute) currentPane.setMuted(true);
+    if (show) currentPane.show(true); else currentPane.hide();
     refreshFilters();
     return true;
 }
@@ -268,6 +297,19 @@ void stopPane(std::wstring* how) {
     documentScriptId.clear();
     currentSession.close();
     currentPane.shutdown(how);
+    started = false;
+}
+
+void detachPane() {
+    // Island exit, not a stop: the pane's page keeps playing and PanePid stays
+    // in music.ini so the next island process attaches to it. Wait for any
+    // playlist switch that is mid-navigation, then drop only our handles.
+    std::lock_guard<std::recursive_mutex> operation(operationGate);
+    std::lock_guard<std::mutex> gate(cdpGate());
+    documentArmed = false;
+    documentScriptId.clear();
+    currentSession.close();
+    currentPane.detach();
     started = false;
 }
 
@@ -596,7 +638,9 @@ void performOpen(const Request& request, int version) {
     trace(L"switch.begin");
     std::lock_guard<std::recursive_mutex> operation(operationGate);
     std::wstring error;
-    if (!ensurePane(request.mute, error, true)) return;
+    // Playback belongs behind the island's page. The pane button and the
+    // sign-in rows are the only paths that show the browser.
+    if (!ensurePane(request.mute, error, false)) return;
     trace(L"switch.pane");
     operationStarted = GetTickCount64() + 1;
     struct ClearOperation {
@@ -627,8 +671,8 @@ void performOpen(const Request& request, int version) {
         }
     }
     if (superseded(version)) return;
-    trace(L"switch.show");
-    currentPane.show(true);
+    trace(L"switch.hide");
+    currentPane.hide();
     // Playback is started by the document script armed in armAutoplay(), so a
     // switch ends here instead of waiting on the page.
     trace(L"switch.end");

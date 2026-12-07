@@ -10,6 +10,7 @@
 #include "instruments.h"
 #include "screen.h"
 #include "version.h"
+#include "music/page.h"
 #include <dwmapi.h>
 #include <shellscalingapi.h>
 #pragma comment(lib,"shcore.lib")
@@ -149,31 +150,10 @@ void openStartMenu(View& source);
 void invoke(View& v,int action,float x,float y);
 
 void openUri(const wchar_t* path){ ShellExecuteW(nullptr,L"open",path,nullptr,nullptr,SW_SHOWNORMAL); }
-// Edge Island's Music entry points (the bell/clock menu's Music row and the
-// island's cover tile) open the separate music panel. The panel is its own
-// executable with its own single-instance guard, so this only has to find it or
-// start it: two quick clicks cannot make two copies, and a click while the panel
-// is already up just brings it forward instead of fighting it.
-void openMusicPanel(){
-    if(HWND musicPanel=FindWindowW(L"EdgeIslandMusicPanel",nullptr)){
-        if(!IsWindowVisible(musicPanel))ShowWindowAsync(musicPanel,SW_SHOW);
-        PostMessageW(musicPanel,WM_APP+9,0,0);
-        SetForegroundWindow(musicPanel);
-        return;
-    }
-    wchar_t module[MAX_PATH]{};GetModuleFileNameW(nullptr,module,MAX_PATH);
-    std::wstring folder=module;size_t at=folder.find_last_of(L'\\');
-    if(at!=std::wstring::npos)folder.resize(at);
-    wchar_t local[MAX_PATH]{};std::wstring installed;
-    if(SHGetFolderPathW(nullptr,CSIDL_LOCAL_APPDATA,nullptr,0,local)==S_OK)
-        installed=std::wstring(local)+L"\\Programs\\Edge Island Music\\EdgeIslandMusic.exe";
-    const std::array<std::wstring,2> paths{installed,folder+L"\\EdgeIslandMusic.exe"};
-    for(const auto& path:paths){
-        if(path.empty()||GetFileAttributesW(path.c_str())==INVALID_FILE_ATTRIBUTES)continue;
-        ShellExecuteW(nullptr,L"open",path.c_str(),nullptr,folder.c_str(),SW_SHOWNORMAL);
-        return;
-    }
-}
+// Every Music entry point (the bell/clock menu's Music row, the island's cover
+// tile and the Network tab) lands on the island's Network page, which is the
+// player's only surface. There is no second player window to find or start.
+void openPlayerPage(View& source);
 std::wstring percent(int v){ return v<0 ? L"—" : std::to_wstring(v)+L"%"; }
 std::wstring timeText(bool date=false){
     SYSTEMTIME now{}; GetLocalTime(&now); wchar_t buffer[80]{};
@@ -620,6 +600,12 @@ void drawBanner(Canvas& c,const content::Notice& n,float y){
     v.hit(NoticeBannerOpen,x+8,y,352,58);
     v.hit(Bell,x+365,y+8,22,42);
 }
+// The island's tab row is the public statement of the page order. The player
+// lives in the existing Network slot; the harness asserts this array directly
+// so a later rename or reorder cannot quietly move it.
+struct IslandTab { wchar_t icon; int action; };
+constexpr IslandTab islandTabs[]={{0xe8d6,Music},{0xe774,Network},{0xea8f,Bell},{0xe8b7,Files},{0xe77f,Clipboard},
+                                  {0xf0e2,Start},{0xe9e9,ControlsTab},{0xe712,Tray},{0xe7f6,Audio},{0xe713,Options}};
 void drawIsland(Canvas& c){
     auto& v=*activeIsland; float p=v.progress,w=v.width,h=v.height;
     if(v.hint){
@@ -647,14 +633,11 @@ void drawIsland(Canvas& c){
     if(bannerShown(v) && p==0 && !bannerQueue.empty()){
         drawBanner(c,bannerQueue.front(),0);return;
     }
-    struct Tab {wchar_t icon;int action;};
-    constexpr Tab tabs[]={{0xe8d6,Music},{0xe774,Network},{0xea8f,Bell},{0xe8b7,Files},{0xe77f,Clipboard},
-                          {0xf0e2,Start},{0xe9e9,ControlsTab},{0xe712,Tray},{0xe7f6,Audio},{0xe713,Options}};
-    for(int i=0;i<int(std::size(tabs));++i){
+    for(int i=0;i<int(std::size(islandTabs));++i){
         float x=(w-224)/2+i*22.f+(i==9?4.f:0.f);
         bool active=i==int(page);
         if(i==9)c.stroke(x-3,3,x-3,14,line);
-        c.glyph(tabs[i].icon,x,0,22,17,13,active?white:0xff8e8e93);
+        c.glyph(islandTabs[i].icon,x,0,22,17,13,active?white:0xff8e8e93);
         if(active)c.box(x+9,16,4,2,1,white);if(i==7 && content::recording())c.box(x+15,1,6,6,3,0xfff34a56);
         v.hit(TabFirst+i,x,0,22,20);
     }
@@ -1054,7 +1037,9 @@ void showNotificationMenu(View& source){
     switch(notificationCommand(id)){
     case NotificationCommand::IslandSettings:invoke(source,Options,0,0);break;
     case NotificationCommand::QuickControls:invoke(source,Quick,0,0);break;
-    case NotificationCommand::Music:openMusicPanel();break;
+    case NotificationCommand::Music:
+        if(View* target=notificationMenuIsland(source))invoke(*target,int(TabFirst)+int(Page::Network),0,0);
+        break;
     case NotificationCommand::Notices:
         if(View* target=notificationMenuIsland(source))invoke(*target,int(TabFirst)+int(Page::Notices),0,0);
         break;
@@ -1087,6 +1072,14 @@ void trayMenuApps(){
     menuOpen=false; DestroyMenu(m);
     if(id>=AppFirst && size_t(id-AppFirst)<apps.size()) openApp(apps[id-AppFirst],active);
 }
+void openPlayerPage(View& source){
+    // A dock-only display (a secondary taskbar with no island of its own) still
+    // opens the one player page on the main island, exactly like the bell menu.
+    View* target=notificationMenuIsland(source);
+    if(!target)target=&island;
+    focusIsland(*target);
+    selectPage(Page::Network);
+}
 void invoke(View& v,int action,float x,float y){
     bool dockHasIsland=true;
     if(v.kind==Surface::Island)focusIsland(v);
@@ -1099,7 +1092,7 @@ void invoke(View& v,int action,float x,float y){
     // work on a secondary display that has no island of its own.
     bool islandPageAction=(action>=TabFirst && action<TabFirst+int(Page::Count)) ||
         action==Music || action==ControlsTab;
-    if(v.kind==Surface::Dock && !dockHasIsland && islandPageAction)return;
+    if(v.kind==Surface::Dock && !dockHasIsland && islandPageAction && action!=Music)return;
     if(action>=TabFirst && action<TabFirst+int(Page::Count)){selectPage(Page(action-TabFirst));return;}
     if(action>=Palette){cardAction(action);return;}
     if(action>=AppFirst){ if(size_t(action-AppFirst)<apps.size()) openApp(apps[action-AppFirst],GetForegroundWindow());return; }
@@ -1110,9 +1103,8 @@ void invoke(View& v,int action,float x,float y){
     case Start:
         if(v.kind==Surface::Dock){openStartMenu(v);break;}
         dismiss();closeTrayOverflow();showLauncher(dock.hwnd,anchor,fromTop,apps);break;
-    // The cover tile opens the panel now; the island's own music page is still
-    // reachable from its Music tab, which goes through the TabFirst branch above.
-    case Music:openMusicPanel();break;
+    // The cover tile opens the player's one page, not a second player window.
+    case Music:openPlayerPage(v);break;
     case ControlsTab:
         if(v.kind==Surface::Island)focusIsland(v);
         selectPage(Page::Controls);break;
@@ -1739,7 +1731,10 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
         if(v->kind==Surface::Island){focusIsland(*v);}
         if(v->kind==Surface::Island && v->goal==1){int delta=GET_WHEEL_DELTA_WPARAM(wp)>0?-1:1;
             if(page==Page::Clips)clipOffset+=delta;else if(page==Page::Notices)noticeOffset+=delta;
-            else if(page==Page::Shelf)shelfIndex+=delta;renderIslands();}return 0;
+            else if(page==Page::Shelf)shelfIndex+=delta;else if(page==Page::Network)music::ui::scroll(delta);
+            renderIslands();}return 0;
+    case music::ui::ChangedMessage:
+        renderIslands();return 0;
     case content::Changed:
         for(auto& n:instruments::takeNotices())content::notice(std::move(n.title),std::move(n.body),std::move(n.logo),std::move(n.action));
         renderIslands();return 0;
@@ -1948,7 +1943,7 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
         if(panel.visible) sendCommand(Command::Controls);return TRUE;
     case WM_CLOSE:
         if(v==&panel)dismiss();
-        else if(v==&dock || v==&island)PostQuitMessage(0);
+        else if(v->kind==Surface::Dock || v->kind==Surface::Island)PostQuitMessage(0);
         return 0;
     }
     return DefWindowProcW(hwnd,msg,wp,lp);
@@ -2027,6 +2022,7 @@ int WINAPI wWinMain(HINSTANCE h,HINSTANCE,PWSTR arguments,int){
         if(v!=&panel) ex|=WS_EX_NOACTIVATE;
         if(!CreateWindowExW(ex,cls.lpszClassName,name,WS_POPUP,0,0,1,1,nullptr,nullptr,h,v)) return 2;
     }
+    music::ui::initialize(island.hwnd);
     shellMessage=RegisterWindowMessageW(L"SHELLHOOK"); taskbarCreated=RegisterWindowMessageW(L"TaskbarCreated");
     RegisterShellHookWindow(dock.hwnd);
     WTSRegisterSessionNotification(dock.hwnd,NOTIFY_FOR_THIS_SESSION);
@@ -2040,6 +2036,9 @@ int WINAPI wWinMain(HINSTANCE h,HINSTANCE,PWSTR arguments,int){
     syncDocks();syncIslands();renderDocks();renderIslands();startSystem(dock.hwnd); armMinute(); refreshFront();SetTimer(island.hwnd,EdgeWatch,50,nullptr);SetTimer(dock.hwnd,DockWatch,100,nullptr);instruments::connectNotices(island.hwnd,true);
     startStartKeyHook();
     MSG msg{};while(GetMessageW(&msg,nullptr,0,0)>0){TranslateMessage(&msg);DispatchMessageW(&msg);}
+    // Let the pane outlive the island: playback survives closing the app, and
+    // the next launch attaches to the same pane on the same profile.
+    music::ui::shutdown();
     // Stop the crash supervisor before any cleanup that can fail. Otherwise a crash
     // while exiting could look like an app crash and relaunch what the user closed.
     appmenu::close();

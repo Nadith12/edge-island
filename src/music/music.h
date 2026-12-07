@@ -4,12 +4,11 @@
 #include <string>
 #include <vector>
 
-// Edge Island Music, stage 1.
+// Edge Island's music engine, compiled into EdgeIsland.exe.
 //
-// Everything in src\music is self-contained: it is a separate executable that
-// owns a Brave app-mode pane on a dedicated profile, a tray icon and a small
-// panel drawn in Edge Island's palette. Nothing in the main taskbar app is
-// edited by this feature.
+// The island's Network page is the player's only UI; the Brave app-mode pane is
+// a hidden tool window on its own profile. There is no separate player
+// executable, tray icon or panel window anymore.
 
 namespace music {
 
@@ -64,8 +63,9 @@ std::wstring defaultProfileDir();
 struct Settings {
     std::wstring profileDir;
     int debugPort{};
-    bool paneVisible{true};
-    bool panelShown{true};
+    // The pane's root process, so a restarted island can attach to the browser
+    // that is still playing instead of starting a second copy on the profile.
+    DWORD panePid{};
     // Off by default: the measured cost of the GPU process in this pane was
     // 231-473 MB, against 21-23 MB without it, with no dropped video frames at
     // 1080p. Set GpuAccel=1 in music.ini to put hardware rendering back.
@@ -74,8 +74,6 @@ struct Settings {
     // the same screen at the same size. Ignored if it no longer fits a display.
     RECT paneRect{};
     bool hasPaneRect{};
-    // Keeps the panel out of the way at launch (tray icon only).
-    bool startHidden{false};
     // The player's own shuffle and repeat state, as the panel last left them.
     // loop: 0 off, 1 repeat all, 2 repeat one. Applied to every page the pane
     // loads, so a restart comes back the way it was left.
@@ -140,6 +138,12 @@ public:
     // Dismiss button prompts, ask the window to close, then make sure the whole
     // process group is gone. Reports which path was taken in *how.
     void shutdown(std::wstring* how = nullptr);
+    // A pane left by a previous island process: verify the PID is still the
+    // Brave window for this profile and take over its DevTools port. The
+    // browser keeps playing across an island restart.
+    bool attachExisting(DWORD pid, int port, const std::wstring& profile);
+    // Close our handles without ending the browser. Used on island exit.
+    void detach();
     DWORD pid() const { return pid_; }
     int debugPort() const { return port_; }
     const std::wstring& profileDir() const { return profile_; }
@@ -272,6 +276,9 @@ Pane& pane();
 cdp::Session& session();
 bool ensurePane(bool mute, std::wstring& error, bool show);
 void stopPane(std::wstring* how);
+// Island exit: drop the DevTools socket and our process handles, leaving the
+// browser and its playback running for the next launch.
+void detachPane();
 int freePort();
 
 // The pane's own player is the only source of now-playing state: Chromium

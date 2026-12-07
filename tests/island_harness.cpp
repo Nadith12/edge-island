@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cwctype>
 #include <fstream>
+#include <iterator>
 #include <vector>
 
 namespace {
@@ -408,6 +409,28 @@ int main() {
     invoke(secondaryDock, Bell, 0.f, 0.f);
     check(harnessCommands.empty(), "a secondary dock without an island does not leak a page action");
     check(page == Page::Network, "a secondary dock without an island leaves the current page alone");
+
+    // A dock on a display with no island of its own still has to open the one
+    // player page. The old close path only recognised the primary dock/island,
+    // so an extra dock window ignored WM_CLOSE and left the process running.
+    View extraDockView(Surface::Dock);
+    HWND extraDockWindow = CreateWindowExW(0, L"EdgeIsland.Native", L"Edge Island Taskbar Test",
+                                           WS_POPUP, 0, 0, 1, 1, nullptr, nullptr, instance, &extraDockView);
+    check(extraDockWindow != nullptr, "a secondary dock window is created for the close check");
+    if (extraDockWindow) {
+        MSG stale{};
+        while (PeekMessageW(&stale, nullptr, WM_QUIT, WM_QUIT, PM_REMOVE)) {}
+        proc(extraDockWindow, WM_CLOSE, 0, 0);
+        MSG quit{};
+        bool quitPosted = false;
+        while (PeekMessageW(&quit, nullptr, 0, 0, PM_REMOVE)) {
+            if (quit.message == WM_QUIT) { quitPosted = true; break; }
+        }
+        check(quitPosted,
+              "closing a secondary dock window exits Edge Island instead of ignoring the close");
+        DestroyWindow(extraDockWindow);
+    }
+
     page = Page::Music;
     island.pageIndex = int(Page::Music);
 
@@ -883,6 +906,166 @@ int main() {
         check(notificationCommand(WindowsNotificationSettings) == NotificationCommand::WindowsSettings, "the settings row dispatches Windows settings");
         check(notificationCommand(Quit) == NotificationCommand::Exit, "the last row dispatches Exit");
         check(notificationCommand(0) == NotificationCommand::None, "an unknown menu id dispatches nothing");
+    }
+
+    // ---- the Network page is the player, not a renamed network card ----
+    {
+        check(int(Page::Network) == 1 && int(Page::Count) == 10, "the Network page still occupies its second tab slot");
+        check(islandTabs[0].action == Music && islandTabs[1].action == Network && islandTabs[2].action == Bell,
+              "the island's tab order is unchanged around Network");
+        check(islandTabs[1].icon == 0xe774, "the Network tab still uses the globe icon");
+        page = Page::Music;
+        island.pageIndex = int(Page::Music);
+        island.width = 416.f;
+        island.height = fullHeight();
+        island.hits.clear();
+        {
+            Bitmap surface(416, int(fullHeight()), PixelFormat32bppPARGB);
+            Graphics graphics(&surface);
+            Canvas canvas{graphics};
+            drawCard(canvas);
+        }
+        bool coverHit = false;
+        for (auto& hit : island.hits) if (hit.action == Music) coverHit = true;
+        check(coverHit, "the island's Music-page cover is a hit-testable Music entry point");
+        page = Page::Network;
+        check(fullHeight() == music::ui::PageHeight, "the Network page grows to the player's measured height");
+
+        music::ui::testReset();
+        page = Page::Music;
+        island.pageIndex = int(Page::Music);
+        focusIsland(island);
+        lastStats = 12345;
+        selectPage(Page::Network);
+        check(page == Page::Network && island.pageIndex == int(Page::Network),
+              "selecting Network still selects the same page slot");
+        check(lastStats == 12345, "selecting Network no longer samples the old network stats");
+        check(music::ui::testOpenCount() == 1, "selecting Network opens the player's one surface");
+
+        page = Page::Music;
+        island.pageIndex = int(Page::Music);
+        openPlayerPage(island);
+        check(page == Page::Network, "the cover Music tile opens the Network player page");
+        page = Page::Music;
+        island.pageIndex = int(Page::Music);
+        invoke(island, Music, 0.f, 0.f);
+        check(page == Page::Network, "the island cover Music action opens the Network player page");
+        page = Page::Music;
+        island.pageIndex = int(Page::Music);
+        invoke(island, int(TabFirst) + int(Page::Network), 0.f, 0.f);
+        check(page == Page::Network, "the bell menu's Music target is the Network page");
+        page = Page::Music;
+        island.pageIndex = int(Page::Music);
+        View dockOnly(Surface::Dock);
+        dockOnly.device = L"\\\\?\\DISPLAY#ITEM6-NO-ISLAND";
+        dockOnly.screen = island.screen;
+        invoke(dockOnly, Music, 0.f, 0.f);
+        check(page == Page::Network,
+              "the cover Music tile on a dock without an island still opens the one player page");
+
+        music::ui::State player;
+        player.track.has = true;
+        player.track.playing = true;
+        player.track.title = L"Test track";
+        player.track.artist = L"Test artist";
+        player.track.position = 30;
+        player.track.duration = 120;
+        player.flags.valid = true;
+        player.flags.shuffle = true;
+        player.flags.loop = 2;
+        player.paneAlive = true;
+        player.paneVisible = false;
+        player.library.everSynced = true;
+        player.library.lists = {{L"One", L"1", L"music", false}, {L"Two", L"2", L"video", false},
+                                {L"Both", L"3", L"music", true}, {L"Four", L"4", L"video", false},
+                                {L"Five", L"5", L"music", false}};
+        player.library.reads = {{L"music", L"music.youtube.com", L"", L"", L"out", L"", 0, 0, false},
+                                {L"video", L"www.youtube.com", L"", L"", L"out", L"", 0, 0, false}};
+        player.library.status = L"Test status";
+        music::ui::testSetState(player);
+
+        page = Page::Network;
+        island.pageIndex = int(Page::Network);
+        island.width = 416.f;
+        island.height = music::ui::PageHeight;
+        island.hot = 0;
+        island.hits.clear();
+        {
+            Bitmap surface(416, int(music::ui::PageHeight), PixelFormat32bppPARGB);
+            Graphics graphics(&surface);
+            Canvas canvas{graphics};
+            drawCard(canvas);
+        }
+        auto playerHit = [&](int action) {
+            for (auto& hit : island.hits) if (hit.action == action) return true;
+            return false;
+        };
+        check(playerHit(PlayerPrevious) && playerHit(PlayerPlay) && playerHit(PlayerNext),
+              "previous, play and next are hit-testable on the Network page");
+        check(playerHit(PlayerShuffle) && playerHit(PlayerLoop),
+              "shuffle and repeat are hit-testable on the Network page");
+        check(playerHit(PlayerSync) && playerHit(PlayerPane),
+              "Sync and the pane button are hit-testable on the Network page");
+        check(playerHit(PlayerSignInMusic) && playerHit(PlayerSignInVideo),
+              "each origin's sign-in row is hit-testable on the Network page");
+        check(playerHit(PlayerRowFirst) && playerHit(PlayerRowFirst + 1),
+              "the playlist rows are hit-testable on the Network page");
+        check(!playerHit(PlayerRowFirst + 4), "only the four visible playlist rows take clicks");
+        check(PlayerPrevious > NoticeBannerOpen && int(PlayerGetBrave) < int(ToastAllowFirst),
+              "the player's fixed controls keep clear of the notice and toast menu ids");
+        check(int(PlayerRowFirst) > int(ToastAllowFirst),
+              "the playlist row ids do not collide with the toast app menu ids");
+        const float cardLeft = (island.width - music::ui::PageWidth) / 2.f;
+        const float cardRight = cardLeft + music::ui::PageWidth;
+        bool inside = true;
+        for (auto& hit : island.hits)
+            if (hit.rect.X < cardLeft || hit.rect.Y < 0 || hit.rect.X + hit.rect.Width > cardRight ||
+                hit.rect.Y + hit.rect.Height > music::ui::PageHeight) inside = false;
+        check(inside, "every player control fits the island's 400 px card");
+
+        music::ui::testReset();
+        music::ui::testSetState(player);
+        cardAction(PlayerPrevious);
+        check(music::ui::testTransportAction() == int(music::Transport::Previous), "the page's previous control drives the previous transport command");
+        cardAction(PlayerPlay);
+        check(music::ui::testTransportAction() == int(music::Transport::Toggle), "the page's play control drives the toggle transport command");
+        cardAction(PlayerNext);
+        check(music::ui::testTransportAction() == int(music::Transport::Next), "the page's next control drives the next transport command");
+        cardAction(PlayerShuffle);
+        cardAction(PlayerLoop);
+        check(music::ui::testShuffleCount() == 1 && music::ui::testLoopCount() == 1,
+              "the page's shuffle and repeat controls drive the page's own state");
+        cardAction(PlayerSync);
+        cardAction(PlayerPane);
+        check(music::ui::testSyncCount() == 1 && music::ui::testPaneCount() == 1,
+              "the page's Sync and pane controls are wired");
+        cardAction(PlayerSignInMusic);
+        cardAction(PlayerSignInVideo);
+        check(music::ui::testSignInCount() == 2, "the page's per-origin sign-in rows open their own origin");
+        cardAction(PlayerRowFirst + 2);
+        check(music::ui::testPlayIndex() == 2, "clicking a playlist row plays that list");
+
+        std::ifstream cardsSource("src/cards.inl", std::ios::binary);
+        std::string cardsText;
+        if (cardsSource) cardsText.assign(std::istreambuf_iterator<char>(cardsSource), std::istreambuf_iterator<char>());
+        check(!cardsText.empty(), "the replacement source is readable for the regression check");
+        // The braced case is the drawCard body; the earlier fullHeight case
+        // is a one-line return and must not be mistaken for it.
+        size_t netStart = cardsText.find("case Page::Network:{");
+        size_t netEnd = cardsText.find("case Page::Settings:", netStart);
+        check(netStart != std::string::npos && netEnd != std::string::npos, "the Network page body is present");
+        if (netStart != std::string::npos && netEnd != std::string::npos) {
+            std::string body = cardsText.substr(netStart, netEnd - netStart);
+            check(body.find("stats.network") == std::string::npos, "the Network page no longer paints a network name");
+            check(body.find("No active connection") == std::string::npos, "the old no-connection text is gone");
+            check(body.find("speed(stats.") == std::string::npos, "the Network page no longer paints network speeds");
+            check(body.find("music::ui::state()") != std::string::npos, "the Network page paints the player state");
+            check(body.find("PlayerPlay") != std::string::npos, "the player transport is in the Network page body");
+            check(body.find("L\"Both\"") != std::string::npos, "the playlist list paints its Both tag");
+            check(body.find("L\"YouTube Music\"") != std::string::npos, "the playlist list paints its YouTube Music tag");
+            check(body.find("YouTube is not signed in here") != std::string::npos, "the YouTube sign-in row is in the page body");
+            check(body.find("L\"Network\"") != std::string::npos, "the page keeps its Network label");
+        }
     }
 
     ini.clear();

@@ -1,6 +1,6 @@
 # Edge Island
 
-Edge Island is a Windows shell replacement that turns the taskbar into a rounded island at the top of the screen and a compact dock at the bottom. It brings media playback, notifications, network status, clipboard history, a file shelf, widgets, display and audio controls, and screen capture together in one place. Right-clicking a dock icon opens a Windows-style app menu in Edge Island's own style, and the dock's bell opens Windows' real notification centre.
+Edge Island is a Windows shell replacement that turns the taskbar into a rounded island at the top of the screen and a compact dock at the bottom. It brings media playback, notifications, a music player, clipboard history, a file shelf, widgets, display and audio controls, and screen capture together in one place. Right-clicking a dock icon opens a Windows-style app menu in Edge Island's own style, and the dock's bell opens Windows' real notification centre.
 
 ![Edge Island settings](docs/edge-island-settings.png)
 
@@ -12,7 +12,7 @@ Edge Island is a Windows shell replacement that turns the taskbar into a rounded
 
 ## Install
 
-1. Download **`EdgeIsland-1.3.7-win64.zip`** from the release.
+1. Download **`EdgeIsland-1.4.0-win64.zip`** from the release.
 2. Extract **`EdgeIslandSetup.exe`** anywhere and run it.
 3. Edge Island opens on the taskbar. That is the whole install.
 
@@ -24,11 +24,11 @@ Windows may show **“Windows protected your PC”** because this community buil
 
 ### Upgrade
 
-Download the newer release, run its **`EdgeIslandSetup.exe`**, and let it replace the installed copy. Setup stops the running copy, stages the complete new installation next to it, swaps it into place, removes any legacy notification identity from 1.3.3 or earlier, and starts the new version. Settings live in **`%LOCALAPPDATA%\EdgeIsland\settings.ini`** and survive upgrades.
+Download the newer release, run its **`EdgeIslandSetup.exe`**, and let it replace the installed copy. Setup stops the running copy, stages the complete new installation next to it, swaps it into place, removes any legacy notification identity from 1.3.3 or earlier, and starts the new version. It also stops and removes the retired standalone **Edge Island Music** app and its Start-menu shortcut; the Brave profile, cached libraries and `music.ini` in **`%LOCALAPPDATA%\EdgeIsland\music`** are kept. Settings live in **`%LOCALAPPDATA%\EdgeIsland\settings.ini`** and survive upgrades.
 
 ### Uninstall
 
-Run **`EdgeIslandSetup.exe --uninstall`** (the same setup executable). It stops Edge Island, removes any legacy Edge Island notification identity, removes the desktop shortcut, removes the per-user startup entry and deletes the installed folder. It does not need administrator rights. It leaves saved settings in **`%LOCALAPPDATA%\EdgeIsland`**; delete that folder if you also want to erase settings.
+Run **`EdgeIslandSetup.exe --uninstall`** (the same setup executable). It stops Edge Island, stops and removes the retired standalone music app, removes any legacy Edge Island notification identity, removes the desktop shortcut, removes the per-user startup entry and deletes the installed folder. It does not need administrator rights. It leaves saved settings and the music profile in **`%LOCALAPPDATA%\EdgeIsland`**; delete that folder if you also want to erase settings and the Brave profile.
 
 If the setup executable is already gone, re-download it and run `--uninstall`; deleting the install folder by hand does not remove an old 1.3.3 identity. Otherwise turn off **Start at sign-in**, delete the **Edge Island** desktop shortcut, and delete **`%LOCALAPPDATA%\Programs\Edge Island`**. Delete **`%LOCALAPPDATA%\EdgeIsland`** too if you also want to erase saved settings and clipboard/shelf history.
 
@@ -48,7 +48,18 @@ Open **Island settings** from the island's gear button, the bell or clock right-
 | Windows toast cleanup (best effort) | **Island settings → Don't show Windows toasts** (off by default) | Edge Island reads the toast, attempts to hide the active banner with `ToastNotifier.Hide`, and removes it from Windows' history with `History.Remove`. The notification still appears in Edge Island's Notices card; use **Allowed apps → Choose** to let a chosen app keep its own banner. This is a post-hoc dismissal, not a pre-display filter, and cross-app hiding is not guaranteed. |
 | App menu on right-click | Right-click any app icon in the dock | A rounded Edge Island menu with the app's Windows-recorded recent destinations, its live windows, and graceful **Close window** / **Close all windows**. See [Right-clicking an app icon](#right-clicking-an-app-icon). |
 | Windows notification centre | Left-click the dock's bell or clock | Opens Windows' own notification centre with the documented Win+N shortcut, falling back to `ms-actioncenter:`. **Shift-click** the bell for Edge Island's own Notices. **Right-click** the bell or clock for the one small menu that holds Island settings, Quick controls, Music, notices and Exit. |
+| Music player | Island **Network** tab, the island cover **Music** tile, or the bell/clock **Music** row | Opens the one player page: transport, shuffle/repeat, now playing, Sync, both libraries and per-origin sign-in. The Brave pane stays hidden and playback survives hide and island restart. |
 | Island/taskbar right-click | Right-click the island, its bars or an empty part of the dock | Nothing. The island context menu is gone. The four commands it held are in the bell/clock menu; Exit is also on the tray icon. |
+
+## Music player
+
+The island's **Network** tab is the music player. Its slot, globe icon and label are unchanged; only the page body changed. The page has previous / play-pause / next, shuffle and repeat, the now-playing line, **Sync**, the merged **Both** / **YouTube** / **YouTube Music** playlist list, one sign-in row per origin that needs it, and a pane button.
+
+The same page is opened by the island's Music-page cover, the dock cover **Music** tile and the bell/clock **Music** row; there is no other Brave player surface. (The separate **Music** tab remains the island's pre-existing system-media page; it is not a second copy of this player.) The Brave pane is a top-level tool window (no taskbar button, no Alt+Tab) on the same `%LOCALAPPDATA%\EdgeIsland\music\brave-profile` and `music.ini`. It stays hidden during playback, is placed under the island when shown, and keeps playing when hidden. Closing the island detaches it; the next launch attaches to the same browser and playback continues. **Sync** reads YouTube and YouTube Music separately, so each origin can be signed in on its own.
+
+The page is 400 px wide and 430 px tall (the island's normal grow-down; the old Network page was 154 px). It fits the 124 px now-playing card with five 32 px transport buttons, two per-origin sign-in slots on a 28 px pitch (26 px rows), four visible playlist slots on a 32 px pitch (30 px rows) with wheel scroll, and a compact filter/status footer. The 430 px total is the 206 px header/now-playing/label stack, 56 px for both sign-in pitches, 128 px for four playlist pitches and the footer to 430; the old 154 px page could not fit that stack. The earlier standalone panel's 64 px pane-memory card was dropped to make that fit, and its six playlist rows are now four visible with the rest scrollable. No required control was dropped. There is no Stop button: close the pane from its own window if you need to end it; closing the island only hides/detaches it.
+
+The standalone `EdgeIslandMusic.exe` is retired. Setup stops and removes it (and its Start-menu shortcut) on upgrade; `%LOCALAPPDATA%\EdgeIsland\music` (the Brave profile, cached libraries and `music.ini`) is kept.
 
 ## Right-clicking an app icon
 
@@ -68,9 +79,9 @@ Pin and unpin are absent for the same reason. Windows 11 no longer honours the s
 ## The notification button
 
 - **Left-click** the dock's bell, or the clock: Windows' own notification centre. Edge Island sends the documented **Win+N** shortcut, waits for the shell's flyout to own the foreground, and falls back to `ms-actioncenter:` if the key was refused. If the centre is already open, the same click closes it. If both routes are refused, Edge Island posts a notice saying so rather than pretending it opened.
-- **Right-click** the bell or the clock: one small menu holding **Island settings**, **Quick controls**, **Music**, **Edge Island notifications**, **Windows notification settings** and **Exit Edge Island**.
+- **Right-click** the bell or the clock: one small menu holding **Island settings**, **Quick controls**, **Music**, **Edge Island notifications**, **Windows notification settings** and **Exit Edge Island**. **Music** opens the island's Network player page; there is no separate player window.
 - **Right-click the tray icon** opens the same menu, which is Exit's second home.
-- **Hit-testing** uses the point Windows reports with the right-click — `WM_CONTEXTMENU`'s screen coordinates, converted to the dock's client space — so a real click resolves to the button the pointer is over. Version 1.3.6 compared those screen coordinates against client-space rectangles, which made every real right-click resolve to nothing; 1.3.7 converts the point first, and the harness checks the conversion.
+- **Hit-testing** uses the point Windows reports with the right-click — `WM_CONTEXTMENU`'s screen coordinates, converted to the dock's client space — so a real click resolves to the button the pointer is over. Version 1.3.6 compared those screen coordinates against client-space rectangles, which made every real right-click resolve to nothing; 1.3.7 converts the point first, 1.4.0 keeps that conversion untouched, and the harness checks it.
 - **Shift-click** the bell: Edge Island's own Notices page.
 - **The island and the dock surface have no context menu.** Right-clicking the island, its bars, or an empty part of the dock now raises nothing at all. Right-click an app icon for that app's menu, or the bell/clock for the menu above. Nothing from the old island menu was dropped; the four commands moved there.
 - The **bell tab inside the island** still opens Edge Island's Notices page, and clicking a notification banner still opens that notification. The click-to-open behaviour that the Notices card relies on is unchanged.
@@ -114,11 +125,11 @@ The allow list stores exact AUMIDs under `[Notifications]` in `settings.ini`; it
 
 | File | Contents |
 | --- | --- |
-| `EdgeIsland-1.3.7-win64.zip` | **`EdgeIslandSetup.exe`** only. This is the complete per-user installer. |
-| `EdgeIsland-1.3.7-source.zip` | Source, tests, package assets, build scripts and this README. |
+| `EdgeIsland-1.4.0-win64.zip` | **`EdgeIslandSetup.exe`** only. This is the complete per-user installer. |
+| `EdgeIsland-1.4.0-source.zip` | Source, tests, package assets, build scripts and this README. |
 | `SHA256SUMS.txt` | SHA-256 of both release archives. |
 
-The app reports its version in **Island settings** (next to the title) and in the tray icon tooltip: **Edge Island 1.3.7**. Setup reports **1.3.7** in its file properties.
+The app reports its version in **Island settings** (next to the title) and in the tray icon tooltip: **Edge Island 1.4.0**. Setup reports **1.4.0** in its file properties.
 
 ## Build from source
 
@@ -157,14 +168,14 @@ The source archive includes `tests/`, including the harness. The full MSIX packa
 
 ### Tests
 
-The harness includes the production `main.cpp`, so its settings, layout and menu-placement checks run against the real code. It reports **300 checks**. Measured on this machine, the 1.3.4 tree's harness reports **252**; the 1.3.5–1.3.7 work adds **48** checks: menu placement at all four work-area edges and the height budget, eleven keyboard mappings and hook pass-through cases, ten right-click routing cases that prove the island menu is unreachable, the bell menu's six commands across eight rows, seven command-mapping cases for those rows, and eight cases for the screen-to-client conversion of a real context-menu point, including a valid negative coordinate on a left-hand monitor. The **221** figure in the 1.3.4 notes did not match the harness that was actually shipped: that tests folder already contained 31 more assertions than the note claimed, and none were removed. The count below is measured, not asserted.
+The harness includes the production `main.cpp`, so its settings, layout and menu-placement checks run against the real code. It reports **341 checks**. Measured on this machine, the 1.3.4 tree's harness reports **252**; the 1.3.5–1.3.7 work adds **48** checks: menu placement at all four work-area edges and the height budget, eleven keyboard mappings and hook pass-through cases, ten right-click routing cases that prove the island menu is unreachable, the bell menu's six commands across eight rows, seven command-mapping cases for those rows, and eight cases for the screen-to-client conversion of a real context-menu point, including a valid negative coordinate on a left-hand monitor. Version 1.4.0 adds **41** checks: the Network page keeps its slot, globe icon and order; the player's transport, shuffle/repeat, Sync, pane and per-origin sign-in controls and playlist rows are hit-testable in the real 400×430 card inside the 416 px island; the cover and bell paths select the same Network page; selecting it no longer samples network stats; source assertions prove the old network name, connection text and speeds are gone; a secondary dock window's close still exits instead of being ignored; a dock-only cover entry falls back to the primary island's one player page; and the player's fixed and playlist-row action ids stay clear of the toast menu ids. The **221** figure in the 1.3.4 notes did not match the harness that was actually shipped: that tests folder already contained 31 more assertions than the note claimed, and none were removed. The count below is measured, not asserted.
 
 ```bat
 tests\build_harness.cmd
 work\island_harness8.exe
 ```
 
-It reports **300 checks passed, 0 failed** on this machine. The harness covers:
+It reports **341 checks passed, 0 failed** on this machine. The harness covers:
 
 - notification delivery while suppression is active (payload retention),
 - per-app allow-list decisions and exact AUMID matching,
@@ -203,13 +214,13 @@ The source archive ships `tests/island_harness.cpp` and `tests/build_harness.cmd
 
 ## Source layout
 
-- `src/` — the app (`main.cpp`, dock, island, cards, content, clipboard, capture, text and system integration). `src/toasts.cpp` is the toast database reader and suppression filter; `src/appmenu.cpp` is the styled right-click app menu and the notification-centre route.
-- `tests/` — the 221-check harness and its build script.
+- `src/` — the app (`main.cpp`, dock, island, cards, content, clipboard, capture, text and system integration). `src/toasts.cpp` is the toast database reader and suppression filter; `src/appmenu.cpp` is the styled right-click app menu and the notification-centre route. `src/music/` is the music engine and the Network-page player module; it is compiled into `EdgeIsland.exe`.
+- `tests/` — the 341-check harness and its build script.
 - `package/` — legacy `NotificationAccess.cpp`, sparse identity manifest and artwork (not used by the distributed setup).
 - `build.cmd` — app and legacy notification-helper build.
 - `desktop-setup.ps1` — one-step per-user setup build.
 - `package.cmd` — full MSIX build for local testing only.
 - `release.ps1` — app-only and source release archives plus checksums.
-- `docs/` — README screenshots.
+- `docs/` — README screenshots and the music stage notes.
 
 Edge Island is a local Windows utility; it has no installer service, background updater or telemetry.

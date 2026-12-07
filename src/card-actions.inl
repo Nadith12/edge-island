@@ -1,13 +1,13 @@
 void pulseCard(){
     if(content::recording())content::checkRecording();
     if(anyIslandOpen()){
-        Page livePage=anyIslandPage(Page::Widgets)?Page::Widgets:
-            anyIslandPage(Page::Network)?Page::Network:
-            anyIslandPage(Page::Calls)?Page::Calls:
-            anyIslandPage(Page::Notices)?Page::Notices:page;
-        if((livePage==Page::Widgets || livePage==Page::Network) && GetTickCount64()-lastStats>=950){stats=instruments::sample(livePage==Page::Widgets);lastStats=GetTickCount64();}
-        if(livePage==Page::Calls)devices=instruments::calls();if(livePage==Page::Notices){static ULONGLONG last{};if(GetTickCount64()-last>10000){last=GetTickCount64();instruments::connectNotices(island.hwnd,false);}}
-        if(livePage==Page::Widgets && !city.empty() && GetTickCount64()-lastWeather>=1800000)weatherRefresh();
+        // The Network page is the player. Tick it independently of Widgets so a
+        // second island showing Widgets cannot starve its one-second refresh.
+        if(anyIslandPage(Page::Widgets) && GetTickCount64()-lastStats>=950){stats=instruments::sample(true);lastStats=GetTickCount64();}
+        if(anyIslandPage(Page::Network))music::ui::tick();
+        if(anyIslandPage(Page::Calls))devices=instruments::calls();
+        if(anyIslandPage(Page::Notices)){static ULONGLONG last{};if(GetTickCount64()-last>10000){last=GetTickCount64();instruments::connectNotices(island.hwnd,false);}}
+        if(anyIslandPage(Page::Widgets) && !city.empty() && GetTickCount64()-lastWeather>=1800000)weatherRefresh();
         renderIslands();
     }
     if(GetTickCount64()>=messageUntil)feedback.clear();
@@ -128,6 +128,9 @@ void cardAction(int id){
         }else if((INT_PTR)ShellExecuteW(nullptr,L"open",path.c_str(),nullptr,nullptr,SW_SHOWNORMAL)<=32)cardFeedback(L"Shortcut target is unavailable");
         renderIslands();return;
     }
+    if(id>=PlayerRowFirst && id<PlayerRowFirst+500){
+        music::ui::playIndex(id-PlayerRowFirst);renderIslands();return;
+    }
     if(id>=CaptureTargetFirst && id<CaptureTargetFirst+64){
         int target=id-CaptureTargetFirst-1;
         auto monitors=screen::displays();
@@ -196,6 +199,17 @@ void cardAction(int id){
     case MicMute:instruments::muteMic();devices=instruments::calls();break;
     case MicTest:case SpeakerTest:instruments::testAudio(id==MicTest);devices=instruments::calls();break;
     case CameraCheck:if(instruments::cameraImage())instruments::clearCamera();else instruments::cameraCheck(activeIsland->hwnd);break;
+    case PlayerPrevious:music::ui::transport(music::Transport::Previous);break;
+    case PlayerPlay:music::ui::transport(music::Transport::Toggle);break;
+    case PlayerNext:music::ui::transport(music::Transport::Next);break;
+    case PlayerShuffle:music::ui::toggleShuffle();break;
+    case PlayerLoop:music::ui::cycleLoop();break;
+    case PlayerSync:music::ui::syncNow();break;
+    case PlayerPane:music::ui::togglePane();break;
+    case PlayerSignInMusic:music::ui::signIn(L"music");break;
+    case PlayerSignInVideo:music::ui::signIn(L"video");break;
+    case PlayerRetry:music::ui::syncNow();break;
+    case PlayerGetBrave:music::ui::openBrave();break;
     }
     updateCardTimer();renderIslands();render(panel);
 }

@@ -1,5 +1,7 @@
 # Edge Island Music — stage 3
 
+> **Superseded by 1.4.0:** the standalone panel was retired; the same engine now draws the island's Network page. This file records the earlier stage.
+
 Three pieces: the island's Music entry now opens this panel, the DRM question is
 answered with evidence, and the pane remembers where it was. Everything was
 built on top of the tree that landed items 10–12 (version 1.3.6); nothing in it

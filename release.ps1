@@ -1,7 +1,7 @@
 $ErrorActionPreference = 'Stop'
 Set-Location -LiteralPath $PSScriptRoot
 
-$Version = '1.3.7'
+$Version = '1.4.0'
 $Release = Join-Path $PSScriptRoot 'release'
 $AppZip = Join-Path $Release "EdgeIsland-$Version-win64.zip"
 $SourceZip = Join-Path $Release "EdgeIsland-$Version-source.zip"

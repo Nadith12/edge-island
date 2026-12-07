@@ -11,8 +11,8 @@ using Windows.Management.Deployment;
 [assembly: AssemblyTitle("Edge Island Setup")]
 [assembly: AssemblyDescription("Edge Island Setup")]
 [assembly: AssemblyProduct("Edge Island")]
-[assembly: AssemblyInformationalVersion("1.3.7")]
-[assembly: AssemblyFileVersion("1.3.7.0")]
+[assembly: AssemblyInformationalVersion("1.4.0")]
+[assembly: AssemblyFileVersion("1.4.0.0")]
 
 internal static class DesktopSetup
 {
@@ -21,6 +21,11 @@ internal static class DesktopSetup
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs");
     static readonly string Folder = Path.Combine(LocalPrograms, "Edge Island");
     static readonly string App = Path.Combine(Folder, "EdgeIsland.exe");
+    // The retired standalone player. Only this folder and its Start-menu
+    // shortcut are removed; the Brave profile and music.ini in
+    // %LOCALAPPDATA%\EdgeIsland\music are the player's state and stay.
+    static readonly string LegacyMusicFolder = Path.Combine(LocalPrograms, "Edge Island Music");
+    static readonly string LegacyMusicApp = Path.Combine(LegacyMusicFolder, "EdgeIslandMusic.exe");
     static readonly string LogPath = Path.Combine(Path.GetTempPath(), "EdgeIslandSetup.log");
 
     static void Log(string message)
@@ -86,6 +91,54 @@ internal static class DesktopSetup
     {
         Directory.CreateDirectory(Path.GetDirectoryName(path));
         File.WriteAllBytes(path, bytes);
+    }
+
+    static void CloseLegacyMusic()
+    {
+        foreach (var process in Process.GetProcessesByName("EdgeIslandMusic"))
+        {
+            try
+            {
+                bool ours = false;
+                try
+                {
+                    string module = process.MainModule.FileName;
+                    ours = String.Equals(module, LegacyMusicApp, StringComparison.OrdinalIgnoreCase) ||
+                           module.StartsWith(LegacyMusicFolder + Path.DirectorySeparatorChar,
+                                             StringComparison.OrdinalIgnoreCase);
+                }
+                catch (Exception) { }
+                if (!ours) continue;
+                try { process.CloseMainWindow(); } catch (Exception) { }
+                if (!process.WaitForExit(3000)) process.Kill();
+                process.WaitForExit(3000);
+            }
+            catch (Exception)
+            {
+                // The process may already be exiting or its module may be denied.
+            }
+            finally
+            {
+                process.Dispose();
+            }
+        }
+    }
+
+    static void RemoveLegacyMusic()
+    {
+        try
+        {
+            if (Directory.Exists(LegacyMusicFolder)) Directory.Delete(LegacyMusicFolder, true);
+        }
+        catch (Exception) { }
+        try
+        {
+            string shortcut = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.StartMenu),
+                "Programs", "Edge Island Music.lnk");
+            if (File.Exists(shortcut)) File.Delete(shortcut);
+        }
+        catch (Exception) { }
     }
 
     static void CloseRunningCopy()
@@ -179,6 +232,11 @@ internal static class DesktopSetup
             // Complete staging before touching the working installation. If a copy
             // fails, the old install remains untouched and the stage is removed.
             Step("Stopping the running copy of Edge Island", CloseRunningCopy);
+            // The old music app owned the same Brave profile. Stop it before the
+            // new single-exe player starts so two browsers cannot share the
+            // profile and the old tray icon cannot linger.
+            Step("Stopping the retired music player", CloseLegacyMusic);
+            Step("Removing the retired music player", RemoveLegacyMusic);
             if (Directory.Exists(Folder))
             {
                 Step("Moving the previous installation aside", () =>
@@ -272,6 +330,8 @@ internal static class DesktopSetup
     static void Uninstall()
     {
         Step("Stopping Edge Island", CloseRunningCopy);
+        Step("Stopping the retired music player", CloseLegacyMusic);
+        Step("Removing the retired music player", RemoveLegacyMusic);
         Step("Removing the notification identity", RemovePackage);
         Step("Removing the startup entry", RemoveStartup);
         try

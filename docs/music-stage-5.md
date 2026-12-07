@@ -1,5 +1,7 @@
 # Edge Island Music — stage 5: switching mid-track, memory ceiling, shuffle and loop
 
+> **Superseded by 1.4.0:** the standalone panel was retired; the same engine now draws the island's Network page and the panel's shuffle/loop state is part of that page. This file records the earlier stage.
+
 Second session with the panel. Three things, all inside `src\music` and the panel.
 The dock restructure planned in another chat does not touch these files.
 
