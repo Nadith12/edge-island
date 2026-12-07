@@ -82,40 +82,17 @@ std::wstring documentScriptSource() {
               L"}catch(e){}},600);";
     source += L"var attempts=0,started=false;"
               L"var timer=setInterval(function(){try{attempts++;"
-              // The switch driver owns playlist starts; a page the app is about
-              // to drive must not also press a button and start it twice.
-              L"if(window.__eimListStart){clearInterval(timer);return;}"
               L"var p=document.querySelector('#movie_player');"
               L"var state=(p&&p.getPlayerState)?p.getPlayerState():99;"
               L"var v=document.querySelector('video');"
-              L"var href=document.location.href;"
-              // The guide rail also contains a ytmusic-play-button-renderer, and
-              // pressing it only toggles the old queue. The playlist's own big
-              // button lives in its header; drive that one. A watch URL can
-              // still show a playlist header when the SPA kept the old player
-              // and only swapped the browse content, so the header decides
-              // this is a list page, not the URL alone.
-              L"var hp=document.querySelector('ytmusic-responsive-header-renderer ytmusic-play-button-renderer,"
-              L"ytmusic-editable-playlist-detail-header-renderer ytmusic-play-button-renderer');"
-              // A playlist page is a deliberate "play this list", including when
-              // another track is already playing. Old audio must not count as
-              // success there, or a switch keeps the previous track forever.
-              L"var listPage=href.indexOf('/playlist?')>=0||!!hp;"
-              L"if(!listPage&&(state===1||(v&&v.currentTime>0.5))){started=true;}"
+              L"if(state===1||(v&&v.currentTime>0.5)){started=true;}"
               L"if(started||attempts>28){clearInterval(timer);return;}"
-              L"if(listPage&&hp&&hp.click){window.__eimListStart=1;"
-              L"(hp.querySelector('button')||hp).click();return;}"
+              // Playlist starts belong to the trusted switch driver. This script
+              // only resumes a watch page that opened paused.
+              L"var href=document.location.href;"
               L"var watching=href.indexOf('/watch')>=0&&href.indexOf('v=')>=0;"
               L"if(watching&&p&&p.playVideo){p.playVideo();return;}"
-              // YouTube's playlist page now renders rows as yt-lockup-view-model;
-              // the old ytd-playlist-video-renderer selector finds nothing there.
-              // Its first visible watch link is the Play all link, which starts
-              L"var n=document.querySelector('ytd-playlist-video-renderer a#thumbnail,ytd-playlist-video-renderer a#video-title');"
-              L"if(!n){var links=document.querySelectorAll('ytmusic-playlist-shelf-renderer a[href*=\"/watch?v=\"],ytd-playlist-video-renderer a[href*=\"/watch?v=\"]');"
-              L"for(var i=0;i<links.length;i++){if(links[i].offsetWidth||links[i].offsetHeight){n=links[i];break;}}}"
-              L"if(n){window.__eimListStart=1;n.click();return;}"
-              L"if(p&&p.playVideo){p.playVideo();return;}"
-              L"if(v&&v.play){var r=v.play();if(r&&r.catch)r.catch(function(){});}"
+              L"if(watching&&v&&v.play){var r=v.play();if(r&&r.catch)r.catch(function(){});}"
               L"}catch(e){}},700);";
     source += L"}catch(e){}})();";
     return source;
@@ -778,10 +755,6 @@ std::vector<std::wstring> fields(const std::wstring& value) {
 }
 
 // Drives the chosen playlist after the page has loaded. YouTube Music's SPA
-// keeps the old player when only the browse page changes, so the new list has
-// to be started through its own header button. This runs after navigation and
-// checks the player actually moved to a track in the requested list.
-// Drives the chosen playlist after the page has loaded. YouTube Music's SPA
 // keeps the old player when only the browse page changes, and on a cold open it
 // can restore that list's last track instead of its first. Selecting a playlist
 // therefore always presses the playlist's own Play control once, then waits for
@@ -790,7 +763,6 @@ bool startPlaylist(const Playlist& playlist, int version) {
     if (playlist.id.empty()) return false;
     std::string script = R"JS((function(){try{
 var want=__WANT__;
-if(window.__eimListStart!==want)window.__eimListStart=want;
 var href=document.location.href||'';
 var p=document.querySelector('#movie_player');
 var data=(p&&p.getVideoData)?p.getVideoData():null;
@@ -822,6 +794,7 @@ if(!clicked&&rows>0){
   if(hp&&hp.click){
     window.__eimClickedFor=want;
     window.__eimBeforeVid=vid;
+    window.__eimClickAt=Date.now();
     var aria=hp.getAttribute('aria-label')||'';
     (hp.querySelector('button')||hp).click();
     return 'header|'+vid+'|'+list+'|'+rows+'|'+title+'|'+first+'|'+aria;
@@ -838,8 +811,20 @@ if(!clicked&&rows>0){
     }
   }
 }
-var moved=clicked&&vid&&window.__eimBeforeVid&&vid!==window.__eimBeforeVid;
-if(playing&&vid&&list===want&&((!clicked&&!hp)||moved||(clicked&&first&&vid===first)))
+var moved=!!(vid&&((window.__eimBeforeVid&&vid!==window.__eimBeforeVid)||(first&&vid===first)));
+// One fallback if the header control did not take: press the first row of the
+// requested list. Never repeat it, so a slow page cannot be re-triggered.
+if(clicked&&!moved&&rows>0&&first&&window.__eimRowTried!==want&&Date.now()-(window.__eimClickAt||0)>2500){
+  window.__eimRowTried=want;
+  for(var k=0;k<links.length;k++){
+    var hk=links[k].getAttribute('href')||'';
+    if(hk.indexOf('list='+want)>=0&&(links[k].offsetWidth||links[k].offsetHeight)){
+      links[k].click();
+      return 'row|'+vid+'|'+list+'|'+rows+'|'+title+'|'+first+'|'+first;
+    }
+  }
+}
+if(playing&&vid&&list===want&&(clicked?moved:(!hp)))
   return 'done|'+vid+'|'+list+'|'+rows+'|'+title+'|'+first+'|'+member;
 if(vid&&list===want&&state===2&&p&&p.playVideo){p.playVideo();return 'resume|'+vid+'|'+list+'|'+rows+'|'+title+'|'+first+'|'+member;}
 return 'wait|'+vid+'|'+list+'|'+rows+'|'+title+'|'+first+'|'+(clicked?1:0);
@@ -848,7 +833,7 @@ return 'wait|'+vid+'|'+list+'|'+rows+'|'+title+'|'+first+'|'+(clicked?1:0);
     const auto at = script.find("__WANT__");
     if (at != std::string::npos) script.replace(at, 8, want);
     const std::wstring expression(script.begin(), script.end());
-    const unsigned long long deadline = GetTickCount64() + 12000;
+    const unsigned long long deadline = GetTickCount64() + 8000;
     std::wstring firstRow;
     int polls = 0;
     while (GetTickCount64() < deadline) {
@@ -863,7 +848,7 @@ return 'wait|'+vid+'|'+list+'|'+rows+'|'+title+'|'+first+'|'+(clicked?1:0);
                 continue;
             }
         }
-        if (++polls == 1 || polls % 10 == 0)
+        if (++polls == 1)
             trace((L"playlist.poll " + result.substr(0, 160)).c_str());
         const auto f = fields(result);
         if (!f.empty() && (f[0] == L"header" || f[0] == L"row") && f.size() > 5)
@@ -919,6 +904,9 @@ void performOpen(const Request& request, int version) {
                 currentSession.navigate(url, error, 15000);
             }
             trace(L"switch.navigated");
+            // Give the new document a chance to install and its page script a
+            // first chance to press the list before the driver acts.
+            std::this_thread::sleep_for(std::chrono::milliseconds(700));
         }
     }
     if (superseded(version)) return;
