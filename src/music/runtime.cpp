@@ -87,11 +87,28 @@ std::wstring documentScriptSource() {
               L"var v=document.querySelector('video');"
               L"if(state===1||(v&&v.currentTime>0.5)){started=true;}"
               L"if(started||attempts>28){clearInterval(timer);return;}"
-              L"if(p&&p.playVideo){p.playVideo();return;}"
+              // A playlist row opens the playlist page, not a watch page. That
+              // page has a player with no selected video, so playVideo() alone
+              // does nothing; click the first row instead. On a watch page keep
+              // pressing the player's own play control.
+              L"var href=document.location.href;"
+              L"var watching=href.indexOf('/watch')>=0&&href.indexOf('v=')>=0;"
+              L"if(watching&&p&&p.playVideo){p.playVideo();return;}"
+              // YouTube's playlist page also has a page-level #play-pause-button,
+              // but it has no selected video; only YouTube Music gets that
+              // button, while YouTube goes on to the playlist row links.
               L"var b=document.querySelector('ytmusic-play-button-renderer,#play-pause-button');"
-              L"if(b&&b.click){b.click();return;}"
+              L"if(href.indexOf('music.youtube.com')>=0&&b&&b.click){b.click();return;}"
+              // YouTube's playlist page now renders rows as yt-lockup-view-model;
+              // the old ytd-playlist-video-renderer selector finds nothing there.
+              // Its first visible watch link is the Play all link, which starts
+              // the first video. Keep the old selectors for pages still on that
+              // markup, and pick a visible generic watch link as the fallback.
               L"var n=document.querySelector('ytd-playlist-video-renderer a#thumbnail,a#video-title-link,a#video-title');"
+              L"if(!n){var links=document.querySelectorAll('a[href*=\"/watch?v=\"]');"
+              L"for(var i=0;i<links.length;i++){if(links[i].offsetWidth||links[i].offsetHeight){n=links[i];break;}}}"
               L"if(n){n.click();return;}"
+              L"if(p&&p.playVideo){p.playVideo();return;}"
               L"if(v&&v.play){var r=v.play();if(r&&r.catch)r.catch(function(){});}"
               L"}catch(e){}},700);";
     source += L"}catch(e){}})();";
