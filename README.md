@@ -157,14 +157,14 @@ The source archive includes `tests/`, including the harness. The full MSIX packa
 
 ### Tests
 
-The harness includes the production `main.cpp`, so its settings, layout and menu-placement checks run against the real code. It reports **298 checks**. Measured on this machine, the 1.3.4 tree's harness reports **252**; the 1.3.5–1.3.7 work adds **46** checks: menu placement at all four work-area edges and the height budget, eleven keyboard mappings and hook pass-through cases, ten right-click routing cases that prove the island menu is unreachable, the bell menu's six commands across eight rows, seven command-mapping cases for those rows, and six cases for the screen-to-client conversion of a real context-menu point, including a valid negative coordinate on a left-hand monitor. The **221** figure in the 1.3.4 notes did not match the harness that was actually shipped: that tests folder already contained 31 more assertions than the note claimed, and none were removed. The count below is measured, not asserted.
+The harness includes the production `main.cpp`, so its settings, layout and menu-placement checks run against the real code. It reports **300 checks**. Measured on this machine, the 1.3.4 tree's harness reports **252**; the 1.3.5–1.3.7 work adds **48** checks: menu placement at all four work-area edges and the height budget, eleven keyboard mappings and hook pass-through cases, ten right-click routing cases that prove the island menu is unreachable, the bell menu's six commands across eight rows, seven command-mapping cases for those rows, and eight cases for the screen-to-client conversion of a real context-menu point, including a valid negative coordinate on a left-hand monitor. The **221** figure in the 1.3.4 notes did not match the harness that was actually shipped: that tests folder already contained 31 more assertions than the note claimed, and none were removed. The count below is measured, not asserted.
 
 ```bat
 tests\build_harness.cmd
 work\island_harness8.exe
 ```
 
-It reports **298 checks passed, 0 failed** on this machine. The harness covers:
+It reports **300 checks passed, 0 failed** on this machine. The harness covers:
 
 - notification delivery while suppression is active (payload retention),
 - per-app allow-list decisions and exact AUMID matching,

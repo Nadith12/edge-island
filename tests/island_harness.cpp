@@ -858,6 +858,8 @@ int main() {
             check(keyboard.x == -1 && keyboard.y == -1, "the keyboard menu sentinel is not converted");
             POINT leftEdge = contextClientPoint(probeWindow, MAKELPARAM(-1, 500));
             check(leftEdge.x == -301 && leftEdge.y == 300, "a real screen x=-1 is converted, not treated as a keyboard menu");
+            check(!keyboardContext(MAKELPARAM(-1, 500)), "a lone x=-1 is a mouse click, not the keyboard sentinel");
+            check(keyboardContext(MAKELPARAM(-1, -1)), "the keyboard sentinel needs both coordinates at -1");
             if (probeWindow) DestroyWindow(probeWindow);
         }
 

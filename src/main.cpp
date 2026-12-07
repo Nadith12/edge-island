@@ -989,10 +989,14 @@ void applyPreference(int action){
     renderDocks(); renderIslands(); render(panel);
 }
 // WM_CONTEXTMENU carries screen coordinates while every other mouse message
-// carries client coordinates. Convert once so the same hit tests work for both.
+// carries client coordinates. Only the pair (-1,-1) is the keyboard sentinel;
+// a single -1 is a real coordinate on a monitor left of or above the primary.
+bool keyboardContext(LPARAM lp){
+    return GET_X_LPARAM(lp)==-1 && GET_Y_LPARAM(lp)==-1;
+}
 POINT contextClientPoint(HWND hwnd,LPARAM lp){
     POINT p{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)};
-    if(p.x!=-1 || p.y!=-1)ScreenToClient(hwnd,&p);
+    if(!keyboardContext(lp))ScreenToClient(hwnd,&p);
     return p;
 }
 // Every surface's right-click resolves here. There is deliberately no island
@@ -1819,7 +1823,7 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
         // The keyboard menu key sends (-1,-1); a mouse right-click sends screen
         // coordinates, so both must be normalised before v->at() is asked.
         int action=v->hot;
-        if(GET_X_LPARAM(lp)!=-1){
+        if(!keyboardContext(lp)){
             POINT hit=contextClientPoint(hwnd,lp);
             action=v->at(float(hit.x)/v->scale,float(hit.y)/v->scale);
         }
