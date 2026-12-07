@@ -21,7 +21,10 @@ std::atomic<bool> syncAgain{};
 std::atomic<bool> signingIn{};
 std::atomic<bool> signInPaneSeen{};
 std::atomic<bool> quitting{};
-std::thread startThread;
+std::atomic<ULONGLONG> syncStartedAt{};
+std::atomic<bool> syncFailed{};
+std::atomic<ULONGLONG> signInStartedAt{};
+constexpr ULONGLONG CheckTimeoutMs = 8000;
 ULONGLONG noticeUntil{};
 std::mutex workerGate;
 std::wstring workerNotice;
@@ -52,6 +55,7 @@ int loopsGenerated{};
 int syncsGenerated{};
 int panesGenerated{};
 int signInsGenerated{};
+int signInsCancelled{};
 int quitBrowsersGenerated{};
 #endif
 
@@ -105,6 +109,7 @@ void startPoll() {
             if (signInSignal(signingIn.load(), signInPaneSeen.load(), alive, L"") ==
                 SignInSignal::Cancelled) {
                 signingIn = false;
+                signInStartedAt = 0;
                 if (library::snapshot().auth == library::AuthState::Unknown)
                     library::setAuth(library::AuthState::SignedOut);
                 {
@@ -160,6 +165,7 @@ void startPoll() {
                 if (signInSignal(true, signInPaneSeen.load(), alive, marker) == SignInSignal::Complete) {
                     signingIn = false;
                     signInPaneSeen = false;
+                    signInStartedAt = 0;
                     library::setAuth(library::AuthState::SignedIn);
                     runtime::hidePane();
                     {
@@ -251,36 +257,60 @@ void enqueueAction(std::function<void()> job) {
 }
 
 void startPane(bool showAfter) {
-    if (starting.exchange(true)) return;
+    if (starting.exchange(true)) {
+        // The page already has a launch. Give the click a visible answer instead
+        // of silently dropping it while the action queue is busy.
+        setNotice(L"Brave is already starting…");
+        return;
+    }
     {
         std::lock_guard<std::mutex> lock(stateGate);
         current.notice = L"Starting Brave…";
         noticeUntil = GetTickCount64() + 6000;
     }
-    if (startThread.joinable()) startThread.join();
-    startThread = std::thread([showAfter]() {
+    // The launch has its own detached worker. It still takes operationGate, so
+    // there is one browser transition at a time, but it is not queued behind a
+    // library sync or a transport click and never joins on the UI thread.
+    std::thread([showAfter]() {
         std::wstring error;
-        const bool ok = runtime::ensurePane(mutedByEnvironment(), error, showAfter);
+        const bool ok = !quitting.load() &&
+                        runtime::ensurePane(mutedByEnvironment(), error, showAfter);
         // ensurePane may show the browser while it is being adopted. Playback
         // belongs behind the island page, so the hidden path hides it again.
         if (ok && !showAfter) runtime::hidePane();
-        if (!ok) setNotice(error.empty() ? L"Brave did not start." : error);
+        if (!ok && !quitting.load()) setNotice(error.empty() ? L"Brave did not start." : error);
         starting = false;
         postChanged();
-    });
+    }).detach();
 }
 
 void beginSync() {
-    if (syncing.exchange(true)) {
+    const bool alreadyRunning = syncing.exchange(true);
+    if (alreadyRunning) {
         // A sign-in can complete while an older read is still navigating a
         // signed-out page. Do not drop the automatic read: queue one more pass
-        // after that worker finishes.
+        // after that worker finishes. Do not reset the visible deadline either:
+        // a Check again click must not turn a stuck worker into a fresh spinner.
         syncAgain = true;
         return;
     }
+    // Every check gets a fresh visible budget.
+    syncStartedAt = GetTickCount64();
+    syncFailed = false;
+    {
+        std::lock_guard<std::mutex> lock(stateGate);
+        // A new check always starts on the checking card. Leaving the cached
+        // list up would make the click look like it did nothing until the
+        // worker returned.
+        current.showCached = false;
+        current.syncTimedOut = false;
+    }
+    postChanged();
     syncAgain = false;
     if (!runtime::install().found()) {
         syncing = false;
+        syncStartedAt = 0;
+        syncFailed = true;
         setNotice(L"Brave is not installed.");
         return;
     }
@@ -295,6 +325,8 @@ void beginSync() {
         std::wstring error;
         if (!runtime::ensurePane(mutedByEnvironment(), error, false)) {
             syncing = false;
+            syncStartedAt = 0;
+            syncFailed = true;
             setNotice(error.empty() ? L"Brave did not start." : error);
             if (syncAgain.exchange(false)) beginSync();
             return;
@@ -310,6 +342,8 @@ void beginSync() {
         if (ok) library::save();
         if (!detail.empty()) setNotice(detail);
         syncing = false;
+        syncStartedAt = 0;
+        syncFailed = !ok;
         if (syncAgain.exchange(false)) beginSync();
     });
 }
@@ -358,6 +392,7 @@ void doSignIn(const std::wstring& origin) {
                                                : L"https://music.youtube.com/";
     signingIn = true;
     signInPaneSeen = false;
+    signInStartedAt = GetTickCount64();
     {
         std::lock_guard<std::mutex> lock(stateGate);
         current.signingIn = true;
@@ -365,23 +400,38 @@ void doSignIn(const std::wstring& origin) {
         noticeUntil = GetTickCount64() + 30000;
     }
     postChanged();
-    enqueueAction([url]() {
+    // Do not put this behind the action queue: a slow library check must not
+    // swallow a sign-in click. The operation still serializes on operationGate.
+    std::thread([url]() {
+        if (!signingIn.load() || quitting.load()) {
+            signInStartedAt = 0;
+            return;
+        }
         std::wstring error;
         if (!runtime::openUrl(url, mutedByEnvironment(), true, &error)) {
             signingIn = false;
             signInPaneSeen = false;
+            signInStartedAt = 0;
             {
                 std::lock_guard<std::mutex> lock(stateGate);
                 current.signingIn = false;
                 current.notice = error.empty() ? L"The sign-in window did not open." : error;
                 noticeUntil = GetTickCount64() + 10000;
             }
+            postChanged();
+            return;
+        }
+        if (!signingIn.load()) {
+            // The open-phase deadline expired or the person cancelled while
+            // OpenUrl was waiting for the pane gate. Do not leave a browser the
+            // page has already stopped tracking on screen.
+            runtime::hidePane();
             return;
         }
         // OpenUrl has put the pane in front. From here a close is a cancelled
         // attempt even if it happens before the next poll sees the pane.
         signInPaneSeen = true;
-    });
+    }).detach();
 }
 
 } // namespace
@@ -429,9 +479,10 @@ void shutdown() {
         actionQueue.clear();
     }
     actionWake.notify_all();
+    signingIn = false;
+    signInStartedAt = 0;
     if (pollThread.joinable()) pollThread.join();
     if (actionThread.joinable()) actionThread.join();
-    if (startThread.joinable()) startThread.join();
     // Closing the island must not navigate the pane: its page keeps playing,
     // and the next island attaches to the same browser. Drop only the DevTools
     // socket; the pane lifecycle patch detaches the process group without
@@ -462,6 +513,10 @@ void open() {
     tick();
 }
 
+bool checkTimedOut(bool active, ULONGLONG started, ULONGLONG now) {
+    return active && (started == 0 || now - started >= CheckTimeoutMs);
+}
+
 void tick() {
 #ifdef EDGE_ISLAND_TEST_HOOKS
     if (testMode) return;
@@ -473,8 +528,35 @@ void tick() {
     current.paneVisible = runtime::paneVisible();
     current.starting = starting.load() || runtime::playbackPending();
     current.syncing = syncing.load();
-    current.signingIn = signingIn.load();
     current.library = library::snapshot();
+    const ULONGLONG now = GetTickCount64();
+    const bool activeSync = syncing.load();
+    // library.busy can outlive its page worker (for example an exception while
+    // reading a locked profile). It is still a check from the page's point of
+    // view, so it needs the same finite deadline instead of an endless spinner.
+    const bool activeCheck = activeSync || current.library.busy;
+    const bool timedOut = checkTimedOut(activeCheck, syncStartedAt.load(), now);
+    current.syncing = activeSync && !timedOut;
+    current.syncTimedOut = timedOut || syncFailed.load();
+    // Bound only the phase that opens the sign-in window. Once the window is
+    // visible the person may need a minute to finish, and the poller owns
+    // completion/cancellation; a total deadline here would turn a normal slow
+    // sign-in into a page that no longer recognises the finished browser.
+    const bool activeSignIn = signingIn.load();
+    const bool signInOpening = activeSignIn && !signInPaneSeen.load();
+    if (activeSignIn && signInPaneSeen.load()) signInStartedAt = 0;
+    if (signInOpening && checkTimedOut(true, signInStartedAt.load(), now)) {
+        signingIn = false;
+        signInPaneSeen = false;
+        signInStartedAt = 0;
+        current.notice = L"The sign-in window did not open. Try again.";
+        noticeUntil = now + 8000;
+    }
+    current.signingIn = signingIn.load();
+    current.starting = starting.load() || runtime::playbackPending();
+    // A proven signed-in session has live rows; keep a signed-out cached view
+    // open instead of dropping the person back to an empty sign-in card.
+    if (current.library.auth == library::AuthState::SignedIn) current.showCached = false;
     std::wstring notice;
     {
         std::lock_guard<std::mutex> gate(workerGate);
@@ -522,7 +604,27 @@ void syncNow() {
         return;
     }
 #endif
+    if (syncing.load()) {
+        // The old worker is still alive. A second click only queues one follow-up
+        // pass; it must not reset the deadline and pretend the stuck check is new.
+        syncAgain = true;
+        setNotice(L"A check is already running. It will retry when it finishes.");
+        return;
+    }
     beginSync();
+}
+
+void showCached() {
+#ifdef EDGE_ISLAND_TEST_HOOKS
+    if (testMode) {
+        std::lock_guard<std::mutex> lock(stateGate);
+        if (!testState.library.lists.empty()) testState.showCached = true;
+        return;
+    }
+#endif
+    std::lock_guard<std::mutex> lock(stateGate);
+    if (!current.library.lists.empty()) current.showCached = true;
+    postChanged();
 }
 
 void playIndex(int index) {
@@ -590,6 +692,8 @@ void togglePane() {
         startPane(true);
         return;
     }
+    // showPane/hidePane use try_lock and publish their state. They never wait
+    // behind a cold launch, so this click cannot freeze the island.
     if (runtime::paneVisible()) runtime::hidePane();
     else runtime::showPane();
     {
@@ -597,6 +701,48 @@ void togglePane() {
         current.paneAlive = runtime::paneAlive();
         current.paneVisible = runtime::paneVisible();
     }
+}
+
+void openPane() {
+#ifdef EDGE_ISLAND_TEST_HOOKS
+    if (testMode) {
+        ++panesGenerated;
+        return;
+    }
+#endif
+    if (!runtime::paneAlive()) {
+        startPane(true);
+        return;
+    }
+    // Unlike the title-bar pane glyph, this is a promise to show the browser.
+    runtime::showPane();
+    {
+        std::lock_guard<std::mutex> lock(stateGate);
+        current.paneAlive = runtime::paneAlive();
+        current.paneVisible = runtime::paneVisible();
+    }
+}
+
+void cancelSignIn() {
+#ifdef EDGE_ISLAND_TEST_HOOKS
+    if (testMode) {
+        ++signInsCancelled;
+        return;
+    }
+#endif
+    signingIn = false;
+    signInPaneSeen = false;
+    signInStartedAt = 0;
+    // The browser may be visible; hide it without waiting for a launch gate.
+    // A pending hide is applied by the next pane read.
+    runtime::hidePane();
+    {
+        std::lock_guard<std::mutex> lock(stateGate);
+        current.signingIn = false;
+        current.notice = L"Sign-in cancelled. Try again when ready.";
+        noticeUntil = GetTickCount64() + 8000;
+    }
+    postChanged();
 }
 
 void foregroundChanged(HWND window) {
@@ -616,6 +762,7 @@ void quitBrowser() {
     if (!runtime::paneAlive()) return;
     signingIn = false;
     signInPaneSeen = false;
+    signInStartedAt = 0;
     enqueueAction([] {
         std::wstring how;
         runtime::stopPane(&how);
@@ -693,13 +840,14 @@ void testReset() {
     opensGenerated = 0;
     lastPlayIndex = -1;
     lastTransport = -1;
-    shufflesGenerated = loopsGenerated = syncsGenerated =     panesGenerated = signInsGenerated = quitBrowsersGenerated = 0;
+    shufflesGenerated = loopsGenerated = syncsGenerated =     panesGenerated = signInsGenerated = signInsCancelled = quitBrowsersGenerated = 0;
     lastSelected = -1;
     volumeSets = 0;
     lastVolume = -1;
     coldPlays = 0;
     signingIn = false;
     signInPaneSeen = false;
+    signInStartedAt = 0;
     syncAgain = false;
 }
 
@@ -719,6 +867,7 @@ int testSyncCount() { return syncsGenerated; }
 int testPaneCount() { return panesGenerated; }
 int testQuitBrowserCount() { return quitBrowsersGenerated; }
 int testSignInCount() { return signInsGenerated; }
+int testCancelSignInCount() { return signInsCancelled; }
 int testVolumeCount() { return volumeSets; }
 int testVolumeValue() { return lastVolume; }
 int testColdPlayCount() { return coldPlays; }

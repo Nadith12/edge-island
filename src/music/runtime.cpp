@@ -21,6 +21,15 @@ Settings currentSettings;
 FilterStatus currentFilters;
 Pane currentPane;
 cdp::Session currentSession;
+// The UI thread must never wait for a pane transition. These snapshots are
+// updated by whichever worker currently owns operationGate; a UI read that
+// cannot take the gate immediately gets the last published value instead of
+// blocking behind a cold Brave launch.
+std::atomic<bool> publishedPaneAlive{};
+std::atomic<bool> publishedPaneVisible{};
+// A click that arrives while a launch owns operationGate is a request, not a
+// lost click. The next reader applies it as soon as the gate is free.
+std::atomic<int> pendingPaneVisibility{-1};
 bool started{};
 std::atomic<bool> playbackPendingFlag{};
 std::mutex playbackErrorGate;
@@ -232,6 +241,17 @@ int freePort() {
 
 bool ensurePane(bool mute, std::wstring& error, bool show) {
     std::lock_guard<std::recursive_mutex> operation(operationGate);
+    // Publish on every exit, including failures and replacement paths, so a UI
+    // reader that cannot take the gate never keeps a pane that has gone away.
+    struct PublishOnExit {
+        ~PublishOnExit() {
+            publishedPaneAlive = currentPane.alive();
+            publishedPaneVisible = currentPane.alive() && currentPane.visible();
+        }
+    } publishOnExit{};
+    // This operation decides the pane's actual visibility. A stale hide/show
+    // request from before it must not be applied on the next read.
+    pendingPaneVisibility = -1;
     // A pane left by a muted verification run carries Chromium's process-wide
     // --mute-audio for its whole life. Adopting it would make the product play
     // into a silenced process while the page still reports "playing", so a
@@ -262,6 +282,8 @@ bool ensurePane(bool mute, std::wstring& error, bool show) {
             replacing = true;
         } else {
             if (show) currentPane.show(true); else currentPane.hide();
+            publishedPaneAlive = true;
+            publishedPaneVisible = show;
             return true;
         }
     }
@@ -288,6 +310,8 @@ bool ensurePane(bool mute, std::wstring& error, bool show) {
             } else {
                 armDocumentScript(false);
                 if (show) currentPane.show(true); else currentPane.hide();
+                publishedPaneAlive = true;
+                publishedPaneVisible = show;
                 return true;
             }
         } else {
@@ -317,6 +341,8 @@ bool ensurePane(bool mute, std::wstring& error, bool show) {
                 currentPane.setManualOffset(currentSettings.paneOffsetX, currentSettings.paneOffsetY);
                 armDocumentScript(false);
                 if (show) currentPane.show(true); else currentPane.hide();
+                publishedPaneAlive = true;
+                publishedPaneVisible = show;
                 refreshFilters();
                 return true;
             } else {
@@ -389,32 +415,74 @@ bool ensurePane(bool mute, std::wstring& error, bool show) {
         saveSettings(currentSettings);
     }
     if (show) currentPane.show(true); else currentPane.hide();
+    publishedPaneAlive = currentPane.alive();
+    publishedPaneVisible = show;
     refreshFilters();
     return true;
 }
 
+void applyPendingPaneVisibility() {
+    const int want = pendingPaneVisibility.exchange(-1);
+    if (want < 0 || !currentPane.alive()) return;
+    if (want == 1) {
+        currentPane.show(true);
+        publishedPaneAlive = true;
+        publishedPaneVisible = true;
+    } else {
+        currentPane.hide();
+        publishedPaneVisible = false;
+    }
+}
+
 bool paneAlive() {
-    std::lock_guard<std::recursive_mutex> operation(operationGate);
-    return currentPane.alive();
+    // try_lock: a UI timer tick must return even while a cold pane launch is
+    // holding the gate. The worker publishes the new state before releasing it.
+    std::unique_lock<std::recursive_mutex> operation(operationGate, std::try_to_lock);
+    if (!operation.owns_lock()) return publishedPaneAlive.load();
+    applyPendingPaneVisibility();
+    const bool alive = currentPane.alive();
+    publishedPaneAlive = alive;
+    if (!alive) publishedPaneVisible = false;
+    return alive;
 }
 
 bool paneVisible() {
-    std::lock_guard<std::recursive_mutex> operation(operationGate);
-    return currentPane.alive() && currentPane.visible();
+    std::unique_lock<std::recursive_mutex> operation(operationGate, std::try_to_lock);
+    if (!operation.owns_lock()) return publishedPaneVisible.load();
+    applyPendingPaneVisibility();
+    const bool alive = currentPane.alive();
+    const bool visible = alive && currentPane.visible();
+    publishedPaneAlive = alive;
+    publishedPaneVisible = visible;
+    return visible;
 }
 
 void showPane() {
-    std::lock_guard<std::recursive_mutex> operation(operationGate);
+    std::unique_lock<std::recursive_mutex> operation(operationGate, std::try_to_lock);
+    if (!operation.owns_lock()) {
+        pendingPaneVisibility = 1;
+        return;
+    }
+    pendingPaneVisibility = -1;
     currentPane.show(true);
+    publishedPaneAlive = true;
+    publishedPaneVisible = true;
 }
 
 void hidePane() {
-    std::lock_guard<std::recursive_mutex> operation(operationGate);
+    std::unique_lock<std::recursive_mutex> operation(operationGate, std::try_to_lock);
+    if (!operation.owns_lock()) {
+        pendingPaneVisibility = 0;
+        return;
+    }
+    pendingPaneVisibility = -1;
     currentPane.hide();
+    publishedPaneVisible = false;
 }
 
 void maintainPane() {
     std::lock_guard<std::recursive_mutex> operation(operationGate);
+    applyPendingPaneVisibility();
     currentPane.maintain();
 }
 
@@ -445,6 +513,9 @@ void stopPane(std::wstring* how) {
     documentScriptId.clear();
     currentSession.close();
     currentPane.shutdown(how);
+    publishedPaneAlive = false;
+    publishedPaneVisible = false;
+    pendingPaneVisibility = -1;
     started = false;
 }
 
@@ -458,6 +529,9 @@ void detachPane() {
     documentScriptId.clear();
     currentSession.close();
     currentPane.detach();
+    publishedPaneAlive = false;
+    publishedPaneVisible = false;
+    pendingPaneVisibility = -1;
     started = false;
 }
 

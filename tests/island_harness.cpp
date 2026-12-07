@@ -1162,6 +1162,12 @@ int main() {
             for (auto& hit : island.hits) if (hit.action == action) return true;
             return false;
         };
+        // The header's Sync icon is always present; a card action must be below
+        // the header so the test cannot mistake the icon for the auth card's button.
+        auto playerCardHit = [&](int action) {
+            for (auto& hit : island.hits) if (hit.action == action && hit.rect.Y > 180) return true;
+            return false;
+        };
         check(playerHit(PlayerPrevious) && playerHit(PlayerPlay) && playerHit(PlayerNext),
               "previous, play and next are hit-testable on the Network page");
         check(playerHit(PlayerShuffle) && playerHit(PlayerLoop),
@@ -1257,11 +1263,17 @@ int main() {
               "the page's shuffle and repeat controls drive the page's own state");
         cardAction(PlayerSync);
         cardAction(PlayerPane);
-        check(music::ui::testSyncCount() == 1 && music::ui::testPaneCount() == 1,
-              "the page's Sync and pane controls are wired");
+        cardAction(PlayerOpenBrowser);
+        check(music::ui::testSyncCount() == 1 && music::ui::testPaneCount() == 2,
+              "the page's Sync, pane toggle and Open browser controls are wired");
+        cardAction(PlayerShowCached);
+        check(music::ui::state().showCached,
+              "the cached-playlists action opens the saved rows instead of starting a check");
         cardAction(PlayerSignInMusic);
         cardAction(PlayerSignInVideo);
-        check(music::ui::testSignInCount() == 2, "the page's per-origin sign-in rows open their own origin");
+        cardAction(PlayerCancelSignIn);
+        check(music::ui::testSignInCount() == 2 && music::ui::testCancelSignInCount() == 1,
+              "the page's per-origin sign-in rows open their own origin and can be cancelled");
         cardAction(PlayerRowFirst + 2);
         check(music::ui::testSelectedIndex() == 2 && music::ui::testPlayIndex() == 2,
               "one click on a playlist row centres it and starts it");
@@ -1349,11 +1361,24 @@ int main() {
         check(!playerHit(PlayerRowFirst), "a signed-out player paints no fake playlist rows");
         check(!playerHit(PlayerSignInVideo), "the first-run card is one sign-in action, not a list of origin rows");
 
+        auto signedOutCached = player;
+        signedOutCached.library.auth = music::library::AuthState::SignedOut;
+        signedOutCached.library.everSynced = true;
+        drawPlayer(signedOutCached);
+        check(playerCardHit(PlayerSignInMusic) && playerCardHit(PlayerShowCached),
+              "a signed-out session with saved rows offers both sign-in and cached playlists");
+        signedOutCached.showCached = true;
+        drawPlayer(signedOutCached);
+        check(playerCardHit(PlayerRowFirst + 2),
+              "saved playlists stay reachable after the session is proven signed out");
+
         auto signingIn = out;
         signingIn.signingIn = true;
         drawPlayer(signingIn);
         check(!playerHit(PlayerSignInMusic) && !playerHit(PlayerRowFirst),
               "sign-in in progress replaces the button and the empty list");
+        check(playerCardHit(PlayerCancelSignIn),
+              "sign-in in progress always keeps a visible Cancel way back");
 
         auto signedNotRead = player;
         signedNotRead.library.auth = music::library::AuthState::SignedIn;
@@ -1366,9 +1391,70 @@ int main() {
 
         auto unknown = out;
         unknown.library.auth = music::library::AuthState::Unknown;
+        unknown.library.busy = false;
+        unknown.syncing = false;
+        auto savedBrave = music::runtime::install();
+        music::runtime::install().exe = L"C:\test\brave.exe";
         drawPlayer(unknown);
-        check(playerHit(PlayerSync) && !playerHit(PlayerSignInMusic),
-              "an unproven session asks for a check instead of claiming signed out");
+        check(playerCardHit(PlayerSync) && playerCardHit(PlayerSignInMusic),
+              "an unproven session offers a check and a sign-in instead of claiming signed out");
+
+        auto checking = unknown;
+        checking.syncing = true;
+        drawPlayer(checking);
+        check(!playerCardHit(PlayerSync) && !playerCardHit(PlayerSignInMusic),
+              "an in-flight check shows progress instead of a card control it cannot honor");
+
+        auto timedOut = unknown;
+        timedOut.syncTimedOut = true;
+        drawPlayer(timedOut);
+        check(playerCardHit(PlayerSync) && playerCardHit(PlayerSignInMusic) && playerCardHit(PlayerOpenBrowser),
+              "a timed-out check ends in Check again, Sign in and Open browser controls");
+        check(!playerCardHit(PlayerShowCached),
+              "a timed-out check with no cached rows does not offer an empty cached list");
+        {
+            bool failureInside = true, sized = true;
+            for (auto& hit : island.hits) {
+                if (hit.action != PlayerSync && hit.action != PlayerSignInMusic &&
+                    hit.action != PlayerOpenBrowser) continue;
+                if (hit.rect.Width <= 0 || hit.rect.Height <= 0) sized = false;
+                if (hit.rect.X < 0 || hit.rect.Y < 0 ||
+                    hit.rect.X + hit.rect.Width > 416.f ||
+                    hit.rect.Y + hit.rect.Height > music::ui::PageHeight) failureInside = false;
+            }
+            check(failureInside && sized,
+                  "the timeout card's Check again, Sign in and Open browser fit the 376 px page");
+        }
+
+        auto signedTimeout = signedNotRead;
+        signedTimeout.syncTimedOut = true;
+        drawPlayer(signedTimeout);
+        check(playerCardHit(PlayerSync) && playerCardHit(PlayerOpenBrowser),
+              "a stuck library read ends in Check again and Open browser controls");
+
+        auto cached = timedOut;
+        cached.library.everSynced = true;
+        cached.library.lists = player.library.lists;
+        drawPlayer(cached);
+        check(playerCardHit(PlayerShowCached), "a timed-out check offers its cached playlists");
+        {
+            bool actionInside = true, sized = true;
+            for (auto& hit : island.hits) {
+                if (hit.action != PlayerShowCached) continue;
+                if (hit.rect.Width <= 0 || hit.rect.Height <= 0) sized = false;
+                if (hit.rect.X < 0 || hit.rect.Y < 0 ||
+                    hit.rect.X + hit.rect.Width > 416.f ||
+                    hit.rect.Y + hit.rect.Height > music::ui::PageHeight) actionInside = false;
+            }
+            check(actionInside && sized, "the cached-playlist action fits the 376 px page");
+        }
+        cached.showCached = true;
+        drawPlayer(cached);
+        check(playerCardHit(PlayerRowFirst + 2), "cached rows are visible on the page");
+        check(playerHit(PlayerSync), "cached rows keep the header retry path instead of dead-ending the list");
+        check(music::ui::state().syncTimedOut && music::ui::state().showCached,
+              "the settled timeout and cached state survive the page snapshot");
+        music::runtime::install() = savedBrave;
 
         // The card survives a cancelled sign-in: this is the state left after
         // the pane closes without proving LOGGED_IN.
@@ -1429,6 +1515,21 @@ int main() {
         std::string runtimeText((std::istreambuf_iterator<char>(runtimeSource)), std::istreambuf_iterator<char>());
         check(pageText.find("Starting player…") != std::string::npos,
               "a cold playlist start says Starting player... on the page");
+        check(music::ui::checkTimedOut(true, 1000, 9000) &&
+                  !music::ui::checkTimedOut(true, 1000, 8999) &&
+                  !music::ui::checkTimedOut(false, 0, 9000),
+              "the page deadline expires once, at eight seconds, and not while idle");
+        {
+            music::ui::State busy;
+            busy.library.busy = true;
+            check(music::ui::checking(busy), "a busy library is an active check");
+            busy.syncTimedOut = true;
+            check(!music::ui::checking(busy), "a timed-out check is no longer in flight");
+        }
+        check(runtimeText.find("std::try_to_lock") != std::string::npos &&
+                  runtimeText.find("publishedPaneAlive") != std::string::npos &&
+                  runtimeText.find("publishedPaneVisible") != std::string::npos,
+              "pane status reads publish a cache instead of blocking the UI on a cold launch");
         check(pageText.find("takePlaybackError") != std::string::npos,
               "a failed playlist start is reported on the page");
         check(runtimeText.find("currentSettings.volume") != std::string::npos &&

@@ -14,7 +14,8 @@ enum CardAction { Palette=4000, MusicVolume, NoticeClear, NoticeAccess, NoticeBa
     // The Network page's player. The row range is separate from the fixed
     // transport/sync/pane actions so a click maps to the playlist at hand.
     PlayerPrevious=4460,PlayerPlay,PlayerNext,PlayerShuffle,PlayerLoop,PlayerSync,PlayerPane,PlayerVolume,
-    PlayerSignInMusic,PlayerSignInVideo,PlayerRetry,PlayerGetBrave,PlayerQuitBrowser,PlayerRowFirst=4700 };
+    PlayerSignInMusic,PlayerSignInVideo,PlayerShowCached,PlayerRetry,PlayerGetBrave,PlayerQuitBrowser,
+    PlayerOpenBrowser,PlayerCancelSignIn,PlayerRowFirst=4700 };
 enum class CapturePick { None,Screenshot,Record };
 CapturePick capturePick{CapturePick::None};
 std::wstring captureDevice;
@@ -78,10 +79,22 @@ void saveCardValue(const wchar_t* section,const std::wstring& key,const std::wst
 void updateCardTimer(){
     // A full-screen app on the primary must not stop a secondary island's cards.
     bool active=anyIslandOpen();
-    bool visibleTick=active && (anyIslandPage(Page::Widgets) || anyIslandPage(Page::Network) || anyIslandPage(Page::Calls));
-    if(visibleTick || content::recording() || GetTickCount64()<messageUntil)
-        SetTimer(island.hwnd,CardPulse,active && page==Page::Calls && devices.testing?150:1000,nullptr);
-    else KillTimer(island.hwnd,CardPulse);
+    // The visible page can be the global player page even when the island's own
+    // pageIndex is stale after a second-display reveal. Drive publishing from
+    // both, or that page shows its first "checking" frame forever.
+    bool playerPage=page==Page::Network || anyIslandPage(Page::Network);
+    bool visibleTick=active && (anyIslandPage(Page::Widgets) || playerPage || anyIslandPage(Page::Calls));
+    bool pulse=visibleTick || content::recording() || GetTickCount64()<messageUntil;
+    // Every island gets the timer. The player page can be open on a secondary
+    // island while the primary one is hidden; timers belong to windows, so the
+    // primary timer alone would leave that page checking forever.
+    auto arm=[&](View& v){
+        if(!v.hwnd)return;
+        if(pulse)SetTimer(v.hwnd,CardPulse,active && page==Page::Calls && devices.testing?150:1000,nullptr);
+        else KillTimer(v.hwnd,CardPulse);
+    };
+    arm(island);
+    for(auto& i:extraIslands)arm(*i);
     // The Network page is the player now, so only Widgets needs the performance
     // sampler kept alive. The player has its own one-second tick.
     if(!active || !anyIslandPage(Page::Widgets))instruments::idleStats();
@@ -601,6 +614,9 @@ void drawCard(Canvas& c){
         const bool signedIn=auth==music::library::AuthState::SignedIn;
         const bool authUnknown=auth==music::library::AuthState::Unknown;
         const bool brave=music::runtime::install().found();
+        const bool cacheAvailable=!player.library.lists.empty()&&player.library.everSynced;
+        // A proven signed-out session must not hide playlists already on disk.
+        const bool showCachedList=(authUnknown||signedIn||signedOut)&&player.showCached&&cacheAvailable;
         int attention=0;
         auto attentionRow=[&](const wchar_t* origin){
             const auto* read=player.library.read(origin);
@@ -623,51 +639,82 @@ void drawCard(Canvas& c){
             attentionRow(L"music");
         }
 
-        const int total=signedIn&&player.library.everSynced?int(player.library.lists.size()):0;
+        const int total=(signedIn&&player.library.everSynced)||showCachedList?int(player.library.lists.size()):0;
         const float listTop=music::ui::RollerTop+attention*(music::ui::SignInRowHeight+2)+4.f;
-        if(!signedIn||!player.library.everSynced){
+        if((!signedIn||!player.library.everSynced)&&!showCachedList){
             const float titleY=listTop+22.f, textY=listTop+48.f, actionY=listTop+88.f;
             if(player.signingIn){
                 c.text(L"Sign-in in progress",30,titleY,340,24,13,white,true);
                 c.text(L"Finish signing in in the sign-in window. This page will update when it's done.",
-                       30,textY,340,34,10,0xffb9b5af,false,true);
+                       30,textY,340,32,10,0xffb9b5af,false,true);
+                button(PlayerCancelSignIn,L"Cancel",70,actionY,120,28);
             }else if(signedOut){
                 c.text(L"Sign in to YouTube Music",30,titleY,340,24,13,white,true);
                 c.text(L"Sign in in the window that opens; your playlists will appear here automatically.",
                        30,textY,340,34,10,0xffb9b5af,false,true);
-                button(PlayerSignInMusic,L"Sign in to YouTube Music",70,actionY,260,28);
+                if(cacheAvailable){
+                    button(PlayerSignInMusic,L"Sign in",24,actionY,160,28);
+                    button(PlayerShowCached,L"Cached playlists",208,actionY,160,28);
+                }else{
+                    button(PlayerSignInMusic,L"Sign in to YouTube Music",70,actionY,260,28);
+                }
                 c.text(L"Create, edit or add to playlists in the pane; the player itself needs no browser.",
                        30,actionY+50,340,24,8.5f,0xff918e96,false,true);
             }else if(authUnknown){
-                c.text(L"Checking YouTube Music…",30,titleY,340,24,13,white,true);
-                c.text(player.library.busy?L"Looking for your signed-in session. This can take a few seconds.":
-                       L"Press Check again to ask YouTube Music for its sign-in state.",
+                const bool checking=music::ui::checking(player);
+                c.text(checking?L"Checking YouTube Music…":L"Couldn't check YouTube Music",
+                       30,titleY,340,24,13,white,true);
+                c.text(checking?L"Looking for your signed-in session. This can take a few seconds.":
+                       (cacheAvailable?L"Check again, sign in, or open the browser. Your cached playlists are still here.":
+                                      L"Check again, sign in, or open the browser."),
                        30,textY,340,34,10,0xffb9b5af,false,true);
-                if(!player.library.busy&&!player.syncing){
-                    if(brave)button(PlayerSync,L"Check again",70,actionY,260,28);
-                    else button(PlayerGetBrave,L"Get Brave",70,actionY,260,28);
+                if(!checking){
+                    // The action row is deliberately inside the measured 376 px
+                    // page, not below the roller: every state ends with at least
+                    // one visible, hit-testable way forward.
+                    if(brave){
+                        button(PlayerSync,L"Check again",24,actionY,160,28);
+                        button(PlayerSignInMusic,L"Sign in",208,actionY,160,28);
+                        button(PlayerOpenBrowser,L"Open browser",24,actionY+34,160,24);
+                        if(cacheAvailable)button(PlayerShowCached,L"Cached playlists",208,actionY+34,160,24);
+                    }else{
+                        button(PlayerGetBrave,L"Get Brave",70,actionY,260,28);
+                        if(cacheAvailable)button(PlayerShowCached,L"Cached playlists",70,actionY+34,260,24);
+                    }
                 }
             }else{
-                // Signed in, but this launch has not read the library yet.
-                c.text(L"Signed in",30,titleY,340,24,13,white,true);
-                c.text(player.library.busy||player.syncing?L"Reading your playlists…":
-                       L"Your library has not been read yet.",
+                // Signed in, but this launch has not read the library yet. The
+                // read gets the same deadline as an auth check: a locked profile
+                // must end in a retry card, not a permanent "Reading…".
+                const bool reading=music::ui::checking(player);
+                c.text(reading?L"Signed in":L"Couldn't read your library",30,titleY,340,24,13,white,true);
+                c.text(reading?L"Reading your playlists…":
+                       L"Check again, or open the browser and finish signing in there.",
                        30,textY,340,34,10,0xffb9b5af,false,true);
-                if(!player.library.busy&&!player.syncing){
-                    if(brave)button(PlayerSync,L"Sync libraries",70,actionY,260,28);
-                    else button(PlayerGetBrave,L"Get Brave",70,actionY,260,28);
+                if(!reading){
+                    if(brave){
+                        button(PlayerSync,L"Check again",24,actionY,160,28);
+                        button(PlayerOpenBrowser,L"Open browser",208,actionY,160,28);
+                    }else{
+                        button(PlayerGetBrave,L"Get Brave",70,actionY,260,28);
+                    }
                 }
             }
         }else if(total==0){
-            c.text(L"No playlists yet",30,listTop+22,340,24,13,white,true);
-            c.text(L"Create, edit or add to playlists in the pane; the player itself needs no browser.",
+            const bool reading=music::ui::checking(player);
+            c.text(reading?L"Reading your playlists…":L"No playlists yet",30,listTop+22,340,24,13,white,true);
+            c.text(reading?L"This can take a few seconds.":
+                   L"Create, edit or add to playlists in the pane; the player itself needs no browser.",
                    30,listTop+50,340,34,10,0xffb9b5af,false,true);
-            if(!player.library.busy&&!player.syncing){
-                if(brave)button(PlayerSync,L"Sync libraries",70,listTop+96,260,28);
+            if(!reading){
+                if(brave)button(PlayerSync,L"Check again",70,listTop+96,260,28);
                 else button(PlayerGetBrave,L"Get Brave",70,listTop+96,260,28);
             }
         }else{
             const int selected=std::clamp(player.selected,0,total-1);
+            if(showCachedList){
+                c.text(L"Cached playlists · not refreshed",30,listTop-16,340,14,9,0xffcba8ff,false,true);
+            }
             const bool shortRoller=attention>0;
             const int count=shortRoller?3:5;
             const float tops5[]={0.f,24.f,54.f,92.f,122.f};

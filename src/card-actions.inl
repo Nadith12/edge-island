@@ -4,7 +4,7 @@ void pulseCard(){
         // The Network page is the player. Tick it independently of Widgets so a
         // second island showing Widgets cannot starve its one-second refresh.
         if(anyIslandPage(Page::Widgets) && GetTickCount64()-lastStats>=950){stats=instruments::sample(true);lastStats=GetTickCount64();}
-        if(anyIslandPage(Page::Network))music::ui::tick();
+        if(page==Page::Network || anyIslandPage(Page::Network))music::ui::tick();
         if(anyIslandPage(Page::Calls))devices=instruments::calls();
         if(anyIslandPage(Page::Notices)){static ULONGLONG last{};if(GetTickCount64()-last>10000){last=GetTickCount64();instruments::connectNotices(island.hwnd,false);}}
         if(anyIslandPage(Page::Widgets) && !city.empty() && GetTickCount64()-lastWeather>=1800000)weatherRefresh();
@@ -234,8 +234,11 @@ void cardAction(int id){
     case PlayerLoop:music::ui::cycleLoop();break;
     case PlayerSync:music::ui::syncNow();break;
     case PlayerPane:music::ui::togglePane();break;
+    case PlayerOpenBrowser:music::ui::openPane();break;
+    case PlayerCancelSignIn:music::ui::cancelSignIn();break;
     case PlayerSignInMusic:music::ui::signIn(L"music");break;
     case PlayerSignInVideo:music::ui::signIn(L"video");break;
+    case PlayerShowCached:music::ui::showCached();break;
     case PlayerRetry:music::ui::syncNow();break;
     case PlayerGetBrave:music::ui::openBrave();break;
     case PlayerQuitBrowser:music::ui::quitBrowser();break;

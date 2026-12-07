@@ -58,6 +58,10 @@ struct State {
     bool paneVisible{};
     bool starting{};
     bool syncing{};
+    // A check that exceeded its visible budget is a settled failure state, not
+    // an endless spinner. Cached playlists can be opened from that state.
+    bool syncTimedOut{};
+    bool showCached{};
     // True from the sign-in button until the page proves LOGGED_IN or the
     // browser is closed. The page never calls this signed in on its own.
     bool signingIn{};
@@ -66,6 +70,12 @@ struct State {
     // clicking the centred row starts that playlist.
     int selected{};
 };
+
+// The page has one definition of an in-flight check. Painting and the timer
+// must agree, otherwise a busy library can show progress with no timeout card.
+inline bool checking(const State& state) {
+    return !state.syncTimedOut && (state.syncing || state.library.busy);
+}
 
 // Called once after the island window exists. Loads music.ini and the cached
 // library, and finds Brave. It does not start the pane.
@@ -86,11 +96,23 @@ void scroll(int delta);
 // end. Only a confirmed stopped track at the end of its duration is safe.
 bool trackEndBoundary(const Track& current, const Track& previous);
 void syncNow();
+// True once a page operation has consumed its visible budget. Kept pure so the
+// deadline is testable without starting Brave or waiting eight real seconds.
+bool checkTimedOut(bool active, ULONGLONG started, ULONGLONG now);
+// Opens the cached playlist rows from the auth failure card. A stuck check must
+// never hide a library the page already has on disk.
+void showCached();
 void playIndex(int index);
 void transport(Transport command);
 void toggleShuffle();
 void cycleLoop();
 void togglePane();
+// Failure-card action: show an existing pane instead of toggling it closed. A
+// person who clicks Open browser must never get the opposite result.
+void openPane();
+// Abandons a sign-in window without waiting for the browser. The page returns
+// to its sign-in card with a retry path.
+void cancelSignIn();
 // Called by the island's foreground hook: the pane's caption strip must stay
 // above the Chromium window whenever that window is activated.
 void foregroundChanged(HWND window);
@@ -127,6 +149,7 @@ int testSyncCount();
 int testPaneCount();
 int testQuitBrowserCount();
 int testSignInCount();
+int testCancelSignInCount();
 int testVolumeCount();
 int testVolumeValue();
 int testColdPlayCount();
