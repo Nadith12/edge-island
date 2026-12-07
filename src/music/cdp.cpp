@@ -609,6 +609,29 @@ bool Session::evaluate(const std::wstring& expression, std::wstring* text, std::
     return true;
 }
 
+bool Session::evaluateQuiet(const std::wstring& expression, std::wstring* text, std::wstring& error,
+                            int timeoutMs) {
+    if (!impl_ || !impl_->alive) {
+        error = L"DevTools is not connected";
+        return false;
+    }
+    std::string params = "{\"expression\":" + jsonString(expression) +
+                         ",\"returnByValue\":true,\"awaitPromise\":true,\"userGesture\":false}";
+    Node result;
+    if (!impl_->callRaw("Runtime.evaluate", params, L"", &result, error, timeoutMs)) return false;
+    if (const Node* details = result.find("exceptionDetails")) {
+        (void)details;
+        error = L"Page script raised";
+        return false;
+    }
+    const Node* inner = result.find("result");
+    if (!inner) return true;
+    const Node* value = inner->find("value");
+    if (value && value->kind == Node::Kind::String && text) *text = fromUtf8(value->text);
+    else if (text) text->clear();
+    return true;
+}
+
 bool Session::navigate(const std::wstring& url, std::wstring& error, int timeoutMs) {
     if (!impl_ || !impl_->alive) {
         error = L"DevTools is not connected";

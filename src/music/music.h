@@ -76,6 +76,11 @@ struct Settings {
     bool hasPaneRect{};
     // Keeps the panel out of the way at launch (tray icon only).
     bool startHidden{false};
+    // The player's own shuffle and repeat state, as the panel last left them.
+    // loop: 0 off, 1 repeat all, 2 repeat one. Applied to every page the pane
+    // loads, so a restart comes back the way it was left.
+    bool shuffle{false};
+    int loop{};
 };
 Settings loadSettings();
 void saveSettings(const Settings& value);
@@ -194,6 +199,11 @@ public:
     // Evaluates in the pane's own page and returns the string result.
     bool evaluate(const std::wstring& expression, std::wstring* text, std::wstring& error,
                   int timeoutMs = 8000);
+    // Same, without granting a user gesture. A navigation started with a user
+    // gesture is a user-initiated navigation to Chromium, which is what raises
+    // the page's "Leave site?" prompt.
+    bool evaluateQuiet(const std::wstring& expression, std::wstring* text, std::wstring& error,
+                       int timeoutMs = 8000);
     bool navigate(const std::wstring& url, std::wstring& error, int timeoutMs = 12000);
     // Runs method/params and returns the raw "result" object JSON.
     bool call(const std::wstring& method, const std::wstring& params, std::string* resultJson,
@@ -270,6 +280,18 @@ int freePort();
 Track paneTrack();
 // Transport drives the pane's own controls, the same ones a click reaches.
 bool transport(Transport command, std::wstring& note);
+
+// The player's own shuffle and repeat state, read out of the page.
+struct PlayerFlags {
+    bool valid{};    // false when there is no player (or no answer)
+    bool shuffle{};
+    int loop{};      // 0 off, 1 repeat all, 2 repeat one
+};
+PlayerFlags playerFlags();
+// Both drive the site's own controls and then read the result back out of the
+// page, so the panel never shows a state the player is not in.
+bool toggleShuffle(std::wstring& note);
+bool cycleLoop(std::wstring& note);
 // One queue, one navigation at a time: a second click replaces the pending one
 // instead of starting another page load, so clicking through playlists cannot
 // accumulate renderers, windows or history entries.

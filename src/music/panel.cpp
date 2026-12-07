@@ -37,8 +37,8 @@ constexpr float ListBottom = ListTop + RowHeight * VisibleRows;
 
 enum Action : int {
     None = 0,
-    PlayPause, NextTrack, PrevTrack, SyncNow, PaneToggle, ShowPane, HidePane, ClosePane, StartPane,
-    OpenBrave, SignInYouTube, Quit,
+    PlayPause, NextTrack, PrevTrack, ShuffleButton, LoopButton, SyncNow, PaneToggle, ShowPane, HidePane,
+    ClosePane, StartPane, OpenBrave, SignInYouTube, Quit,
     PlaylistFirst = 100,
     MenuFirst = 1000,
     MenuShowPanel = MenuFirst, MenuPlayPause, MenuNext, MenuPrev, MenuShowPane, MenuHidePane,
@@ -68,6 +68,8 @@ std::wstring notice_;
 ULONGLONG noticeUntil_{};
 std::wstring paneReport_;
 Track track_;
+// The player's own shuffle/repeat state, as read back out of the page.
+runtime::PlayerFlags flags_;
 unsigned long long paneBytes_{};
 int paneProcesses_{};
 unsigned long long ownBytes_{};
@@ -208,6 +210,20 @@ void perform(int action) {
     case MenuNext: doTransport(Transport::Next); break;
     case PrevTrack:
     case MenuPrev: doTransport(Transport::Previous); break;
+    case ShuffleButton:
+    case LoopButton: {
+        // Both click the page's own control and read the result back, so the
+        // button here always shows what the player is actually doing.
+        const bool shuffle = action == ShuffleButton;
+        std::thread([shuffle]() {
+            std::wstring note;
+            const bool ok = shuffle ? runtime::toggleShuffle(note) : runtime::cycleLoop(note);
+            flags_ = runtime::playerFlags();
+            if (!ok) say(note);
+            PostMessageW(window_, WM_APP + 2, 0, 0);
+        }).detach();
+        break;
+    }
     case SyncNow: syncNow(); break;
     case PaneToggle: togglePane(); break;
     case ShowPane:
@@ -270,6 +286,16 @@ void drawTransport(paint::Canvas& c, float x, float y, wchar_t glyph, int action
     hit(x, y, 34, 34, action);
 }
 
+// Shuffle and repeat: a state button, not a trigger. Dim when off, accent when
+// on, and repeat-one adds the 1 so the three states are told apart at a glance.
+void drawStateButton(paint::Canvas& c, float x, float y, wchar_t glyph, int action, bool on, bool one) {
+    if (hover_ == action) c.box(x, y, 34, 34, 17, 0xff2a2a2d);
+    const paint::Ink ink = on ? paint::accent : 0xff8b8b90;
+    c.glyph(glyph, x, y, 34, 34, 13.f, ink);
+    if (one) c.text(L"1", x + 17, y + 13, 14, 14, 8.5f, ink, true);
+    hit(x, y, 34, 34, action);
+}
+
 void paintNowPlaying(paint::Canvas& c) {
     const float y = 56.f;
     c.box(16, y, 392, 164, 18, paint::tile);
@@ -295,9 +321,14 @@ void paintNowPlaying(paint::Canvas& c) {
     c.box(32, y + 94, 360, 4, 2, 0xff2c2c2e);
     if (ratio > 0) c.box(32, y + 94, 360 * ratio, 4, 2, paint::accent);
 
+    // Five 34 px buttons on the same baseline: play stays exactly where it was,
+    // the two new ones sit outward so nothing else moves.
+    drawStateButton(c, 115, y + 104, 0xE8B1, ShuffleButton, flags_.valid && flags_.shuffle, false);
     drawTransport(c, 155, y + 104, 0xE892, PrevTrack, false);
     drawTransport(c, 195, y + 104, track_.playing ? 0xE769 : 0xE768, PlayPause, true);
     drawTransport(c, 235, y + 104, 0xE893, NextTrack, false);
+    drawStateButton(c, 275, y + 104, 0xE8EE, LoopButton, flags_.valid && flags_.loop != 0,
+                    flags_.valid && flags_.loop == 2);
 }
 
 void paintPaneCard(paint::Canvas& c) {
@@ -630,6 +661,8 @@ void refresh() {
     if (tick_ % 8 == 0) pane.maintain();
     if (tick_ % 2 == 0) runtime::maintainSession();
     if (tick_ % 2 == 0) track_ = runtime::paneTrack();
+    // Pick up shuffle/repeat changed inside the pane as well as from here.
+    if (tick_ % 4 == 2) flags_ = runtime::playerFlags();
     Track current = track_;
     auto store = library::snapshot();
 
@@ -642,6 +675,9 @@ void refresh() {
     std::wstring next = buffer;
     if (const OriginRead* video = store.read(L"video")) next += L"|y" + video->marker;
     else next += L"|y-";
+    if (flags_.valid)
+        next += L"|f" + std::to_wstring(flags_.shuffle ? 1 : 0) + std::to_wstring(flags_.loop);
+    else next += L"|f-";
     if (notice_.empty() || GetTickCount64() >= noticeUntil_) next += L"|n";
     else next += L"|" + notice_;
     if (next != signature_) {

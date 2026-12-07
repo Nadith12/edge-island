@@ -529,6 +529,8 @@ int runSwitchBench(bool mute, int rounds) {
         return length && length < ARRAYSIZE(value) && value[0] == L'1';
     }();
 
+    unsigned long long peakPrivate = 0, floorPrivate = 0, steadyHigh = 0, steadyLow = 0;
+
     auto sample = [&](const wchar_t* label, int round) {
         unsigned long long total = pane.privateBytes();
         unsigned long long renderer = 0, browser = 0, gpu = 0, utility = 0;
@@ -541,7 +543,13 @@ int runSwitchBench(bool mute, int rounds) {
         WindowTally tally;
         tally.pid = pane.pid();
         EnumWindows(tallyWindow, reinterpret_cast<LPARAM>(&tally));
-        int pages = 0, history = 0;
+        // One process group, identified: if a browser or renderer were replaced
+        // the count alone could stay the same, so the set itself is hashed.
+        std::vector<DWORD> pids = pane.processes();
+        std::sort(pids.begin(), pids.end());
+        unsigned long long pidHash = 1469598103934665603ull;
+        for (DWORD pid : pids) pidHash = (pidHash ^ pid) * 1099511628211ull;
+        int pages = 0, history = 0, playing = 0;
         double heap = 0;
         {
             std::lock_guard<std::mutex> gate(music::cdpGate());
@@ -559,13 +567,24 @@ int runSwitchBench(bool mute, int rounds) {
                 if (session.evaluate(L"String(performance.memory?performance.memory.usedJSHeapSize:0)", &value,
                                      scratch, 3000))
                     heap = _wtof(value.c_str()) / (1024.0 * 1024.0);
+                if (session.evaluate(L"(function(){var v=document.querySelector('video');"
+                                     L"return v&&!v.paused&&v.currentTime>0.5?'1':'0';})()",
+                                     &value, scratch, 3000))
+                    playing = _wtoi(value.c_str());
             }
         }
+        const music::runtime::PlayerFlags pf = music::runtime::playerFlags();
         log(L"%ls.round=%02d private_mb=%.0f renderer_mb=%.0f browser_mb=%.0f utility_mb=%.0f gpu_mb=%.0f "
-            L"processes=%d windows=%d pages=%d history=%d heap_mb=%.0f",
+            L"processes=%d windows=%d pages=%d history=%d heap_mb=%.0f playing=%d dialogs=%d pids=%016llx "
+            L"flags=%d%d",
             label, round, double(total) / (1024.0 * 1024.0), double(renderer) / (1024.0 * 1024.0),
             double(browser) / (1024.0 * 1024.0), double(utility) / (1024.0 * 1024.0),
-            double(gpu) / (1024.0 * 1024.0), pane.processCount(), tally.count, pages, history, heap);
+            double(gpu) / (1024.0 * 1024.0), pane.processCount(), tally.count, pages, history, heap, playing,
+            session.dialogsDismissed(), pidHash, pf.valid && pf.shuffle ? 1 : 9, pf.valid ? pf.loop : 9);
+        if (total > peakPrivate) peakPrivate = total;
+        if (round == 0 || total < floorPrivate) floorPrivate = total;
+        if (round >= 2 && total > steadyHigh) steadyHigh = total;
+        if (round >= 2 && (steadyLow == 0 || total < steadyLow)) steadyLow = total;
     };
 
     Sleep(4000);
@@ -588,6 +607,10 @@ int runSwitchBench(bool mute, int rounds) {
         Sleep(6500);
         sample(L"switch", round);
     }
+
+    log(L"switch.ceiling_mb=%.0f floor_mb=%.0f steady_high_mb=%.0f steady_low_mb=%.0f",
+        double(peakPrivate) / (1024.0 * 1024.0), double(floorPrivate) / (1024.0 * 1024.0),
+        double(steadyHigh) / (1024.0 * 1024.0), double(steadyLow) / (1024.0 * 1024.0));
 
     pane.hide();
     Sleep(1500);
@@ -620,6 +643,71 @@ int runSwitchBench(bool mute, int rounds) {
     log(L"close.ms=%llu", GetTickCount64() - closeStart);
     log(L"close.how=%ls", how.c_str());
     log(L"close.leftover=%d", pane.processCount());
+    log(L"result=ok");
+    fclose(g_log);
+    g_log = nullptr;
+    return 0;
+}
+
+// Shuffle and repeat, driven the way the panel drives them and verified by the
+// page's own state: read, toggle, read again, and check that music.ini now says
+// what the player says. Runs muted on the measurement profile.
+int runFlagsBench(bool mute) {
+    std::wstring path = music::appDataDir() + L"\\flags.txt";
+    if (_wfopen_s(&g_log, path.c_str(), L"w") != 0) return 2;
+    auto& settings = music::runtime::settings();
+    settings = music::loadSettings();
+    const std::wstring profileOverride = environmentText(L"EDGEISLAND_MUSIC_PROFILE");
+    if (!profileOverride.empty()) settings.profileDir = profileOverride;
+    music::runtime::install() = music::detectBrave();
+    log(L"flags.profile=%ls", settings.profileDir.c_str());
+
+    std::wstring error;
+    if (!music::runtime::ensurePane(true, error, true)) {
+        log(L"pane.error=%ls", error.c_str());
+        fclose(g_log);
+        g_log = nullptr;
+        return 1;
+    }
+    {
+        std::lock_guard<std::mutex> gate(music::cdpGate());
+        std::wstring note;
+        music::runtime::session().navigate(L"https://music.youtube.com/watch?v=dQw4w9WgXcQ&list=RDAMVMdQw4w9WgXcQ",
+                                          note, 15000);
+    }
+    // Long enough for the page to start playing, which is when the saved
+    // shuffle/repeat state gets applied.
+    Sleep(17000);
+
+    auto dump = [&](const wchar_t* tag) {
+        auto flags = music::runtime::playerFlags();
+        log(L"%ls valid=%d shuffle=%d loop=%d", tag, flags.valid ? 1 : 0, flags.shuffle ? 1 : 0, flags.loop);
+    };
+
+    dump(L"flags.before");
+    std::wstring note;
+    bool ok = music::runtime::toggleShuffle(note);
+    log(L"flags.shuffle_call ok=%d note=%ls", ok ? 1 : 0, note.c_str());
+    Sleep(1200);
+    dump(L"flags.after_shuffle");
+
+    for (int step = 1; step <= 3; ++step) {
+        ok = music::runtime::cycleLoop(note);
+        log(L"flags.loop_call step=%d ok=%d note=%ls", step, ok ? 1 : 0, note.c_str());
+        Sleep(1200);
+        wchar_t tag[32]{};
+        swprintf_s(tag, L"flags.after_loop_%d", step);
+        dump(tag);
+    }
+
+    // What the file says now: it has to be the state the player reported.
+    music::Settings saved = music::loadSettings();
+    log(L"flags.ini shuffle=%d loop=%d", saved.shuffle ? 1 : 0, saved.loop);
+
+    std::wstring how;
+    music::runtime::pane().shutdown(&how);
+    log(L"close.how=%ls", how.c_str());
+    log(L"close.leftover=%d", music::runtime::pane().processCount());
     log(L"result=ok");
     fclose(g_log);
     g_log = nullptr;
@@ -848,6 +936,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     bool bench = false;
     bool probe = false;
     bool diag = false;
+    bool flagsBench = false;
     int switchRounds = 0;
     bool quit = false;
     bool mute = mutedByEnvironment();
@@ -863,6 +952,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
             else if (_wcsicmp(argv[i], L"--mute") == 0) mute = true;
             else if (_wcsicmp(argv[i], L"--quit") == 0) quit = true;
             else if (_wcsicmp(argv[i], L"--diag") == 0) diag = true;
+            else if (_wcsicmp(argv[i], L"--bench-flags") == 0) flagsBench = true;
             else if (_wcsicmp(argv[i], L"--bench-switch") == 0) switchRounds = (i + 1 < argc) ? _wtoi(argv[++i]) : 12;
             else if (_wcsicmp(argv[i], L"--probe") == 0) {
                 probe = true;
@@ -888,6 +978,14 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
 
     if (diag) {
         int result = runDiag();
+        text::shutdown();
+        GdiplusShutdown(token);
+        CoUninitialize();
+        return result;
+    }
+
+    if (flagsBench) {
+        int result = runFlagsBench(mute);
         text::shutdown();
         GdiplusShutdown(token);
         CoUninitialize();

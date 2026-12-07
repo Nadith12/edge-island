@@ -30,44 +30,111 @@ std::wstring stale(const wchar_t* text) { return text; }
 // so an operation can call ensurePane while it already holds it.
 std::recursive_mutex operationGate;
 
-// Runs in every new document of the pane, before the page's own scripts: a
-// playlist page opens paused, so this presses play once the player exists and
-// then gets out of the way. Installed once, it removes the post-navigation
-// DevTools call, which was the slow part of a switch (a busy page could hold it
-// for a minute or more). It stops for good as soon as playback has started, so
-// pressing pause is never undone.
-const wchar_t* autoplayScript =
-    L"(function(){try{var attempts=0,started=false;"
-    L"var timer=setInterval(function(){try{attempts++;"
-    L"var p=document.querySelector('#movie_player');"
-    L"var state=(p&&p.getPlayerState)?p.getPlayerState():99;"
-    L"var v=document.querySelector('video');"
-    L"if(state===1||(v&&v.currentTime>0.5)){started=true;}"
-    L"if(started||attempts>28){clearInterval(timer);return;}"
-    L"if(p&&p.playVideo){p.playVideo();return;}"
-    L"var b=document.querySelector('ytmusic-play-button-renderer,#play-pause-button');"
-    L"if(b&&b.click){b.click();return;}"
-    L"var n=document.querySelector('ytd-playlist-video-renderer a#thumbnail,a#video-title-link,a#video-title');"
-    L"if(n){n.click();return;}"
-    L"if(v&&v.play){var r=v.play();if(r&&r.catch)r.catch(function(){});}"
-    L"}catch(e){}},700);}catch(e){}})();";
+// One script, installed in every document of the pane before the page's own
+// scripts, that does three things:
+//
+// 1. It never lets the site register a beforeunload handler. A playlist switch
+//    is programmatic - the same window, the same renderer, a new document - so
+//    asking "Leave site? Changes you may not be saved" for it is noise the
+//    person has to answer on every click. The quit path is unaffected: it
+//    navigates to about:blank and answers any prompt that still appears.
+// 2. It puts the player back into the shuffle/repeat state saved in music.ini,
+//    by pressing the site's own controls until the page agrees.
+// 3. It presses play once the player exists (a playlist page opens paused) and
+//    then gets out of the way, stopping for good as soon as playback started so
+//    pressing pause is never undone.
+std::wstring documentScriptSource() {
+    std::wstring source;
+    source += L"(function(){try{";
+    source += L"try{var add=EventTarget.prototype.addEventListener;"
+              L"EventTarget.prototype.addEventListener=function(t,f,o){"
+              L"if(t==='beforeunload')return;return add.call(this,t,f,o);};"
+              L"try{Object.defineProperty(window,'onbeforeunload',{configurable:true,"
+              L"get:function(){return null;},set:function(){}});}catch(e){}"
+              L"}catch(e){}";
+    // Lives on the window, not in the closure: a saved change made while this
+    // document is up updates the running interval instead of contradicting it.
+    wchar_t prefs[128]{};
+    swprintf_s(prefs, L"window.__eimPrefs={shuffle:%d,loop:%d};", currentSettings.shuffle ? 1 : 0,
+               currentSettings.loop);
+    source += prefs;
+    // Applied once, by counted presses, never re-checked: the page reports these
+    // values a moment after a press, so a correcting loop would press a second
+    // time and undo itself. The click counts are what make it deterministic.
+    source += L"var ptries=0,applied=false;var pt=setInterval(function(){try{ptries++;"
+              L"if(applied||window.__eimBusy||Date.now()<(window.__eimBusyUntil||0)){"
+              L"if(applied)clearInterval(pt);return;}"
+              L"var v=document.querySelector('video');"
+              L"if(!v||v.paused||v.currentTime<0.5){if(ptries>40)clearInterval(pt);return;}"
+              L"var prefs=window.__eimPrefs||{shuffle:0,loop:0};"
+              L"var bar=document.querySelector('ytmusic-player-bar');var seen=false;"
+              L"if(bar&&typeof bar.shuffleOn!=='undefined'){seen=true;"
+              L"if(prefs.shuffle!==!!bar.shuffleOn){"
+              L"var sh=bar.querySelector('yt-icon-button.shuffle');if(sh)sh.click();}}"
+              L"if(bar&&bar.repeatMode){seen=true;var m=String(bar.repeatMode).toLowerCase();"
+              L"var cur=(m==='one')?2:((m==='all')?1:0);var steps=(prefs.loop-cur+3)%3;"
+              L"var rp=bar.querySelector('yt-icon-button.repeat');"
+              L"if(rp&&steps>0){(function step(i){if(i>=steps)return;"
+              L"setTimeout(function(){(rp.querySelector('button')||rp).click();step(i+1);},"
+              L"i===0?0:700);})(0);}}"
+              L"if(seen){applied=true;clearInterval(pt);}"
+              L"else if(ptries>30){clearInterval(pt);}"
+              L"}catch(e){}},600);";
+    source += L"var attempts=0,started=false;"
+              L"var timer=setInterval(function(){try{attempts++;"
+              L"var p=document.querySelector('#movie_player');"
+              L"var state=(p&&p.getPlayerState)?p.getPlayerState():99;"
+              L"var v=document.querySelector('video');"
+              L"if(state===1||(v&&v.currentTime>0.5)){started=true;}"
+              L"if(started||attempts>28){clearInterval(timer);return;}"
+              L"if(p&&p.playVideo){p.playVideo();return;}"
+              L"var b=document.querySelector('ytmusic-play-button-renderer,#play-pause-button');"
+              L"if(b&&b.click){b.click();return;}"
+              L"var n=document.querySelector('ytd-playlist-video-renderer a#thumbnail,a#video-title-link,a#video-title');"
+              L"if(n){n.click();return;}"
+              L"if(v&&v.play){var r=v.play();if(r&&r.catch)r.catch(function(){});}"
+              L"}catch(e){}},700);";
+    source += L"}catch(e){}})();";
+    return source;
+}
 
-bool autoplayArmed{};
+bool documentArmed{};
+std::wstring documentScriptId;
 
 // When the current DevTools operation started, in ms; 0 when nothing is in
 // flight. A switch must never be able to wait on a page indefinitely.
 std::atomic<unsigned long long> operationStarted{};
 constexpr unsigned long long OperationDeadlineMs = 20000;
 
-void armAutoplay() {
-    if (autoplayArmed || !currentSession.isOpen()) return;
+bool armDocumentScript(bool force) {
+    if (!currentSession.isOpen()) return false;
+    if (documentArmed && !force) return true;
     std::lock_guard<std::mutex> lock(cdpGate());
-    const std::string params = "{\"source\":" + cdp::jsonString(autoplayScript) + ",\"runImmediately\":true}";
+    std::wstring error;
+    // Page events (including a dialog that still manages to open) are only
+    // delivered, and answered, once the domain is enabled on this connection.
+    if (!documentArmed) currentSession.call(L"Page.enable", L"{}", nullptr, error, 3000);
+    if (!documentScriptId.empty()) {
+        currentSession.call(L"Page.removeScriptToEvaluateOnNewDocument",
+                            L"{\"identifier\":\"" + documentScriptId + L"\"}", nullptr, error, 3000);
+        documentScriptId.clear();
+    }
+    const std::string params =
+        "{\"source\":" + cdp::jsonString(documentScriptSource()) + ",\"runImmediately\":true}";
     // The script is plain ASCII, so widening byte by byte is exact.
     const std::wstring wide(params.begin(), params.end());
-    std::wstring error;
-    if (currentSession.call(L"Page.addScriptToEvaluateOnNewDocument", wide, nullptr, error, 5000))
-        autoplayArmed = true;
+    std::string result;
+    if (!currentSession.call(L"Page.addScriptToEvaluateOnNewDocument", wide, &result, error, 5000))
+        return false;
+    const std::string key = "\"identifier\":\"";
+    auto at = result.find(key);
+    if (at != std::string::npos) {
+        auto end = result.find('"', at + key.size());
+        if (end != std::string::npos)
+            documentScriptId.assign(result.begin() + at + key.size(), result.begin() + end);
+    }
+    documentArmed = true;
+    return true;
 }
 
 } // namespace
@@ -135,9 +202,10 @@ bool ensurePane(bool mute, std::wstring& error, bool show) {
     if (currentPane.alive()) {
         // The pane is up but the DevTools socket is not: try to reconnect before
         // restarting the browser.
-        autoplayArmed = false;
+        documentArmed = false;
+        documentScriptId.clear();
         if (currentSession.open(currentPane.debugPort(), error)) {
-            armAutoplay();
+            armDocumentScript(false);
             return true;
         }
         currentSession.close();
@@ -173,12 +241,13 @@ bool ensurePane(bool mute, std::wstring& error, bool show) {
     }
     started = true;
     currentSettings.debugPort = port;
-    autoplayArmed = false;
+    documentArmed = false;
+    documentScriptId.clear();
     for (int attempt = 0; attempt < 20; ++attempt) {
         if (currentSession.open(port, error)) break;
         std::this_thread::sleep_for(std::chrono::milliseconds(400));
     }
-    armAutoplay();
+    armDocumentScript(false);
     // Remember the port so a support check (--diag) can attach to the pane that
     // is already running. Never in a measurement run, which must not touch the
     // installed app's settings.
@@ -195,7 +264,8 @@ bool ensurePane(bool mute, std::wstring& error, bool show) {
 void stopPane(std::wstring* how) {
     // Pane::shutdown writes the geometry itself, because the panel's Close and
     // the measurement runs close the pane without coming through here.
-    autoplayArmed = false;
+    documentArmed = false;
+    documentScriptId.clear();
     currentSession.close();
     currentPane.shutdown(how);
     started = false;
@@ -236,6 +306,52 @@ const wchar_t* toggleScript =
     L"if(!vs.length)return 'none';vs.sort(function(a,b){return b.clientWidth-a.clientWidth;});"
     L"var v=vs[0];if(v.paused){var r=v.play();if(r&&r.catch)r.catch(function(){});return 'play';}"
     L"v.pause();return 'pause';})()";
+// The player's own state, read from the player bar the site keeps it in.
+// `shuffleOn` and `repeatMode` are YT Music's own properties, not our guess: the
+// bar's shuffle/repeat buttons only carry a title, and their inner button
+// ignores a click, so the property is both the read and the thing we compare to.
+const wchar_t* flagsScript =
+    L"(function(){var bar=document.querySelector('ytmusic-player-bar');"
+    L"var p=document.querySelector('#movie_player');var s='?',l='?';"
+    L"if(bar&&typeof bar.shuffleOn!=='undefined'){s=bar.shuffleOn?'1':'0';}"
+    L"if(bar&&bar.repeatMode){var m=String(bar.repeatMode).toLowerCase();"
+    L"l=(m==='one')?'2':((m==='all')?'1':'0');}"
+    L"if(s==='?'&&p&&p.getShuffle){s=p.getShuffle()?'1':'0';}"
+    L"if(l==='?'&&p&&p.getLoopVideo){l=p.getLoopVideo()?'2':'0';}"
+    L"var known=(bar&&typeof bar.shuffleOn!=='undefined')||(p&&(p.getShuffle||p.setLoopVideo));"
+    L"return s+'|'+l+'|'+(known?'1':'0');})()";
+
+// Clicking the yt-icon-button itself is what the site listens to; its inner
+// button does nothing for shuffle.
+const wchar_t* shuffleScript =
+    L"(function(){window.__eimBusy=1;"
+    L"var sh=document.querySelector('ytmusic-player-bar yt-icon-button.shuffle');"
+    L"if(sh){sh.click();return 'click';}"
+    L"var p=document.querySelector('#movie_player');"
+    L"if(p&&p.getShuffle&&p.setShuffle){p.setShuffle(!p.getShuffle());return 'api';}"
+    L"return 'none';})()";
+
+// One click is one step of the site's own cycle: off -> repeat all -> repeat one.
+const wchar_t* loopScript =
+    L"(function(){window.__eimBusy=1;"
+    L"var rp=document.querySelector('ytmusic-player-bar yt-icon-button.repeat');"
+    L"if(rp){(rp.querySelector('button')||rp).click();return 'click';}"
+    L"var p=document.querySelector('#movie_player');"
+    L"if(p&&p.setLoopVideo){p.setLoopVideo(!p.getLoopVideo());return 'api';}"
+    L"return 'none';})()";
+
+std::vector<std::wstring> splitOn(const std::wstring& text, wchar_t separator) {
+    std::vector<std::wstring> fields;
+    size_t at = 0;
+    while (at <= text.size()) {
+        size_t end = text.find(separator, at);
+        if (end == std::wstring::npos) end = text.size();
+        fields.push_back(text.substr(at, end - at));
+        if (end == text.size()) break;
+        at = end + 1;
+    }
+    return fields;
+}
 
 Track cached;
 
@@ -276,6 +392,129 @@ Track paneTrack() {
     if (track.title.empty()) track.has = false;
     cached = track;
     return cached;
+}
+
+namespace {
+
+PlayerFlags readFlags(bool blocking) {
+    PlayerFlags flags;
+    std::unique_lock<std::mutex> gate(cdpGate(), std::defer_lock);
+    if (blocking) gate.lock();
+    else if (!gate.try_lock()) return flags;
+    if (!currentSession.isOpen()) return flags;
+    std::wstring text, error;
+    if (!currentSession.evaluate(flagsScript, &text, error, 2500)) return flags;
+    auto fields = splitOn(text, L'|');
+    if (fields.size() < 3 || fields[2] != L"1") return flags;
+    flags.valid = true;
+    flags.shuffle = fields[0] == L"1";
+    flags.loop = _wtoi(fields[1].c_str());
+    return flags;
+}
+
+// Saves what the page reported and re-arms the document script, so every
+// playlist the pane loads from now on comes back in the same state. Only the
+// two flags are written onto the file's own values, so this is safe even from a
+// measurement run that uses a different profile.
+void persistFlags() {
+    Settings saved = loadSettings();
+    saved.shuffle = currentSettings.shuffle;
+    saved.loop = currentSettings.loop;
+    saveSettings(saved);
+    armDocumentScript(true);
+    // Tell the page that is already up, too, or the interval it is running
+    // would still be enforcing the state from before the click.
+    if (currentSession.isOpen()) {
+        wchar_t live[192]{};
+        // Quiet for a moment afterwards: the site applies the click on its own
+        // tick, and correcting against a half-applied state would undo it.
+        swprintf_s(live,
+                   L"(function(){window.__eimPrefs={shuffle:%d,loop:%d};window.__eimBusy=0;"
+                   L"window.__eimBusyUntil=Date.now()+2500;})()",
+                   currentSettings.shuffle ? 1 : 0, currentSettings.loop);
+        std::wstring result, error;
+        std::lock_guard<std::mutex> lock(cdpGate());
+        currentSession.evaluate(live, &result, error, 2000);
+    }
+}
+
+// The page applies a click on its own tick, so the state comes back a moment
+// later. Waiting for it to actually move is what keeps the saved value honest:
+// persist too early and the document script would see a mismatch and undo it.
+PlayerFlags settle(const PlayerFlags& before) {
+    const ULONGLONG deadline = GetTickCount64() + 3000;
+    for (;;) {
+        PlayerFlags flags = readFlags(true);
+        if (flags.valid && (flags.shuffle != before.shuffle || flags.loop != before.loop)) return flags;
+        if (GetTickCount64() >= deadline) return flags;
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    }
+}
+
+} // namespace
+
+PlayerFlags playerFlags() { return readFlags(false); }
+
+bool toggleShuffle(std::wstring& note) {
+    std::lock_guard<std::recursive_mutex> operation(operationGate);
+    const PlayerFlags before = readFlags(true);
+    {
+        std::lock_guard<std::mutex> lock(cdpGate());
+        if (!currentSession.isOpen()) {
+            note = L"The pane is not running.";
+            return false;
+        }
+        std::wstring result, error;
+        if (!currentSession.evaluate(shuffleScript, &result, error, 4000)) {
+            note = L"The pane did not answer.";
+            return false;
+        }
+        if (result == L"none") {
+            note = L"This page has no shuffle control.";
+            return false;
+        }
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(350));
+    PlayerFlags flags = settle(before);
+    if (flags.valid) {
+        currentSettings.shuffle = flags.shuffle;
+        persistFlags();
+        note = flags.shuffle ? L"Shuffle on" : L"Shuffle off";
+    } else {
+        note = L"Shuffle sent; the player did not report back.";
+    }
+    return true;
+}
+
+bool cycleLoop(std::wstring& note) {
+    std::lock_guard<std::recursive_mutex> operation(operationGate);
+    const PlayerFlags before = readFlags(true);
+    {
+        std::lock_guard<std::mutex> lock(cdpGate());
+        if (!currentSession.isOpen()) {
+            note = L"The pane is not running.";
+            return false;
+        }
+        std::wstring result, error;
+        if (!currentSession.evaluate(loopScript, &result, error, 4000)) {
+            note = L"The pane did not answer.";
+            return false;
+        }
+        if (result == L"none") {
+            note = L"This page has no repeat control.";
+            return false;
+        }
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(350));
+    PlayerFlags flags = settle(before);
+    if (flags.valid) {
+        currentSettings.loop = flags.loop;
+        persistFlags();
+        note = flags.loop == 2 ? L"Repeat one" : (flags.loop == 1 ? L"Repeat all" : L"Repeat off");
+    } else {
+        note = L"Repeat sent; the player did not report back.";
+    }
+    return true;
 }
 
 bool transport(Transport command, std::wstring& note) {
@@ -348,7 +587,9 @@ bool replacePage(const std::wstring& url, std::wstring& error) {
     // The expression is a URL and ASCII, so widening byte by byte is exact.
     const std::wstring expression(script.begin(), script.end());
     std::wstring result;
-    return currentSession.evaluate(expression, &result, error, 5000) && result == L"go";
+    // Quiet: without a user gesture Chromium does not treat this as a
+    // user-initiated navigation, which is half of why the prompt appeared.
+    return currentSession.evaluateQuiet(expression, &result, error, 5000) && result == L"go";
 }
 
 void performOpen(const Request& request, int version) {
@@ -371,6 +612,12 @@ void performOpen(const Request& request, int version) {
                                current != url;
         trace(elsewhere ? L"switch.elsewhere" : L"switch.samepage");
         if (elsewhere) {
+            // A document loaded before the pane's script existed can still carry
+            // a handler; clearing it is what makes the switch silent either way.
+            std::wstring scratch;
+            currentSession.evaluateQuiet(
+                L"(function(){try{window.onbeforeunload=null;}catch(e){}return 'ok';})()", &scratch,
+                error, 2000);
             if (legacyNavigate()) {
                 currentSession.navigate(url, error, 15000);
             } else if (!replacePage(url, error)) {
@@ -442,7 +689,8 @@ void maintainSession() {
     operationStarted = 0;
     // The page stopped answering. Dropping the socket ends the blocked call and
     // the next switch reconnects; a stuck click is worse than a reconnect.
-    autoplayArmed = false;
+    documentArmed = false;
+    documentScriptId.clear();
     {
         std::lock_guard<std::mutex> lock(cdpGate());
         currentSession.close();

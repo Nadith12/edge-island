@@ -287,6 +287,8 @@ Settings loadSettings() {
     value.panelShown = GetPrivateProfileIntW(L"Music", L"PanelShown", 1, ini.c_str()) != 0;
     value.gpuAccel = GetPrivateProfileIntW(L"Music", L"GpuAccel", 0, ini.c_str()) != 0;
     value.startHidden = GetPrivateProfileIntW(L"Music", L"StartHidden", 0, ini.c_str()) != 0;
+    value.shuffle = GetPrivateProfileIntW(L"Music", L"Shuffle", 0, ini.c_str()) != 0;
+    value.loop = GetPrivateProfileIntW(L"Music", L"Loop", 0, ini.c_str());
     value.paneRect.left = GetPrivateProfileIntW(L"Music", L"PaneLeft", 0, ini.c_str());
     value.paneRect.top = GetPrivateProfileIntW(L"Music", L"PaneTop", 0, ini.c_str());
     value.paneRect.right = GetPrivateProfileIntW(L"Music", L"PaneRight", 0, ini.c_str());
@@ -312,6 +314,10 @@ void saveSettings(const Settings& value) {
     WritePrivateProfileStringW(L"Music", L"PanelShown", value.panelShown ? L"1" : L"0", ini.c_str());
     WritePrivateProfileStringW(L"Music", L"GpuAccel", value.gpuAccel ? L"1" : L"0", ini.c_str());
     WritePrivateProfileStringW(L"Music", L"StartHidden", value.startHidden ? L"1" : L"0", ini.c_str());
+    WritePrivateProfileStringW(L"Music", L"Shuffle", value.shuffle ? L"1" : L"0", ini.c_str());
+    wchar_t loop[8]{};
+    swprintf_s(loop, L"%d", value.loop);
+    WritePrivateProfileStringW(L"Music", L"Loop", loop, ini.c_str());
     if (value.hasPaneRect) {
         auto write = [&](const wchar_t* key, long number) {
             wchar_t text[16]{};
