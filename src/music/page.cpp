@@ -39,6 +39,9 @@ bool testMode{};
 State testState;
 int opensGenerated{};
 int lastPlayIndex = -1;
+int lastSelected = -1;
+int volumeSets{};
+int lastVolume = -1;
 int lastTransport = -1;
 int shufflesGenerated{};
 int loopsGenerated{};
@@ -74,6 +77,10 @@ void startPoll() {
     pollQuit = false;
     pollThread = std::thread([] {
         int polls = 0;
+        DWORD panePid{};
+        bool volumeRestored{};
+        Track lastSeen;
+        ULONGLONG hiddenSince{}, pausedSince{}, lastReload{};
         while (!pollQuit) {
             for (int i = 0; i < 15 && !pollQuit; ++i) Sleep(100);
             if (pollQuit) break;
@@ -83,14 +90,45 @@ void startPoll() {
             // volume mixer alone so a mute chosen there stays the person's own.
             const bool alive = runtime::paneAlive();
             if (alive) runtime::maintainMute(mutedByEnvironment());
-            // Only read the pane while a Network page is actually on screen; the
-            // page's timer refreshes this lease. Hidden pages do not repaint or
-            // keep a CDP session busy.
-            if (GetTickCount64() >= pollActiveUntil.load()) continue;
+            const bool active = GetTickCount64() < pollActiveUntil.load();
+            // A page that is not on screen still needs the pane's own state for
+            // the hidden reload boundary; it just does not repaint the island.
+            if (!alive && !active) continue;
+            // Below the reload threshold there is no boundary work to do. Skip
+            // the CDP reads so an idle hidden pane costs a process query, not a
+            // DevTools round trip every 1.5 seconds.
+            const bool volumeSettled = volumeRestored || runtime::settings().volume < 0;
+            const bool hiddenBelowReloadThreshold = alive && !active && volumeSettled &&
+                runtime::pane().privateBytes() < 430ull * 1024ull * 1024ull;
+            if (hiddenBelowReloadThreshold) {
+                ++polls;
+                if (polls % 4 == 0) runtime::maintainSession();
+                if (polls % 8 == 0) runtime::maintainPane();
+                continue;
+            }
             const Track track = runtime::paneTrack();
             const auto flags = runtime::playerFlags();
             const bool visible = alive && runtime::paneVisible();
-            {
+            const DWORD pid = alive ? runtime::pane().pid() : 0;
+            if (pid != panePid) {
+                panePid = pid;
+                volumeRestored = false;
+                hiddenSince = pausedSince = lastReload = 0;
+                lastSeen = Track{};
+            }
+            // Restore the saved YouTube volume once per pane, after the page has
+            // answered with its own controls. A page that is still loading is
+            // retried on the next tick; the UI shows -1 (unknown) until then.
+            if (alive && !volumeRestored && flags.valid && runtime::settings().volume >= 0) {
+                int actual = -1;
+                std::wstring note;
+                if (runtime::setPlayerVolume(runtime::settings().volume, actual, note)) {
+                    volumeRestored = true;
+                    std::lock_guard<std::mutex> lock(stateGate);
+                    current.flags = runtime::playerFlags();
+                }
+            }
+            if (active) {
                 std::lock_guard<std::mutex> lock(stateGate);
                 current.track = track;
                 current.flags = flags;
@@ -99,10 +137,42 @@ void startPoll() {
                 current.starting = starting.load();
                 current.syncing = syncing.load();
             }
+
+            // Hidden-only reload boundary. A track ending (or a hidden, paused
+            // page) is safe; a reload never happens while the pane is visible or
+            // while a track is still progressing.
+            const ULONGLONG now = GetTickCount64();
+            if (visible) {
+                hiddenSince = pausedSince = 0;
+            } else if (alive) {
+                if (!hiddenSince) hiddenSince = now;
+                if (!track.playing && !pausedSince) pausedSince = now;
+                if (track.playing) pausedSince = 0;
+            }
+            // A title change is not an end: YouTube auto-advances to the next
+            // track while it is already playing. Only a confirmed stopped track
+            // is a safe boundary, so a hidden reload can never land mid-track.
+            const bool ended = trackEndBoundary(track, lastSeen);
+            const bool hiddenIdle = hiddenSince && now - hiddenSince >= 60000 && pausedSince &&
+                                    now - pausedSince >= 60000 && track.has && !track.playing;
+            const bool boundary = alive && !visible && hiddenSince && now - hiddenSince >= 3000 &&
+                                  (ended || hiddenIdle) && now - lastReload >= 120000;
+            bool reloaded = false;
+            if (boundary && runtime::pane().privateBytes() >= 430ull * 1024 * 1024) {
+                runtime::trimMemory();
+                std::wstring error;
+                if (runtime::reloadPlayer(error)) {
+                    lastReload = now;
+                    hiddenSince = pausedSince = 0;
+                    volumeRestored = false;
+                    reloaded = true;
+                }
+            }
+            lastSeen = reloaded ? Track{} : track;
             ++polls;
             if (polls % 4 == 0) runtime::maintainSession();
             if (polls % 8 == 0) runtime::maintainPane();
-            postChanged();
+            if (active) postChanged();
         }
     });
 }
@@ -239,6 +309,11 @@ void doSignIn(const std::wstring& origin) {
 
 } // namespace
 
+bool trackEndBoundary(const Track& nowTrack, const Track& wasTrack) {
+    return wasTrack.has && wasTrack.playing && wasTrack.duration > 2.0 &&
+           wasTrack.position >= wasTrack.duration - 2.5 && nowTrack.has && !nowTrack.playing;
+}
+
 void initialize(HWND island) {
     if (initialized) return;
     islandWindow = island;
@@ -317,21 +392,24 @@ void tick() {
         noticeUntil = GetTickCount64() + 6000;
     }
     if (!current.notice.empty() && GetTickCount64() >= noticeUntil) current.notice.clear();
+    if (!current.library.lists.empty())
+        current.selected = std::clamp(current.selected, 0, int(current.library.lists.size()) - 1);
+    else current.selected = 0;
 }
 
 void scroll(int delta) {
 #ifdef EDGE_ISLAND_TEST_HOOKS
     if (testMode) {
         const int total = int(testState.library.lists.size());
-        const int maxScroll = (std::max)(0, total - VisibleRows);
-        testState.scroll = std::clamp(testState.scroll - (delta > 0 ? 1 : -1), 0, maxScroll);
+        testState.selected = std::clamp(testState.selected + (delta > 0 ? 1 : -1), 0,
+                                        (std::max)(0, total - 1));
         return;
     }
 #endif
     std::lock_guard<std::mutex> lock(stateGate);
     const int total = int(current.library.lists.size());
-    const int maxScroll = (std::max)(0, total - VisibleRows);
-    current.scroll = std::clamp(current.scroll - (delta > 0 ? 1 : -1), 0, maxScroll);
+    current.selected = std::clamp(current.selected + (delta > 0 ? 1 : -1), 0,
+                                  (std::max)(0, total - 1));
 }
 
 void syncNow() {
@@ -347,6 +425,11 @@ void syncNow() {
 void playIndex(int index) {
 #ifdef EDGE_ISLAND_TEST_HOOKS
     if (testMode) {
+        lastSelected = index;
+        if (testState.selected != index) {
+            testState.selected = index;
+            return;
+        }
         lastPlayIndex = index;
         return;
     }
@@ -355,6 +438,11 @@ void playIndex(int index) {
     if (index < 0 || index >= int(lists.size())) return;
     {
         std::lock_guard<std::mutex> lock(stateGate);
+        // A side row centres and selects; only the centred row starts playback.
+        if (current.selected != index) {
+            current.selected = index;
+            return;
+        }
         current.notice = L"Opening " + lists[index].title;
         noticeUntil = GetTickCount64() + 6000;
     }
@@ -425,6 +513,35 @@ void openBrave() {
     ShellExecuteW(nullptr, L"open", braveDownloadUrl().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
 }
 
+void setVolume(int percent) {
+    percent = std::clamp(percent, 0, 100);
+#ifdef EDGE_ISLAND_TEST_HOOKS
+    if (testMode) {
+        lastVolume = percent;
+        ++volumeSets;
+        testState.flags.volume = percent;
+        testState.flags.valid = true;
+        return;
+    }
+#endif
+    enqueueAction([percent]() {
+        int actual = percent;
+        std::wstring note;
+        if (!runtime::setPlayerVolume(percent, actual, note)) {
+            setNotice(note.empty() ? L"YouTube volume could not be changed." : note);
+            return;
+        }
+        runtime::settings().volume = actual;
+        Settings saved = loadSettings();
+        saved.volume = actual;
+        saveSettings(saved);
+        runtime::rearmDocumentScript();
+        std::lock_guard<std::mutex> lock(stateGate);
+        current.flags.valid = true;
+        current.flags.volume = actual;
+    });
+}
+
 State state() {
 #ifdef EDGE_ISLAND_TEST_HOOKS
     if (testMode) return testState;
@@ -444,6 +561,9 @@ void testReset() {
     lastPlayIndex = -1;
     lastTransport = -1;
     shufflesGenerated = loopsGenerated = syncsGenerated = panesGenerated = signInsGenerated = 0;
+    lastSelected = -1;
+    volumeSets = 0;
+    lastVolume = -1;
 }
 
 void testSetState(const State& value) {
@@ -454,12 +574,15 @@ void testSetState(const State& value) {
 
 int testOpenCount() { return opensGenerated; }
 int testPlayIndex() { return lastPlayIndex; }
+int testSelectedIndex() { return lastSelected; }
 int testTransportAction() { return lastTransport; }
 int testShuffleCount() { return shufflesGenerated; }
 int testLoopCount() { return loopsGenerated; }
 int testSyncCount() { return syncsGenerated; }
 int testPaneCount() { return panesGenerated; }
 int testSignInCount() { return signInsGenerated; }
+int testVolumeCount() { return volumeSets; }
+int testVolumeValue() { return lastVolume; }
 #endif
 
 } // namespace music::ui

@@ -915,7 +915,9 @@ void syncIslands(){
             auto view=std::make_unique<View>(Surface::Island);
             view->monitor=m.handle;view->screen=m.info;view->device=m.info.szDevice;
             view->scale=monitorScale(m.handle);view->visible=true;view->progress=0;view->goal=0;
-            DWORD ex=WS_EX_LAYERED|WS_EX_TOOLWINDOW|WS_EX_TOPMOST|WS_EX_NOACTIVATE;
+            // Activation is decided by WM_MOUSEACTIVATE for the Music page, not
+            // by a permanent no-activate style on secondary islands.
+            DWORD ex=WS_EX_LAYERED|WS_EX_TOOLWINDOW|WS_EX_TOPMOST;
             if(!CreateWindowExW(ex,L"EdgeIsland.Native",L"Edge Island Music",WS_POPUP,0,0,1,1,nullptr,nullptr,instance,view.get()))continue;
             extraIslands.push_back(std::move(view));
         }
@@ -1725,7 +1727,22 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
         if(v==&dock && startKeyThreadId && (wp==WTS_SESSION_LOCK || wp==WTS_SESSION_UNLOCK || wp==WTS_SESSION_LOGOFF || wp==WTS_CONSOLE_DISCONNECT || wp==WTS_CONSOLE_CONNECT))
             PostThreadMessageW(startKeyThreadId,StartKeyReset,0,0);
         return 0;
-    case WM_MOUSEACTIVATE: return v->kind==Surface::Panel?MA_ACTIVATE:MA_NOACTIVATE;
+    // The Music page is keyboard-navigable after an explicit click. Every other
+    // island surface keeps the old no-activate behaviour, so hovering the bar
+    // never steals focus from the app behind it.
+    case WM_MOUSEACTIVATE:{
+        bool musicTab=false;
+        if(v->kind==Surface::Island && v->goal==1){
+            POINT pt{}; GetCursorPos(&pt); ScreenToClient(v->hwnd,&pt);
+            const float tabX=(v->width-224.f)*.5f;
+            musicTab=pt.y>=0 && pt.y<=20 &&
+                     ((pt.x>=tabX && pt.x<tabX+22) || (pt.x>=tabX+22 && pt.x<tabX+44));
+        }
+        return (v->kind==Surface::Panel ||
+                (v->kind==Surface::Island && v->goal==1 &&
+                 (v->pageIndex==int(Page::Network) || (v==&island && page==Page::Network) || musicTab)))
+               ? MA_ACTIVATE : MA_NOACTIVATE;
+    }
         case WM_CHAR:if(v->kind==Surface::Island){focusIsland(*v);if(typingCity){cityKey(wchar_t(wp));return 0;}}break;
     case WM_MOUSEWHEEL:
         if(v->kind==Surface::Island){focusIsland(*v);}
@@ -1759,6 +1776,12 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
             auto path=content::shelf[shelfIndex];v->pressed=0;ReleaseCapture();startingDrag=true;content::dragFile(path);startingDrag=false;return 0;
         }
         if(v->kind==Surface::Island && musicDrag!=MusicDrag::None){updateMusicDrag(x,y);return 0;}
+        if(v->kind==Surface::Island && page==Page::Network && playerVolumePreview>=0){
+            float local=x-(v->width-music::ui::PageWidth)*.5f;
+            int next=playerVolumeValueAt(local);
+            if(next!=playerVolumePreview){playerVolumePreview=next;render(*v);}
+            return 0;
+        }
         if(!v->tracking){
             TRACKMOUSEEVENT tr{sizeof(tr),TME_LEAVE,hwnd,0}; TrackMouseEvent(&tr); v->tracking=true;
             KillTimer(hwnd,Collapse);
@@ -1789,6 +1812,11 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
         pressPoint={GET_X_LPARAM(lp),GET_Y_LPARAM(lp)};
         v->pressed=v->at(x,y);
         pressedNoticeSerial=v->kind==Surface::Island?noticePressSerial(*v):0;
+        if(v->kind==Surface::Island && page==Page::Network && v->pressed==PlayerVolume){
+            float local=x-(v->width-music::ui::PageWidth)*.5f;
+            playerVolumePreview=playerVolumeValueAt(local);
+            SetCapture(hwnd);render(*v);return 0;
+        }
         if(v->kind==Surface::Island && (v->pressed==Seek || v->pressed==MusicVolume)){
             if(beginMusicDrag(v->pressed,x,y)){SetCapture(hwnd);pressedNoticeSerial=0;return 0;}
             v->pressed=0;return 0;
@@ -1802,6 +1830,11 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
         return 0;
     case WM_LBUTTONUP:{
         if(musicDrag!=MusicDrag::None){v->pressed=0;finishMusicDrag(false);pressedNoticeSerial=0;return 0;}
+        if(v->kind==Surface::Island && page==Page::Network && playerVolumePreview>=0){
+            int value=playerVolumePreview;playerVolumePreview=-1;
+            if(GetCapture()==hwnd)ReleaseCapture();
+            music::ui::setVolume(value);renderIslands();pressedNoticeSerial=0;return 0;
+        }
         int pressed=v->pressed; v->pressed=0; if(GetCapture()==hwnd) ReleaseCapture();
         bool dragged=noticeDragged(pressed,GET_X_LPARAM(lp),GET_Y_LPARAM(lp));
         if(pressed && !dragged && (pressed==v->at(x,y) || pressed==Volume || pressed==Brightness || pressed==BrightnessBar))
@@ -1812,6 +1845,7 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
     }
     case WM_CAPTURECHANGED:
         if(musicDrag!=MusicDrag::None)cancelMusicDrag();
+        playerVolumePreview=-1;
         v->pressed=0;v->sliderPreview=-1;pressedNoticeSerial=0;return 0;
     case WM_CONTEXTMENU:{
         if(v->kind==Surface::Island)focusIsland(*v);
@@ -1844,6 +1878,11 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
             if(capturePick!=CapturePick::None){capturePick=CapturePick::None;renderIslands();return 0;}
             if(v->pressed){v->pressed=0;v->sliderPreview=-1;if(GetCapture()==hwnd)ReleaseCapture();render(*v);}
             dismiss();if(v->kind==Surface::Island)animate(*v,0);
+        }else if(v->kind==Surface::Island && (page==Page::Network || v->pageIndex==int(Page::Network)) &&
+                 v->goal==1 && (wp==VK_UP || wp==VK_DOWN || wp==VK_RETURN)){
+            if(wp==VK_RETURN)music::ui::playIndex(music::ui::state().selected);
+            else music::ui::scroll(wp==VK_UP?-1:1);
+            renderIslands();return 0;
         }
         return 0;
     case WM_TIMER:
@@ -2019,7 +2058,9 @@ int WINAPI wWinMain(HINSTANCE h,HINSTANCE,PWSTR arguments,int){
     for(View* v:{&dock,&island,&panel}){
         const wchar_t* name=v==&dock?L"Edge Island Taskbar":v==&island?L"Edge Island Music":L"Edge Island Controls";
         DWORD ex=WS_EX_LAYERED|WS_EX_TOOLWINDOW|WS_EX_TOPMOST;
-        if(v!=&panel) ex|=WS_EX_NOACTIVATE;
+        // The island can take focus only for the Music page's explicit click
+        // (WM_MOUSEACTIVATE); the dock never does.
+        if(v==&dock) ex|=WS_EX_NOACTIVATE;
         if(!CreateWindowExW(ex,cls.lpszClassName,name,WS_POPUP,0,0,1,1,nullptr,nullptr,h,v)) return 2;
     }
     music::ui::initialize(island.hwnd);

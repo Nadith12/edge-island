@@ -13,7 +13,7 @@ enum CardAction { Palette=4000, MusicVolume, NoticeClear, NoticeAccess, NoticeBa
     NoticeOpenFirst=4400,NoticeBannerOpen=4410,
     // The Network page's player. The row range is separate from the fixed
     // transport/sync/pane actions so a click maps to the playlist at hand.
-    PlayerPrevious=4460,PlayerPlay,PlayerNext,PlayerShuffle,PlayerLoop,PlayerSync,PlayerPane,
+    PlayerPrevious=4460,PlayerPlay,PlayerNext,PlayerShuffle,PlayerLoop,PlayerSync,PlayerPane,PlayerVolume,
     PlayerSignInMusic,PlayerSignInVideo,PlayerRetry,PlayerGetBrave,PlayerRowFirst=4700 };
 enum class CapturePick { None,Screenshot,Record };
 CapturePick capturePick{CapturePick::None};
@@ -100,7 +100,8 @@ void selectPage(Page next){
     hideIslandHints();
     if(next==Page::Settings)reconcileStartup();
     if(page==Page::Calls && next!=page)instruments::clearCamera();
-    if(typingCity)SetWindowLongPtrW(activeIsland->hwnd,GWL_EXSTYLE,GetWindowLongPtrW(activeIsland->hwnd,GWL_EXSTYLE)|WS_EX_NOACTIVATE);
+    if(typingCity && next!=Page::Network)
+        SetWindowLongPtrW(activeIsland->hwnd,GWL_EXSTYLE,GetWindowLongPtrW(activeIsland->hwnd,GWL_EXSTYLE)|WS_EX_NOACTIVATE);
     typingCity=false;capturePick=CapturePick::None;page=next;controlsTab=page==Page::Controls;
     activeIsland->pageIndex=int(next);activeIsland->controlsPage=controlsTab;
     dismiss();animate(*activeIsland,1);feedback.clear();messageUntil=0;
@@ -171,6 +172,12 @@ constexpr float MusicVolumeHalf=(MusicVolumeBottom-MusicVolumeTop)*.5f,MusicVolu
 constexpr UINT_PTR MusicDragPoll=36;
 double musicSeekStartFraction{},musicSeekPreviewFraction{};
 int musicVolumeBase{-1},musicVolumePreview{-1};
+// The Music page's YouTube-volume drag. It never goes through the Windows
+// volume command; the page's own player is the target.
+int playerVolumePreview{-1};
+int playerVolumeValueAt(float x){
+    return std::clamp(int(std::lround((x-music::ui::VolumeX)/music::ui::VolumeW*100.f)),0,100);
+}
 float cardLeft(){return (activeIsland->width-music::ui::PageWidth)*.5f;}
 double musicCurrentFraction(const Media& m){
     double duration=std::max(0.,m.duration);
@@ -430,56 +437,151 @@ void drawCard(Canvas& c){
         if(auto img=instruments::cameraImage())c.g.DrawImage(img.get(),131,170,128,72);
         break;}
     case Page::Network:{
-        // The tab, label and 0xe774 globe are unchanged; only this body is the
-        // player. No network stat is read or painted on this page.
+        // The player page. The tab slot, order and 0xe774 icon are unchanged;
+        // the page body has no "Network" heading and calls itself Music wherever
+        // it needs a name. No network stat is read or painted here.
         const auto& player=music::ui::state();
-        c.text(L"Network",20,24,220,26,15,white,true);
-        auto playerIcon=[&](int id,wchar_t glyph,float x,Ink ink=white){
-            if(v.hot==id)c.box(x,22,30,30,15,0xff2a2a2d);
-            c.glyph(glyph,x,22,30,30,13,ink);hit(id,x,22,30,30);
-        };
-        playerIcon(PlayerSync,0xe72c,music::ui::HeaderSyncX,player.syncing?0xffcba8ff:white);
-        playerIcon(PlayerPane,player.paneAlive&&player.paneVisible?0xed1a:0xe7b3,music::ui::HeaderPaneX);
+        // state.media is the Windows session the dock uses. Only use its artwork
+        // when it is the track this page is actually showing, not another app
+        // that took over the system media session.
+        const bool artMatches=player.track.has && state.media.active &&
+            !state.media.title.empty() && state.media.title==player.track.title;
 
-        c.box(16,54,368,124,16,tile);
-        c.box(30,68,52,52,12,0xff141416);
-        c.glyph(0xe8d6,30,68,52,52,23,player.track.has?0xffcba8ff:0xff3b3b3f);
-        if(player.track.has){
-            c.text(player.track.title,92,58,274,21,13.5f,white,true);
-            c.text(player.track.artist.empty()?L"Unknown artist":player.track.artist,92,79,274,18,11,muted);
-            c.text(elapsed(player.track.position)+L" / "+elapsed(player.track.duration),92,98,274,15,9.5f,muted);
-        }else{
-            c.text(player.paneAlive?L"Nothing playing":L"Player stopped",92,58,274,21,13.5f,white,true);
-            c.text(player.starting?L"Starting Brave…":player.paneAlive?L"Pick a playlist below, or use the pane button to sign in."
-                :L"Press the pane button to start Brave, then pick a playlist.",92,79,274,34,10.5f,muted);
+        // Whole-card blurred artwork. The dock's first slot uses the same
+        // backdrop bitmap; the scrim keeps the title and controls readable.
+        {
+            auto saved=c.g.Save();
+            GraphicsPath card; roundPath(card,music::ui::CardX,music::ui::CardY,music::ui::CardW,music::ui::CardH,16);
+            c.g.SetClip(&card);
+            if(artMatches && backdrop){
+                ImageAttributes reflected; reflected.SetWrapMode(WrapModeTileFlipXY);
+                c.g.DrawImage(backdrop.get(),RectF(music::ui::CardX,music::ui::CardY,music::ui::CardW,music::ui::CardH),
+                              0.f,0.f,float(backdrop->GetWidth()),float(backdrop->GetHeight()),UnitPixel,&reflected);
+                SolidBrush veil{Color(115,6,6,8)};
+                c.g.FillRectangle(&veil,RectF(music::ui::CardX,music::ui::CardY,music::ui::CardW,music::ui::CardH));
+                LinearGradientBrush side{RectF(music::ui::CardX,music::ui::CardY,music::ui::CardW,music::ui::CardH),
+                                         Color(220,6,6,8),Color(45,6,6,8),LinearGradientModeHorizontal};
+                c.g.FillRectangle(&side,RectF(music::ui::CardX,music::ui::CardY,music::ui::CardW,music::ui::CardH));
+            }else{
+                LinearGradientBrush quiet{RectF(music::ui::CardX,music::ui::CardY,music::ui::CardW,music::ui::CardH),
+                                          Color(255,43,38,56),Color(255,18,18,23),LinearGradientModeVertical};
+                c.g.FillRectangle(&quiet,RectF(music::ui::CardX,music::ui::CardY,music::ui::CardW,music::ui::CardH));
+            }
+            c.g.Restore(saved);
         }
+
+        // The actual album art; no music-note placeholder tile.
+        if(artMatches){
+            if(cover) drawCover(c,music::ui::ArtX,music::ui::ArtY,music::ui::ArtSize);
+            else{
+                auto saved=c.g.Save();
+                GraphicsPath artTile; roundPath(artTile,music::ui::ArtX,music::ui::ArtY,music::ui::ArtSize,music::ui::ArtSize,12);
+                c.g.SetClip(&artTile);
+                LinearGradientBrush art{RectF(music::ui::ArtX,music::ui::ArtY,music::ui::ArtSize,music::ui::ArtSize),
+                                        Color(255,52,46,66),Color(255,23,22,29),LinearGradientModeVertical};
+                c.g.FillRectangle(&art,RectF(music::ui::ArtX,music::ui::ArtY,music::ui::ArtSize,music::ui::ArtSize));
+                c.g.Restore(saved);
+            }
+        }
+
+        auto playerIcon=[&](int id,wchar_t glyph,float x,Ink ink=white){
+            if(v.hot==id)c.box(x,music::ui::HeaderY,music::ui::HeaderSize,music::ui::HeaderSize,13,0xff2a2a2d);
+            c.glyph(glyph,x,music::ui::HeaderY,music::ui::HeaderSize,music::ui::HeaderSize,12,ink);
+            hit(id,x,music::ui::HeaderY,music::ui::HeaderSize,music::ui::HeaderSize);
+        };
+        playerIcon(PlayerSync,0xe72c,music::ui::SyncX,player.syncing?0xffcba8ff:0xffe8e5df);
+        playerIcon(PlayerPane,player.paneAlive&&player.paneVisible?0xed1a:0xe7b3,music::ui::PaneX);
+
+        if(player.track.has){
+            c.text(player.track.title,music::ui::TextX,32,200,22,13.5f,white,true);
+            if(!player.notice.empty()){
+                c.text(player.notice,music::ui::TextX,55,200,32,9.5f,0xffcba8ff);
+            }else{
+                c.text(player.track.artist.empty()?L"Unknown artist":player.track.artist,
+                       music::ui::TextX,54,200,17,10.5f,0xffded9d5);
+                c.text(elapsed(player.track.position)+L" / "+elapsed(player.track.duration),
+                       music::ui::TextX,72,200,15,9.5f,0xffb9b5af);
+            }
+        }else{
+            c.text(L"Nothing playing",30,34,320,24,15,white,true);
+            c.text(!player.notice.empty()?player.notice:
+                   (player.starting?L"Starting Brave…":
+                    (player.paneAlive?L"Pick a playlist below, or use the pane button to sign in.":
+                     L"Press the pane button to start Brave, then pick a playlist.")),
+                   30,60,340,40,10.5f,0xffb9b5af);
+        }
+
         const float ratio=player.track.duration>0?float(std::clamp(player.track.position/player.track.duration,0.0,1.0)):0.f;
-        c.box(30,117,340,4,2,0xff2c2c2e);
-        if(ratio>0)c.box(30,117,340*ratio,4,2,0xffcba8ff);
-        auto transportButton=[&](float x,wchar_t glyph,int action,bool primary){
-            if(primary){c.box(x,music::ui::TransportY,32,32,16,v.hot==action?white:0xffe9e6e0);c.glyph(glyph,x,music::ui::TransportY,32,32,14,black);}
-            else{if(v.hot==action)c.box(x,music::ui::TransportY,32,32,16,0xff2a2a2d);c.glyph(glyph,x,music::ui::TransportY,32,32,13,white);}
-            hit(action,x,music::ui::TransportY,32,32);
-        };
-        auto stateButton=[&](float x,wchar_t glyph,int action,bool on,bool one){
-            if(v.hot==action)c.box(x,music::ui::TransportY,32,32,16,0xff2a2a2d);
-            Ink ink=on?0xffcba8ff:0xff8b8b90;
-            c.glyph(glyph,x,music::ui::TransportY,32,32,13,ink);
-            if(one)c.text(L"1",x+17,music::ui::TransportY+12,14,14,8.5f,ink,true);
-            hit(action,x,music::ui::TransportY,32,32);
-        };
-        stateButton(104,0xe8b1,PlayerShuffle,player.flags.valid&&player.flags.shuffle,false);
-        transportButton(144,0xe892,PlayerPrevious,false);
-        transportButton(184,player.track.playing?0xe769:0xe768,PlayerPlay,true);
-        transportButton(224,0xe893,PlayerNext,false);
-        stateButton(264,0xe8ee,PlayerLoop,player.flags.valid&&player.flags.loop!=0,player.flags.valid&&player.flags.loop==2);
+        c.box(music::ui::ProgressX,music::ui::ProgressY,music::ui::ProgressW,3,1.5f,0x45ffffff);
+        if(ratio>0)c.box(music::ui::ProgressX,music::ui::ProgressY,music::ui::ProgressW*ratio,3,1.5f,0xfff0ede7);
 
-        c.text(L"Playlists",20,186,160,20,12.5f,white,true);
-        std::wstring count=player.library.lists.empty()?L"":std::to_wstring(player.library.lists.size())+(player.library.syncedAt.empty()?L"":L" · "+player.library.syncedAt);
-        if(!count.empty())c.text(count,220,188,160,16,9.5f,muted,false,true);
+        // YouTube Music's own transport shapes: filled shuffle arrows, skip
+        // bars/triangles, a filled play/pause in a white circle, and a repeat
+        // loop with the one-track marker. Pen weight matches YTM's 24 px bar.
+        const float cy=music::ui::TransportY;
+        auto fill=[&](Ink ink,PointF* points,int count){SolidBrush b{Color(ink)};c.g.FillPolygon(&b,points,count);};
+        auto shuffleIcon=[&](float cx,Ink ink){
+            Pen p{Color(ink),1.8f};p.SetStartCap(LineCapRound);p.SetEndCap(LineCapRound);p.SetLineJoin(LineJoinRound);
+            GraphicsPath path;
+            path.AddLine(cx-9,cy-6,cx-4,cy-6);path.AddLine(cx-4,cy-6,cx+5,cy+6);path.AddLine(cx+5,cy+6,cx+9,cy+6);
+            path.AddLine(cx-9,cy+6,cx-4,cy+6);path.AddLine(cx-4,cy+6,cx+5,cy-6);path.AddLine(cx+5,cy-6,cx+9,cy-6);
+            c.g.DrawPath(&p,&path);
+            PointF top[]={{cx+9,cy-6},{cx+5,cy-9},{cx+5,cy-3}};
+            PointF bottom[]={{cx+9,cy+6},{cx+5,cy+3},{cx+5,cy+9}};
+            fill(ink,top,3);fill(ink,bottom,3);
+        };
+        auto previousIcon=[&](float cx,Ink ink){
+            PointF tri[]={{cx+6,cy-7},{cx+6,cy+7},{cx-4,cy}};fill(ink,tri,3);
+            c.box(cx-8,cy-7,2.2f,14,1.1f,ink);
+        };
+        auto nextIcon=[&](float cx,Ink ink){
+            PointF tri[]={{cx-6,cy-7},{cx-6,cy+7},{cx+4,cy}};fill(ink,tri,3);
+            c.box(cx+6,cy-7,2.2f,14,1.1f,ink);
+        };
+        auto playIcon=[&](float cx,Ink ink){PointF tri[]={{cx-4.5f,cy-7},{cx-4.5f,cy+7},{cx+6,cy}};fill(ink,tri,3);};
+        auto pauseIcon=[&](float cx,Ink ink){c.box(cx-6,cy-7,3.6f,14,1.2f,ink);c.box(cx+2.4f,cy-7,3.6f,14,1.2f,ink);};
+        auto repeatIcon=[&](float cx,Ink ink,bool one){
+            Pen p{Color(ink),1.8f};p.SetStartCap(LineCapRound);p.SetEndCap(LineCapRound);p.SetLineJoin(LineJoinRound);
+            GraphicsPath loop;roundPath(loop,cx-8,cy-6,16,12,3);c.g.DrawPath(&p,&loop);
+            PointF top[]={{cx+7,cy-8},{cx+7,cy-4},{cx+10,cy-6}};
+            PointF bottom[]={{cx-7,cy+8},{cx-7,cy+4},{cx-10,cy+6}};
+            fill(ink,top,3);fill(ink,bottom,3);
+            if(one)c.text(L"1",cx-3.5f,cy-6.5f,9,13,7.5f,ink,true,true);
+        };
+        auto hitAround=[&](int id,float cx,float half){if(v.hot==id)c.box(cx-half,cy-half,half*2,half*2,14,0xff2a2a2d);hit(id,cx-half,cy-half,half*2,half*2);};
+        const Ink on=0xfff0ede7,off=0xff7f7d84;
+        hitAround(PlayerShuffle,112,16);shuffleIcon(112,player.flags.valid&&player.flags.shuffle?on:off);
+        hitAround(PlayerPrevious,154,16);previousIcon(154,on);
+        if(v.hot==PlayerPlay)c.box(181,106,38,38,19,0xfff7f5f0);
+        c.box(181,107,38,38,19,v.hot==PlayerPlay?0xfff7f5f0:white);
+        if(player.track.playing)pauseIcon(200,black);else playIcon(200,black);
+        hit(PlayerPlay,181,107,38,38);
+        hitAround(PlayerNext,246,16);nextIcon(246,on);
+        hitAround(PlayerLoop,288,16);repeatIcon(288,player.flags.valid&&player.flags.loop!=0?on:off,player.flags.valid&&player.flags.loop==2);
 
-        // One sign-in row per origin that needs it. Both libraries are read
-        // independently, so YouTube and YouTube Music each get their own row.
+        // YouTube volume. This is the page's own player volume, not the Windows
+        // endpoint and not the per-app mixer. The number is the page's readback.
+        if(v.hot==PlayerVolume)c.box(music::ui::VolumeHitX,music::ui::VolumeHitY,music::ui::VolumeHitW,music::ui::VolumeHitH,12,0x18ffffff);
+        {
+            Pen p{Color(0xffd8d4ce),1.7f};p.SetStartCap(LineCapRound);p.SetEndCap(LineCapRound);
+            SolidBrush b{Color(0xffd8d4ce)};
+            PointF speaker[]={{24,176},{29,176},{35,171},{35,189},{29,184},{24,184}};
+            c.g.FillPolygon(&b,speaker,6);
+            c.g.DrawArc(&p,33,174,10,12,-55,110);
+            if(player.flags.volume>50)c.g.DrawArc(&p,37,171,14,18,-50,100);
+        }
+        const int volume=playerVolumePreview>=0?playerVolumePreview:player.flags.volume;
+        const bool volumeOn=volume>=0;
+        const float volumeFraction=volumeOn?float(volume)/100.f:0.f;
+        c.box(music::ui::VolumeX,music::ui::VolumeY,music::ui::VolumeW,4,2,0x45ffffff);
+        if(volumeFraction>0)c.box(music::ui::VolumeX,music::ui::VolumeY,music::ui::VolumeW*volumeFraction,4,2,0xfff0ede7);
+        if(volumeOn)c.box(music::ui::VolumeX+music::ui::VolumeW*volumeFraction-4,music::ui::VolumeY-4,8,12,4,white);
+        c.text(volumeOn?percent(volume):L"—",336,171,48,20,9.5f,volumeOn?0xffd8d4ce:0xff6e6e73,false,true);
+        hit(PlayerVolume,music::ui::VolumeHitX,music::ui::VolumeHitY,music::ui::VolumeHitW,music::ui::VolumeHitH);
+
+        // One sign-in row per origin that needs it. They take the top of the
+        // roller's space, so a signed-out page never pushes the last row off the
+        // card.
         int attention=0;
         auto attentionRow=[&](const wchar_t* origin){
             const auto* read=player.library.read(origin);
@@ -490,46 +592,54 @@ void drawCard(Canvas& c){
                                        :(std::wstring(origin)==L"video"?L"YouTube library could not be read":L"YouTube Music library could not be read");
             const int action=signIn?(std::wstring(origin)==L"video"?PlayerSignInVideo:PlayerSignInMusic):PlayerRetry;
             const wchar_t* tag=signIn?L"Sign in":L"Retry";
-            float y=music::ui::ListTop+attention*music::ui::SignInRowHeight;
-            if(v.hot==action)c.box(16,y,368,26,11,0xff232326);
-            c.text(label,30,y+4,270,18,10.5f,0xffe0a33a,true);
-            c.text(tag,330,y+5,46,18,10,0xffcba8ff,false,true);
-            hit(action,16,y,368,26);
+            float y=music::ui::RollerTop+attention*(music::ui::SignInRowHeight+2);
+            if(v.hot==action)c.box(16,y,368,music::ui::SignInRowHeight,11,0xff232326);
+            c.text(label,30,y+3,270,18,10.5f,0xffe0a33a,true);
+            c.text(tag,330,y+4,46,16,9.5f,0xffcba8ff,false,true);
+            hit(action,16,y,368,music::ui::SignInRowHeight);
             ++attention;
         };
         attentionRow(L"music");
         attentionRow(L"video");
 
         const int total=int(player.library.lists.size());
-        const float listTop=music::ui::ListTop+attention*music::ui::SignInRowHeight;
+        const float listTop=music::ui::RollerTop+attention*(music::ui::SignInRowHeight+2)+4.f;
         if(total==0){
-            c.text(player.library.busy?L"Reading both libraries…":player.library.signedOut?L"Brave is signed out":L"No playlists yet",30,listTop+38,340,22,12,white,true,true);
-            c.text(player.library.signedOut?L"Sign in to Brave in the pane, then press Sync.":L"Press Sync to read YouTube and YouTube Music.",30,listTop+62,340,30,10,muted,false,true);
-            c.box(140,listTop+94,120,28,14,v.hot==PlayerSync?white:tile);
-            c.text(player.syncing?L"Syncing…":L"Sync libraries",142,listTop+94,116,28,10.5f,v.hot==PlayerSync?black:white,false,true);
-            hit(PlayerSync,140,listTop+94,120,28);
+            c.text(player.library.busy?L"Reading both libraries…":player.library.signedOut?L"Brave is signed out":L"No playlists yet",
+                   30,listTop+34,340,22,12.5f,white,true,true);
+            c.text(player.library.signedOut?L"Sign in to Brave in the pane, then press Sync.":L"Press Sync to read YouTube and YouTube Music.",
+                   30,listTop+58,340,28,10,0xffb9b5af,false,true);
+            const bool brave=music::runtime::install().found();
+            const float actionY=attention?348.f:(brave?286.f:300.f);
+            if(brave)button(PlayerSync,player.syncing?L"Syncing…":L"Sync libraries",140,actionY,120,28);
+            else button(PlayerGetBrave,L"Get Brave",140,actionY,120,26);
         }else{
-            int scroll=std::clamp(player.scroll,0,std::max(0,total-music::ui::VisibleRows));
-            for(int row=0;row<music::ui::VisibleRows && scroll+row<total;++row){
-                int index=scroll+row;float y=listTop+row*music::ui::RowHeight;const auto& playlist=player.library.lists[index];
-                if(v.hot==PlayerRowFirst+index)c.box(16,y,368,30,12,0xff232326);
-                c.text(playlist.title,30,y+5,266,20,11.5f,white);
+            const int selected=std::clamp(player.selected,0,total-1);
+            const bool shortRoller=attention>0;
+            const int count=shortRoller?3:5;
+            const float tops5[]={0.f,26.f,58.f,98.f,130.f};
+            const float tops3[]={0.f,32.f,72.f};
+            for(int offset=-count/2;offset<=count/2;++offset){
+                const int index=selected+offset;
+                if(index<0||index>=total)continue;
+                const int distance=std::abs(offset);
+                const float h=distance==0?38.f:(distance==1?30.f:24.f);
+                const float w=distance==0?368.f:(distance==1?332.f:300.f);
+                const float x=(music::ui::PageWidth-w)*.5f;
+                const float top=listTop+(shortRoller?tops3[offset+1]:tops5[offset+2]);
+                const auto& playlist=player.library.lists[index];
+                if(v.hot==PlayerRowFirst+index)c.box(x,top,w,h,13,0xff232326);
+                else if(distance==0)c.box(x,top,w,h,14,0xff202024);
+                const Ink ink=distance==0?white:(distance==1?0xffc8c4be:0xff918e96);
+                const float size=distance==0?12.5f:(distance==1?11.f:10.f);
+                const float titleW=w-126.f;
+                c.text(playlist.title,x+18,top+(h-19)*.5f,titleW,19,size,ink,distance==0);
                 std::wstring tag=playlist.both?L"Both":playlist.origin==L"video"?L"YouTube":L"YouTube Music";
-                c.text(tag,300,y+8,80,16,9,0xff8b8b90,false,true);
-                hit(PlayerRowFirst+index,16,y,368,30);
+                c.text(tag,x+w-102,top+(h-16)*.5f,88,16,distance==0?9.f:8.f,
+                       distance==0?0xffa8a4ad:0xff77747c,false,true);
+                hit(PlayerRowFirst+index,x,top,w,h);
             }
         }
-
-        const auto& filters=music::runtime::filters();
-        std::wstring filterLine=filters.ok?L"Filters "+filters.version+(filters.newestDate.empty()?L"":L" · "+filters.newestDate):L"Filter lists not installed yet";
-        c.text(filterLine,20,400,280,14,9,muted);
-        if(!music::runtime::install().found()){
-            c.text(L"Get Brave",340,400,60,14,9.5f,0xffcba8ff,false,true);
-            hit(PlayerGetBrave,336,396,64,20);
-        }
-        std::wstring footer=!player.notice.empty()?player.notice:player.library.status;
-        if(footer.empty())footer=player.paneAlive&&!player.paneVisible?L"Pane hidden · playback continues":L"Sign in to Brave once; the pane keeps that session.";
-        c.text(footer,20,417,368,13,9.5f,player.notice.empty()?muted:0xffcba8ff);
         break;}
     case Page::Settings:{
         c.text(L"Island settings",24,23,328,27,16,white,true);

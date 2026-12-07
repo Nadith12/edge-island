@@ -327,6 +327,17 @@ BraveInstall detectBrave() {
 std::wstring braveDownloadUrl() { return L"https://brave.com/download/"; }
 
 std::wstring appDataDir() {
+    // Tests and measurement runs can point the engine at a temporary state
+    // directory without touching the installed music.ini or Brave profile.
+    wchar_t overridePath[32768]{};
+    DWORD overrideLength = GetEnvironmentVariableW(L"EDGEISLAND_MUSIC_APPDATA", overridePath,
+                                                    ARRAYSIZE(overridePath));
+    if (overrideLength > 0 && overrideLength < ARRAYSIZE(overridePath)) {
+        std::wstring result(overridePath, overrideLength);
+        std::error_code ec;
+        std::filesystem::create_directories(result, ec);
+        return result;
+    }
     PWSTR base = nullptr;
     std::wstring result;
     if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &base)) && base) {
@@ -356,6 +367,8 @@ Settings loadSettings() {
     value.gpuAccel = GetPrivateProfileIntW(L"Music", L"GpuAccel", 0, ini.c_str()) != 0;
     value.shuffle = GetPrivateProfileIntW(L"Music", L"Shuffle", 0, ini.c_str()) != 0;
     value.loop = GetPrivateProfileIntW(L"Music", L"Loop", 0, ini.c_str());
+    const int savedVolume = int(GetPrivateProfileIntW(L"Music", L"Volume", -1, ini.c_str()));
+    value.volume = savedVolume >= 0 && savedVolume <= 100 ? savedVolume : -1;
     value.paneRect.left = GetPrivateProfileIntW(L"Music", L"PaneLeft", 0, ini.c_str());
     value.paneRect.top = GetPrivateProfileIntW(L"Music", L"PaneTop", 0, ini.c_str());
     value.paneRect.right = GetPrivateProfileIntW(L"Music", L"PaneRight", 0, ini.c_str());
@@ -385,6 +398,11 @@ void saveSettings(const Settings& value) {
     wchar_t loop[8]{};
     swprintf_s(loop, L"%d", value.loop);
     WritePrivateProfileStringW(L"Music", L"Loop", loop, ini.c_str());
+    if (value.volume >= 0) {
+        wchar_t volume[8]{};
+        swprintf_s(volume, L"%d", value.volume);
+        WritePrivateProfileStringW(L"Music", L"Volume", volume, ini.c_str());
+    } else WritePrivateProfileStringW(L"Music", L"Volume", nullptr, ini.c_str());
     if (value.hasPaneRect) {
         auto write = [&](const wchar_t* key, long number) {
             wchar_t text[16]{};

@@ -2,24 +2,52 @@
 
 #include "music.h"
 
-// The island's Network page is the music player. This module owns the player's
-// page state, starts the pane lazily (hidden), and exposes the actions the page
-// draws. It is deliberately UI-agnostic: the island paints the page in
+// The island's Music page (still the Network tab slot internally) owns the
+// player's page state, starts the pane lazily (hidden), and exposes the actions
+// the page draws. It is deliberately UI-agnostic: the island paints the page in
 // cards.inl, while the pane and library stay in the engine.
 namespace music::ui {
 
-// The page keeps the island's 400 px card width. The height is the measured
-// content height: header, now playing, transport, sign-in rows and four
-// playlists. See README for the per-row measurement.
+// The page keeps the island's 400 px card width. The height is measured content:
+// the blurred now-playing card, the YouTube volume row, and five roller rows.
+// The old Network page was 430 px; removing its heading, "Playlists" line and
+// the two footer micro-lines, then adding the volume row, leaves 376 px.
 constexpr float PageWidth = 400.f;
-constexpr float PageHeight = 430.f;
-constexpr float HeaderSyncX = PageWidth - 68.f;
-constexpr float HeaderPaneX = PageWidth - 34.f;
-constexpr float ListTop = 206.f;
-constexpr float RowHeight = 32.f;
-constexpr float SignInRowHeight = 28.f;
+constexpr float PageHeight = 376.f;
+
+// Now-playing card.
+constexpr float CardX = 16.f;
+// The island's tab strip and its underline reach y=18. The card starts below
+// that, or it covers the tabs it belongs to.
+constexpr float CardY = 24.f;
+constexpr float CardW = 368.f;
+constexpr float CardH = 140.f;
+constexpr float ArtX = 30.f;
+constexpr float ArtY = 36.f;
+constexpr float ArtSize = 64.f;
+constexpr float TextX = 108.f;
+constexpr float SyncX = 320.f;
+constexpr float PaneX = 350.f;
+constexpr float HeaderY = 30.f;
+constexpr float HeaderSize = 26.f;
+constexpr float ProgressX = 108.f;
+constexpr float ProgressY = 148.f;
+constexpr float ProgressW = 248.f;
 constexpr float TransportY = 126.f;
-constexpr int VisibleRows = 4;
+
+// YouTube volume row (page-local x).
+constexpr float VolumeX = 52.f;
+constexpr float VolumeW = 278.f;
+constexpr float VolumeY = 180.f;
+constexpr float VolumeHitX = 20.f;
+constexpr float VolumeHitY = 166.f;
+constexpr float VolumeHitW = 364.f;
+constexpr float VolumeHitH = 28.f;
+
+// Five-slot roller. The centred row is largest; each step away shrinks.
+constexpr float RollerTop = 204.f;
+constexpr float SignInRowHeight = 24.f;
+constexpr int RollerRows = 5;
 constexpr UINT ChangedMessage = WM_APP + 50;
 
 struct State {
@@ -31,7 +59,9 @@ struct State {
     bool starting{};
     bool syncing{};
     std::wstring notice;
-    int scroll{};
+    // The playlist the roller is centred on. Clicking a side row changes this;
+    // clicking the centred row starts that playlist.
+    int selected{};
 };
 
 // Called once after the island window exists. Loads music.ini and the cached
@@ -41,14 +71,17 @@ void initialize(HWND island);
 // this process; playback is not stopped by closing the island.
 void shutdown();
 
-// Called when the Network page is selected. Starts the pane hidden if this is
-// the first visit, and refreshes the page state.
+// Called when the Music page is selected. Starts the pane hidden if this is the
+// first visit, and refreshes the page state.
 void open();
 // Called from the island's one-second card timer while any island shows the
-// Network page. Reads the player only; painting uses the cached state.
+// player page. Reads the player only; painting uses the cached state.
 void tick();
 
 void scroll(int delta);
+// A title change while YouTube is already playing the next track is not an
+// end. Only a confirmed stopped track at the end of its duration is safe.
+bool trackEndBoundary(const Track& current, const Track& previous);
 void syncNow();
 void playIndex(int index);
 void transport(Transport command);
@@ -57,6 +90,8 @@ void cycleLoop();
 void togglePane();
 void signIn(const std::wstring& origin);   // L"music" or L"video"
 void openBrave();
+// Sets YouTube's player volume and persists the page's readback.
+void setVolume(int percent);
 
 // A snapshot, copied under the page's state lock. The island paints from this
 // copy; the pane poller never touches the Canvas or the UI thread.
@@ -69,12 +104,15 @@ void testReset();
 void testSetState(const State& value);
 int testOpenCount();
 int testPlayIndex();
+int testSelectedIndex();
 int testTransportAction();
 int testShuffleCount();
 int testLoopCount();
 int testSyncCount();
 int testPaneCount();
 int testSignInCount();
+int testVolumeCount();
+int testVolumeValue();
 #endif
 
 } // namespace music::ui

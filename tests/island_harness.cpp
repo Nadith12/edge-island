@@ -8,6 +8,7 @@
 
 #include <cstdio>
 #include <cwctype>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <vector>
@@ -929,7 +930,8 @@ int main() {
         for (auto& hit : island.hits) if (hit.action == Music) coverHit = true;
         check(coverHit, "the island's Music-page cover is a hit-testable Music entry point");
         page = Page::Network;
-        check(fullHeight() == music::ui::PageHeight, "the Network page grows to the player's measured height");
+        check(fullHeight() == music::ui::PageHeight, "the Music page grows to the player's measured height");
+        check(music::ui::PageHeight == 376.f, "the player page is the measured 376 px, down from 430");
 
         music::ui::testReset();
         page = Page::Music;
@@ -975,6 +977,7 @@ int main() {
         player.flags.loop = 2;
         player.paneAlive = true;
         player.paneVisible = false;
+        player.selected = 2;
         player.library.everSynced = true;
         player.library.lists = {{L"One", L"1", L"music", false}, {L"Two", L"2", L"video", false},
                                 {L"Both", L"3", L"music", true}, {L"Four", L"4", L"video", false},
@@ -1005,24 +1008,66 @@ int main() {
         check(playerHit(PlayerShuffle) && playerHit(PlayerLoop),
               "shuffle and repeat are hit-testable on the Network page");
         check(playerHit(PlayerSync) && playerHit(PlayerPane),
-              "Sync and the pane button are hit-testable on the Network page");
+              "Sync and the pane button are hit-testable on the Music page");
+        check(playerHit(PlayerVolume), "the YouTube volume control is hit-testable on the Music page");
         check(playerHit(PlayerSignInMusic) && playerHit(PlayerSignInVideo),
-              "each origin's sign-in row is hit-testable on the Network page");
-        check(playerHit(PlayerRowFirst) && playerHit(PlayerRowFirst + 1),
-              "the playlist rows are hit-testable on the Network page");
-        check(!playerHit(PlayerRowFirst + 4), "only the four visible playlist rows take clicks");
+              "each origin's sign-in row is hit-testable on the Music page");
+        check(playerHit(PlayerRowFirst + 1) && playerHit(PlayerRowFirst + 3),
+              "a signed-out page keeps three roller rows around its sign-in rows");
+        check(!playerHit(PlayerRowFirst + 4), "the roller does not paint through the sign-in rows");
         check(PlayerPrevious > NoticeBannerOpen && int(PlayerGetBrave) < int(ToastAllowFirst),
               "the player's fixed controls keep clear of the notice and toast menu ids");
         check(int(PlayerRowFirst) > int(ToastAllowFirst),
               "the playlist row ids do not collide with the toast app menu ids");
         const float cardLeft = (island.width - music::ui::PageWidth) / 2.f;
         const float cardRight = cardLeft + music::ui::PageWidth;
-        bool inside = true;
-        for (auto& hit : island.hits)
+        bool inside = true, belowTabs = true;
+        for (auto& hit : island.hits) {
             if (hit.rect.X < cardLeft || hit.rect.Y < 0 || hit.rect.X + hit.rect.Width > cardRight ||
                 hit.rect.Y + hit.rect.Height > music::ui::PageHeight) inside = false;
+            if (hit.rect.Y < 20) belowTabs = false;
+        }
         check(inside, "every player control fits the island's 400 px card");
+        check(belowTabs, "no player control starts in the island's tab strip");
 
+        // With no sign-in prompts the roller has its full five slots. Repaint
+        // without attention rows and prove the outer rows still fit.
+        {
+            auto five = player;
+            five.library.reads.clear();
+            music::ui::testSetState(five);
+            island.hits.clear();
+            Bitmap surface(416, int(music::ui::PageHeight), PixelFormat32bppPARGB);
+            Graphics graphics(&surface);
+            Canvas canvas{graphics};
+            drawCard(canvas);
+            bool outer = false, overflow = false, below = true;
+            for (auto& hit : island.hits) {
+                if (hit.action == PlayerRowFirst + 4) outer = true;
+                if (hit.rect.X < cardLeft || hit.rect.X + hit.rect.Width > cardRight ||
+                    hit.rect.Y + hit.rect.Height > music::ui::PageHeight) overflow = true;
+                if (hit.rect.Y < 20) below = false;
+            }
+            check(outer && !playerHit(PlayerRowFirst + 5), "the full roller exposes exactly five playlist rows");
+            check(!overflow, "the five rows and every control stay inside the 376 px page");
+            check(below, "the five-row page also stays below the tab strip");
+
+            music::Track previous;
+            previous.has = true; previous.playing = true; previous.duration = 200; previous.position = 199;
+            music::Track current;
+            current.has = true; current.playing = true; current.title = L"Next track";
+            check(!music::ui::trackEndBoundary(current, previous),
+                  "auto-advance to a playing next track is not a reload boundary");
+            current.playing = false;
+            check(music::ui::trackEndBoundary(current, previous),
+                  "a stopped track at the end is a safe reload boundary");
+            current.playing = true; previous.position = 40;
+            check(!music::ui::trackEndBoundary(current, previous),
+                  "a playing track long before its end is not a reload boundary");
+            music::ui::testSetState(player);
+        }
+
+        player.selected = 0;
         music::ui::testReset();
         music::ui::testSetState(player);
         cardAction(PlayerPrevious);
@@ -1043,7 +1088,13 @@ int main() {
         cardAction(PlayerSignInVideo);
         check(music::ui::testSignInCount() == 2, "the page's per-origin sign-in rows open their own origin");
         cardAction(PlayerRowFirst + 2);
-        check(music::ui::testPlayIndex() == 2, "clicking a playlist row plays that list");
+        check(music::ui::testSelectedIndex() == 2 && music::ui::testPlayIndex() == -1,
+              "clicking a side row centres and selects it without playing");
+        cardAction(PlayerRowFirst + 2);
+        check(music::ui::testPlayIndex() == 2, "clicking the centred row plays that list");
+        music::ui::setVolume(37);
+        check(music::ui::testVolumeCount() == 1 && music::ui::testVolumeValue() == 37,
+              "the volume control sets YouTube's volume, not the Windows endpoint");
 
         std::ifstream cardsSource("src/cards.inl", std::ios::binary);
         std::string cardsText;
@@ -1064,8 +1115,35 @@ int main() {
             check(body.find("L\"Both\"") != std::string::npos, "the playlist list paints its Both tag");
             check(body.find("L\"YouTube Music\"") != std::string::npos, "the playlist list paints its YouTube Music tag");
             check(body.find("YouTube is not signed in here") != std::string::npos, "the YouTube sign-in row is in the page body");
-            check(body.find("L\"Network\"") != std::string::npos, "the page keeps its Network label");
+            check(body.find("L\"Network\"") == std::string::npos, "the page heading no longer says Network");
+            check(body.find("L\"Playlists\"") == std::string::npos, "the Playlists heading is gone");
+            check(body.find("L\"Filters ") == std::string::npos, "the filter micro-text is gone");
+            check(body.find("syncedAt") == std::string::npos && body.find("filters.version") == std::string::npos,
+                  "the playlist-count and filter footer are gone");
+            check(body.find("PlayerVolume") != std::string::npos, "the page body has the YouTube volume action");
+            check(body.find("sendMusic") == std::string::npos && body.find("Command::Volume") == std::string::npos,
+                  "the page volume never routes through the Windows volume command");
         }
+    }
+
+    // The product's own Volume key round-trips through a temporary app-data
+    // directory, so this exercises loadSettings/saveSettings, not a test guess.
+    {
+        wchar_t temp[MAX_PATH]{};
+        GetTempPathW(MAX_PATH, temp);
+        const std::wstring dir = std::wstring(temp) + L"edge-island-music-state-" +
+                                 std::to_wstring(GetCurrentProcessId());
+        SetEnvironmentVariableW(L"EDGEISLAND_MUSIC_APPDATA", dir.c_str());
+        music::Settings saved;
+        saved.volume = 37;
+        music::saveSettings(saved);
+        check(music::loadSettings().volume == 37, "the YouTube volume round-trips through music.ini");
+        saved.volume = -1;
+        music::saveSettings(saved);
+        check(music::loadSettings().volume == -1, "an unset YouTube volume stays unset on disk");
+        SetEnvironmentVariableW(L"EDGEISLAND_MUSIC_APPDATA", nullptr);
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
     }
 
     ini.clear();
@@ -1074,6 +1152,8 @@ int main() {
     extraIslands.clear();
     text::shutdown();
     GdiplusShutdown(gdiToken);
+    if (expectedExtras == 0)
+        std::printf("note: 31 secondary-display checks skipped (no second display)\n");
     std::printf("item6 harness: %d checks passed, %d failed\n", passed, failed);
     return failed ? 1 : 0;
 }

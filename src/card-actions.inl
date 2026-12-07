@@ -18,7 +18,8 @@ void cityKey(wchar_t key){
     else if(key==VK_RETURN){if(!draftCity.empty()){city=draftCity;saveCardValue(L"Widgets",L"City",city);weatherRefresh();}typingCity=false;}
     else if(key==VK_BACK){if(!draftCity.empty())draftCity.pop_back();}
     else if(key>=32 && draftCity.size()<80)draftCity+=key;
-    if(!typingCity)SetWindowLongPtrW(activeIsland->hwnd,GWL_EXSTYLE,GetWindowLongPtrW(activeIsland->hwnd,GWL_EXSTYLE)|WS_EX_NOACTIVATE);
+    if(!typingCity && activeIsland && activeIsland->pageIndex!=int(Page::Network))
+        SetWindowLongPtrW(activeIsland->hwnd,GWL_EXSTYLE,GetWindowLongPtrW(activeIsland->hwnd,GWL_EXSTYLE)|WS_EX_NOACTIVATE);
     renderIslands();
 }
 void chooseCaptureFolder(bool screenshots,HWND owner){

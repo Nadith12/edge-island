@@ -79,6 +79,10 @@ struct Settings {
     // loads, so a restart comes back the way it was left.
     bool shuffle{false};
     int loop{};
+    // The page's own media-element volume, 0-100. -1 means this profile has no
+    // saved value yet, so launch leaves YouTube's own default alone. This is
+    // YouTube's volume, never the Windows endpoint or the per-app mixer.
+    int volume{-1};
 };
 Settings loadSettings();
 void saveSettings(const Settings& value);
@@ -309,12 +313,26 @@ struct PlayerFlags {
     bool valid{};    // false when there is no player (or no answer)
     bool shuffle{};
     int loop{};      // 0 off, 1 repeat all, 2 repeat one
+    int volume{-1};  // YouTube's own player volume, -1 until the page answers
 };
 PlayerFlags playerFlags();
 // Both drive the site's own controls and then read the result back out of the
 // page, so the panel never shows a state the player is not in.
 bool toggleShuffle(std::wstring& note);
 bool cycleLoop(std::wstring& note);
+// Sets YouTube's own player volume and reads it back. If the page's player API
+// refuses the change, it drives the site's volume slider and reports that path.
+bool setPlayerVolume(int percent, int& actual, std::wstring& note);
+// Reinstalls the new-document script after the saved volume changes, so a
+// reload cannot start the next document at YouTube's default volume.
+void rearmDocumentScript();
+// Asks Chromium to release caches under simulated memory pressure. A nudge,
+// not a reload; used after a playlist switch.
+void trimMemory();
+// Quietly reloads the current player document. Refuses while the pane is
+// visible. The URL (and therefore the signed-in session and list queue) stays
+// the same; the caller chooses the safe boundary.
+bool reloadPlayer(std::wstring& error);
 // One queue, one navigation at a time: a second click replaces the pending one
 // instead of starting another page load, so clicking through playlists cannot
 // accumulate renderers, windows or history entries.

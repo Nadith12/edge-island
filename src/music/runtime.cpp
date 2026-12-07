@@ -54,9 +54,9 @@ std::wstring documentScriptSource() {
               L"}catch(e){}";
     // Lives on the window, not in the closure: a saved change made while this
     // document is up updates the running interval instead of contradicting it.
-    wchar_t prefs[128]{};
-    swprintf_s(prefs, L"window.__eimPrefs={shuffle:%d,loop:%d};", currentSettings.shuffle ? 1 : 0,
-               currentSettings.loop);
+    wchar_t prefs[192]{};
+    swprintf_s(prefs, L"window.__eimPrefs={shuffle:%d,loop:%d};window.__eimVolume=%d;",
+               currentSettings.shuffle ? 1 : 0, currentSettings.loop, currentSettings.volume);
     source += prefs;
     // Applied once, by counted presses, never re-checked: the page reports these
     // values a moment after a press, so a correcting loop would press a second
@@ -84,8 +84,22 @@ std::wstring documentScriptSource() {
               L"var timer=setInterval(function(){try{attempts++;"
               L"var p=document.querySelector('#movie_player');"
               L"var state=(p&&p.getPlayerState)?p.getPlayerState():99;"
+              L"var vol=typeof window.__eimVolume==='number'?window.__eimVolume:-1;"
+              L"if(vol>=0&&p&&p.setVolume&&!window.__eimVolumeApplied){try{p.setVolume(vol);"
+              L"if(typeof p.getVolume!=='function'||Math.abs(p.getVolume()-vol)<1)window.__eimVolumeApplied=1;}catch(e){}}"
+              L"if(vol>=0&&!window.__eimVolumeApplied&&!window.__eimVolumeFallback&&attempts>=8){"
+              L"try{var slider=document.querySelector('ytmusic-player-bar #volume-slider,ytmusic-player-bar .volume-slider,#volume-slider');"
+              L"if(slider){slider.value=vol;slider.dispatchEvent(new Event('input',{bubbles:true}));"
+              L"slider.dispatchEvent(new Event('change',{bubbles:true}));window.__eimVolumeFallback=1;}}catch(e){}}"
+              // Do not begin playback at YouTube's default volume while a saved
+              // page volume is still being applied. After a bounded wait, leave
+              // it paused rather than unmute the wrong level.
+              L"var volumeReady=vol<0||window.__eimVolumeApplied||window.__eimVolumeFallback;"
               L"var v=document.querySelector('video');"
               L"if(state===1||(v&&v.currentTime>0.5)){started=true;}"
+              L"if(!volumeReady){if(p&&p.pauseVideo){try{p.pauseVideo();}catch(e){}}"
+              L"if(v&&!v.paused){try{v.pause();}catch(e){}}started=false;"
+              L"if(attempts>28)clearInterval(timer);return;}"
               L"if(started||attempts>28){clearInterval(timer);return;}"
               // Playlist starts belong to the trusted switch driver. This script
               // only resumes a watch page that opened paused.
@@ -466,8 +480,9 @@ const wchar_t* flagsScript =
     L"l=(m==='one')?'2':((m==='all')?'1':'0');}"
     L"if(s==='?'&&p&&p.getShuffle){s=p.getShuffle()?'1':'0';}"
     L"if(l==='?'&&p&&p.getLoopVideo){l=p.getLoopVideo()?'2':'0';}"
+    L"var vol=(p&&p.getVolume)?Math.round(p.getVolume()):-1;"
     L"var known=(bar&&typeof bar.shuffleOn!=='undefined')||(p&&(p.getShuffle||p.setLoopVideo));"
-    L"return s+'|'+l+'|'+(known?'1':'0');})()";
+    L"return s+'|'+l+'|'+(known?'1':'0')+'|'+vol;})()";
 
 // Clicking the yt-icon-button itself is what the site listens to; its inner
 // button does nothing for shuffle.
@@ -553,10 +568,11 @@ PlayerFlags readFlags(bool blocking) {
     std::wstring text, error;
     if (!currentSession.evaluate(flagsScript, &text, error, 2500)) return flags;
     auto fields = splitOn(text, L'|');
-    if (fields.size() < 3 || fields[2] != L"1") return flags;
+    if (fields.size() < 4 || fields[2] != L"1") return flags;
     flags.valid = true;
     flags.shuffle = fields[0] == L"1";
     flags.loop = _wtoi(fields[1].c_str());
+    flags.volume = _wtoi(fields[3].c_str());
     return flags;
 }
 
@@ -631,6 +647,95 @@ bool toggleShuffle(std::wstring& note) {
     } else {
         note = L"Shuffle sent; the player did not report back.";
     }
+    return true;
+}
+
+bool setPlayerVolume(int percent, int& actual, std::wstring& note) {
+    percent = std::clamp(percent, 0, 100);
+    std::lock_guard<std::recursive_mutex> operation(operationGate);
+    std::lock_guard<std::mutex> lock(cdpGate());
+    if (!currentSession.isOpen()) {
+        note = L"The pane is not running.";
+        return false;
+    }
+    const std::wstring script =
+        L"(function(){var want=" + std::to_wstring(percent) + L";"
+        L"var p=document.querySelector('#movie_player');var path='none',got=-1;"
+        L"if(p&&p.setVolume&&p.getVolume){try{p.setVolume(want);got=Math.round(p.getVolume());"
+        L"if(Math.abs(got-want)<=2)path='api';}catch(e){}}"
+        L"if(path==='none'){var s=document.querySelector('ytmusic-player-bar #volume-slider,"
+        L"ytmusic-player-bar tp-yt-paper-slider#volume-slider,#volume-slider,tp-yt-paper-slider#volume-slider');"
+        L"if(s){try{s.value=want;"
+        L"['value-change','change','input'].forEach(function(n){s.dispatchEvent(new CustomEvent(n,{bubbles:true,detail:{value:want}}));});"
+        L"path='slider';got=(p&&p.getVolume)?Math.round(p.getVolume()):Math.round(Number(s.value));}catch(e){}}}"
+        L"return path+'|'+got;})()";
+    std::wstring result, error;
+    if (!currentSession.evaluate(script, &result, error, 4000)) {
+        note = L"The page did not answer the volume change.";
+        return false;
+    }
+    const auto fields = splitOn(result, L'|');
+    if (fields.size() < 2 || fields[0] == L"none") {
+        note = L"This page has no volume control.";
+        return false;
+    }
+    const int path = fields[0] == L"slider" ? 1 : 0;
+    actual = _wtoi(fields[1].c_str());
+    // The site can apply a slider change on its own tick. Read the player again
+    // after a short settle so the number shown is the page's, not our request.
+    if (std::abs(actual - percent) > 2) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        std::wstring read;
+        if (currentSession.evaluate(
+                L"(function(){var p=document.querySelector('#movie_player');"
+                L"if(p&&p.getVolume)return Math.round(p.getVolume());"
+                L"var s=document.querySelector('#volume-slider');return s?Math.round(Number(s.value)):-1;})()",
+                &read, error, 2500))
+            actual = _wtoi(read.c_str());
+    }
+    wchar_t step[96]{};
+    swprintf_s(step, L"volume.set path=%ls want=%d read=%d",
+               path ? L"slider" : L"api", percent, actual);
+    trace(step);
+    if (actual < 0 || std::abs(actual - percent) > 2) {
+        note = path ? L"YouTube Music's volume slider did not move." : L"YouTube refused the player volume change.";
+        return false;
+    }
+    note = path ? L"YouTube Music volume slider" : L"YouTube player volume";
+    return true;
+}
+
+void rearmDocumentScript() {
+    std::lock_guard<std::recursive_mutex> operation(operationGate);
+    armDocumentScript(true);
+}
+
+void trimMemory() {
+    std::lock_guard<std::recursive_mutex> operation(operationGate);
+    std::lock_guard<std::mutex> lock(cdpGate());
+    if (!currentSession.isOpen()) return;
+    std::wstring error;
+    if (currentSession.call(L"Memory.simulatePressureNotification", L"{\"level\":\"critical\"}",
+                            nullptr, error, 3000))
+        trace(L"memory.pressure");
+}
+
+bool reloadPlayer(std::wstring& error) {
+    std::lock_guard<std::recursive_mutex> operation(operationGate);
+    if (currentPane.alive() && currentPane.visible()) {
+        error = L"The player is visible.";
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(cdpGate());
+    if (!currentSession.isOpen()) {
+        error = L"The pane is not connected.";
+        return false;
+    }
+    // Page.reload is the quiet path: same document URL, same profile, no new
+    // history entry and no beforeunload prompt (the document script removes it).
+    if (!currentSession.call(L"Page.reload", L"{\"ignoreCache\":false}", nullptr, error, 5000))
+        return false;
+    trace(L"memory.reload");
     return true;
 }
 
@@ -915,6 +1020,9 @@ void performOpen(const Request& request, int version) {
     if (superseded(version)) return;
     trace(L"switch.hide");
     currentPane.hide();
+    // The page has just swapped documents; nudge Chromium to release caches from
+    // the old one while the pane is behind the island.
+    trimMemory();
     trace(L"switch.end");
 }
 
