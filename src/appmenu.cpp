@@ -313,7 +313,7 @@ bool activate(HWND w) {
     return GetForegroundWindow() == w;
 }
 
-void invoke(int index) {
+void invoke(int index,bool closeWindow=false) {
     if (index < 0 || size_t(index) >= rows.size()) return;
     Row row = rows[size_t(index)];
     std::vector<HWND> targets = windows;
@@ -323,7 +323,9 @@ void invoke(int index) {
         launch(row);
         break;
     case Row::Kind::Window:
-        activate(row.window);
+        if (closeWindow) {
+            if (IsWindow(row.window)) PostMessageW(row.window, WM_CLOSE, 0, 0);
+        } else activate(row.window);
         break;
     case Row::Kind::CloseAll:
         // WM_CLOSE is the graceful route: the app keeps the right to show its
@@ -381,8 +383,13 @@ LRESULT CALLBACK procedure(HWND w, UINT message, WPARAM wp, LPARAM lp) {
     }
     case WM_LBUTTONUP: {
         int found = rowAt(x, y);
-        if (found >= 0) invoke(found);
-        else close();
+        if (found >= 0) {
+            // The × on a window row is a real target; the rest of the row switches
+            // to that window.
+            bool onClose = size_t(found) < rows.size() && rows[size_t(found)].kind == Row::Kind::Window &&
+                           x >= width - PadX - 28.f;
+            invoke(found, onClose);
+        } else close();
         return 0;
     }
     case WM_RBUTTONUP: close(); return 0;
