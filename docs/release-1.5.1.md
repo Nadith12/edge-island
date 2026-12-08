@@ -64,10 +64,11 @@ Playback was running into two separate silences:
 
 - **YouTube Music's own page volume.** The live profile had the site's player
   volume at 4%, so a queue played silently. A saved volume is now applied
-  exactly as saved, including a deliberate 0. If no value was ever saved and
-  the page's remembered volume is effectively inaudible (5% or less, or muted),
-  the page adopts 70% and saves it. Applying a positive volume also unmutes the
-  site player, and the page's mute is now read alongside its volume.
+exactly as saved, including a deliberate 0. If no value was ever saved, the
+page adopts its own remembered volume, or 70% when that is 5% or less, and
+saves it; a muted page is unmuted at that volume instead of being left silent.
+Applying a positive volume also unmutes the site player, and the page's mute is
+now read alongside its volume.
 - **The pane's Windows audio session.** The session was muted at 0 even though
   Brave was launched without `--mute-audio`, because the unmute ran on a worker
   thread that had never initialized COM, so creating the audio endpoint failed.
