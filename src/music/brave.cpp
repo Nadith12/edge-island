@@ -5,6 +5,7 @@
 
 #include <audiopolicy.h>
 #include <mmdeviceapi.h>
+#include <objbase.h>
 #include <psapi.h>
 #include <shellapi.h>
 #include <shlobj.h>
@@ -1381,6 +1382,19 @@ bool Pane::setMuted(bool mute) {
 
 bool muteProcessAudio(const std::vector<DWORD>& pids, bool mute) {
     if (pids.empty()) return false;
+    // COM is per-thread. This runs on the pane start thread and on the page
+    // poller, neither of which is the island's UI thread, and a thread that
+    // never initialized COM makes CoCreateInstance fail with
+    // CO_E_NOTINITIALIZED. That silently skipped the one unmute a listener
+    // needs: Brave kept whatever mute or zero level Windows remembered while
+    // the page reported a normal volume and played. Initialize here, and leave
+    // an apartment the caller already chose alone.
+    const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    const bool ownCom = SUCCEEDED(com);
+    struct ReleaseCom {
+        bool active;
+        ~ReleaseCom() { if (active) CoUninitialize(); }
+    } releaseCom{ownCom};
     using Microsoft::WRL::ComPtr;
     ComPtr<IMMDeviceEnumerator> enumerator;
     if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
@@ -1410,6 +1424,18 @@ bool muteProcessAudio(const std::vector<DWORD>& pids, bool mute) {
         ComPtr<ISimpleAudioVolume> volume;
         if (FAILED(control.As(&volume)) || !volume) continue;
         if (SUCCEEDED(volume->SetMute(mute ? TRUE : FALSE, nullptr))) touched = true;
+        if (!mute) {
+            // Windows remembers a per-app mixer level, and a session left at
+            // zero is as silent as a muted one. Clearing the remembered state
+            // once per pane therefore lifts a zero level too; any other level
+            // is left the way the person set it.
+            float level = 1.0f;
+            if (SUCCEEDED(volume->GetMasterVolume(&level)) && level < 0.02f &&
+                SUCCEEDED(volume->SetMasterVolume(1.0f, nullptr))) {
+                touched = true;
+                runtime::trace(L"audio.volume");
+            }
+        }
     }
     return touched;
 }

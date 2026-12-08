@@ -1535,6 +1535,10 @@ int main() {
         check(runtimeText.find("currentSettings.volume") != std::string::npos &&
                   runtimeText.find("setPlayerVolume(currentSettings.volume") != std::string::npos,
               "cold and warm starts restore the saved page volume");
+        check(runtimeText.find("bool settlePlayerVolume()") != std::string::npos &&
+                  runtimeText.find("SilentVolume") != std::string::npos &&
+                  pageText.find("settlePlayerVolume()") != std::string::npos,
+              "a silent remembered page volume settles to an audible one");
         check(runtimeText.find("ensurePane(request.mute, error, false)") != std::string::npos,
               "the playlist switch starts the one hidden pane when it is missing");
         check(runtimeText.find("beginMediaWarmUp") != std::string::npos &&
@@ -1546,6 +1550,8 @@ int main() {
               "the cold switch carries a concrete playback failure to the page");
         std::ifstream braveSource("src/music/brave.cpp", std::ios::binary);
         std::string braveText((std::istreambuf_iterator<char>(braveSource)), std::istreambuf_iterator<char>());
+        check(braveText.find("CoInitializeEx(nullptr, COINIT_MULTITHREADED)") != std::string::npos,
+              "audio-session changes initialize COM on their worker thread");
         check(braveText.find("PaneStripClass") != std::string::npos &&
                   braveText.find("WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE") != std::string::npos,
               "the pane's one-control strip is a separate tool window");

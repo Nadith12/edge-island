@@ -103,6 +103,7 @@ std::wstring documentScriptSource() {
               L"var state=(p&&p.getPlayerState)?p.getPlayerState():99;"
               L"var vol=typeof window.__eimVolume==='number'?window.__eimVolume:-1;"
               L"if(vol>=0&&p&&p.setVolume&&!window.__eimVolumeApplied){try{p.setVolume(vol);"
+              L"if(vol>0&&p.unMute)p.unMute();"
               L"if(typeof p.getVolume!=='function'||Math.abs(p.getVolume()-vol)<1)window.__eimVolumeApplied=1;}catch(e){}}"
               L"if(vol>=0&&!window.__eimVolumeApplied&&!window.__eimVolumeFallback&&attempts>=8){"
               L"try{var slider=document.querySelector('ytmusic-player-bar #volume-slider,ytmusic-player-bar .volume-slider,#volume-slider');"
@@ -583,8 +584,10 @@ const wchar_t* flagsScript =
     L"if(s==='?'&&p&&p.getShuffle){s=p.getShuffle()?'1':'0';}"
     L"if(l==='?'&&p&&p.getLoopVideo){l=p.getLoopVideo()?'2':'0';}"
     L"var vol=(p&&p.getVolume)?Math.round(p.getVolume()):-1;"
+    L"var v=document.querySelector('video');"
+    L"var muted=(p&&p.isMuted)?(p.isMuted()?'1':'0'):((v&&v.muted)?'1':'0');"
     L"var known=(bar&&typeof bar.shuffleOn!=='undefined')||(p&&(p.getShuffle||p.setLoopVideo));"
-    L"return s+'|'+l+'|'+(known?'1':'0')+'|'+vol;})()";
+    L"return s+'|'+l+'|'+(known?'1':'0')+'|'+vol+'|'+muted;})()";
 
 // Clicking the yt-icon-button itself is what the site listens to; its inner
 // button does nothing for shuffle.
@@ -675,6 +678,7 @@ PlayerFlags readFlags(bool blocking) {
     flags.shuffle = fields[0] == L"1";
     flags.loop = _wtoi(fields[1].c_str());
     flags.volume = _wtoi(fields[3].c_str());
+    flags.muted = fields.size() > 4 && fields[4] == L"1";
     return flags;
 }
 
@@ -763,12 +767,14 @@ bool setPlayerVolume(int percent, int& actual, std::wstring& note) {
     const std::wstring script =
         L"(function(){var want=" + std::to_wstring(percent) + L";"
         L"var p=document.querySelector('#movie_player');var path='none',got=-1;"
-        L"if(p&&p.setVolume&&p.getVolume){try{p.setVolume(want);got=Math.round(p.getVolume());"
+        L"if(p&&p.setVolume&&p.getVolume){try{p.setVolume(want);"
+        L"if(want>0&&p.unMute)p.unMute();got=Math.round(p.getVolume());"
         L"if(Math.abs(got-want)<=2)path='api';}catch(e){}}"
         L"if(path==='none'){var s=document.querySelector('ytmusic-player-bar #volume-slider,"
         L"ytmusic-player-bar tp-yt-paper-slider#volume-slider,#volume-slider,tp-yt-paper-slider#volume-slider');"
         L"if(s){try{s.value=want;"
         L"['value-change','change','input'].forEach(function(n){s.dispatchEvent(new CustomEvent(n,{bubbles:true,detail:{value:want}}));});"
+        L"if(want>0){var v=document.querySelector('video');if(v)v.muted=false;if(p&&p.unMute)p.unMute();}"
         L"path='slider';got=(p&&p.getVolume)?Math.round(p.getVolume()):Math.round(Number(s.value));}catch(e){}}}"
         L"return path+'|'+got;})()";
     std::wstring result, error;
@@ -804,6 +810,45 @@ bool setPlayerVolume(int percent, int& actual, std::wstring& note) {
         return false;
     }
     note = path ? L"YouTube Music volume slider" : L"YouTube player volume";
+    return true;
+}
+
+namespace {
+// Below this, a page is inaudible on ordinary speakers. A profile with no saved
+// Edge Island volume can still remember its own YouTube volume, and the live
+// profile came back at 4%: the queue played, the row said 4%, and nothing was
+// audible. That is a leftover, not a preference.
+constexpr int SilentVolume = 5;
+constexpr int DefaultVolume = 70;
+} // namespace
+
+bool settlePlayerVolume() {
+    std::lock_guard<std::recursive_mutex> operation(operationGate);
+    if (!currentPane.alive() || !currentSession.isOpen()) return false;
+    int target = currentSettings.volume;
+    bool adopt = false;
+    if (target < 0) {
+        const PlayerFlags flags = readFlags(true);
+        if (!flags.valid) return false;                 // the page is still loading
+        if (flags.volume > SilentVolume && !flags.muted) return true;  // audible
+        // A muted page at a normal volume is silent too. Apply that volume (or
+        // the default when it was low) through the same call, which unmutes.
+        target = flags.volume > SilentVolume ? flags.volume : DefaultVolume;
+        adopt = true;
+    }
+    int actual = -1;
+    std::wstring note;
+    if (!setPlayerVolume(target, actual, note)) return false;
+    if (adopt && actual > 0) {
+        currentSettings.volume = actual;
+        Settings saved = loadSettings();
+        saved.volume = actual;
+        saveSettings(saved);
+        // Every later document starts at the adopted value too, not just this
+        // one, so a reload cannot bring the silent volume back.
+        armDocumentScript(true);
+        trace(L"volume.adopted");
+    }
     return true;
 }
 
@@ -1160,6 +1205,10 @@ void performOpen(const Request& request, int version) {
         }
     }
     if (superseded(version)) return;
+    // The document that just loaded may have come back at YouTube's own
+    // remembered volume. Settle it before pressing play, so the first track is
+    // audible even when the page was effectively silent.
+    settlePlayerVolume();
     trace(L"switch.startlist");
     std::wstring playbackDetail;
     const bool playlistStarted = startPlaylist(request.playlist, version, &playbackDetail);
@@ -1169,6 +1218,10 @@ void performOpen(const Request& request, int version) {
                                   : playbackDetail);
     }
     if (superseded(version)) return;
+    // The player exists once a list has started. Settle the volume again here,
+    // so a document that was still loading before the press cannot play its
+    // first track silently.
+    settlePlayerVolume();
     trace(L"switch.hide");
     warmGuard.finish();
     // The page has just swapped documents; nudge Chromium to release caches from

@@ -90,6 +90,8 @@ void startPoll() {
         int polls = 0;
         DWORD panePid{};
         bool volumeRestored{};
+        int volumeTries{};
+        bool volumePlayerSeen{};
         Track lastSeen;
         ULONGLONG hiddenSince{}, pausedSince{}, lastReload{};
         while (!pollQuit) {
@@ -127,7 +129,7 @@ void startPoll() {
             // Below the reload threshold there is no boundary work to do. Skip
             // the CDP reads so an idle hidden pane costs a process query, not a
             // DevTools round trip every 1.5 seconds.
-            const bool volumeSettled = volumeRestored || runtime::settings().volume < 0;
+            const bool volumeSettled = volumeRestored;
             const bool hiddenBelowReloadThreshold = alive && !active && !signingIn.load() &&
                 volumeSettled && runtime::pane().privateBytes() < 430ull * 1024ull * 1024ull;
             if (hiddenBelowReloadThreshold) {
@@ -143,17 +145,28 @@ void startPoll() {
             if (pid != panePid) {
                 panePid = pid;
                 volumeRestored = false;
+                volumeTries = 0;
+                volumePlayerSeen = false;
                 hiddenSince = pausedSince = lastReload = 0;
                 lastSeen = Track{};
             }
-            // Restore the saved YouTube volume once per pane, after the page has
-            // answered with its own controls. A page that is still loading is
-            // retried on the next tick; the UI shows -1 (unknown) until then.
-            if (alive && !volumeRestored && flags.valid && runtime::settings().volume >= 0) {
-                int actual = -1;
-                std::wstring note;
-                if (runtime::setPlayerVolume(runtime::settings().volume, actual, note)) {
+            // Settle the page's own volume once per pane: apply the saved
+            // choice, or adopt an audible default when this profile has never
+            // had one and YouTube's remembered volume is effectively silent.
+            // A page that never answers must not keep the hidden poller busy,
+            // but a player that appears later (a slow load, or a sign-in that
+            // completed in place) gets a fresh budget instead of inheriting
+            // the earlier no-player ticks.
+            if (flags.valid && !volumePlayerSeen) {
+                volumePlayerSeen = true;
+                volumeRestored = false;
+                volumeTries = 0;
+            }
+            if (alive && !volumeRestored) {
+                const bool settled = flags.valid && runtime::settlePlayerVolume();
+                if (settled || ++volumeTries > 12) {
                     volumeRestored = true;
+                    volumeTries = 0;
                     std::lock_guard<std::mutex> lock(stateGate);
                     current.flags = runtime::playerFlags();
                 }
@@ -216,6 +229,8 @@ void startPoll() {
                     lastReload = now;
                     hiddenSince = pausedSince = 0;
                     volumeRestored = false;
+                    volumeTries = 0;
+                    volumePlayerSeen = false;
                     reloaded = true;
                 }
             }
@@ -805,9 +820,14 @@ void setVolume(int percent) {
     }
 #endif
     enqueueAction([percent]() {
+        const int previous = runtime::settings().volume;
+        // The person's choice wins over the one-time adoption: claim it before
+        // the page call, so a poll tick cannot adopt a default on top of it.
+        runtime::settings().volume = percent;
         int actual = percent;
         std::wstring note;
         if (!runtime::setPlayerVolume(percent, actual, note)) {
+            runtime::settings().volume = previous;
             setNotice(note.empty() ? L"YouTube volume could not be changed." : note);
             return;
         }

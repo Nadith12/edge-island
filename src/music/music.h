@@ -406,6 +406,7 @@ struct PlayerFlags {
     bool shuffle{};
     int loop{};      // 0 off, 1 repeat all, 2 repeat one
     int volume{-1};  // YouTube's own player volume, -1 until the page answers
+    bool muted{};    // the site player's own mute, which silences a normal volume
 };
 PlayerFlags playerFlags();
 // Both drive the site's own controls and then read the result back out of the
@@ -415,6 +416,12 @@ bool cycleLoop(std::wstring& note);
 // Sets YouTube's own player volume and reads it back. If the page's player API
 // refuses the change, it drives the site's volume slider and reports that path.
 bool setPlayerVolume(int percent, int& actual, std::wstring& note);
+// Settles the page's own volume once per document. A saved page volume is
+// applied as-is (including a deliberate 0). When this profile has no saved
+// choice and YouTube's remembered volume is effectively silent, a comfortable
+// default is adopted and saved instead, so a playing track is actually
+// audible. Returns false while the page is still loading.
+bool settlePlayerVolume();
 // Reinstalls the new-document script after the saved volume changes, so a
 // reload cannot start the next document at YouTube's default volume.
 void rearmDocumentScript();
