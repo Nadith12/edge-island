@@ -934,7 +934,8 @@ void Pane::detach() {
     // with no Edge Island strip over it. Hiding keeps audio and the process alive.
     HWND window = ensureWindow() ? hwnd_ : nullptr;
     // Async: an island exit must not wait for a browser that has stopped
-    // answering window messages.
+    // answering window messages. If one stays hung its window can remain visible
+    // until the browser exits; an exit that waits here would hang instead.
     if (window) ShowWindowAsync(window, SW_HIDE);
     hideStrip();
     // Closing these handles does not end the browser: the job has no
@@ -1353,7 +1354,9 @@ bool Pane::show(bool foreground) {
     if (foreground) {
         SetWindowPos(window, HWND_TOP, 0, 0, 0, 0,
                      SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS);
-        SetForegroundWindow(window);
+        // Taking the foreground can also wait on the window's thread. The pane
+        // is still shown without focus when the browser has stopped answering.
+        if (responding()) SetForegroundWindow(window);
     }
     // Showing the body can put it above the strip. Reassert the strip after the
     // body is shown, whether or not this show also took the foreground.

@@ -57,8 +57,8 @@ on the next explicit start instead of being reused over a dead DevTools socket.
 Opening the **Get Brave** page also moved off the island's UI thread.
 
 Verified with a real `Chrome_WidgetWin_1` window that deliberately stopped
-pumping messages: attach returned in 16 ms, show in 15 ms and hide in under a
-millisecond, with Windows reporting the window as hung.
+pumping messages: attach, show and hide each returned within 16 ms in repeated
+runs, with Windows reporting the window as hung.
 
 ### A background check opens no browser window
 
@@ -68,14 +68,15 @@ blank, unresponsive browser. A background start now parks the window off every
 monitor and hides it as soon as the window exists, before the page is read.
 Playback still primes the media pipeline when a playlist is actually started.
 
-Verified with a real Brave profile and a 5 ms window watcher: zero on-screen
-visible samples during the start, and the pane was hidden when the check
+Verified with a temporary real Brave profile and a 5 ms window watcher: zero
+on-screen visible samples during the start, on both a fresh profile and a
+reused one with saved window bounds, and the pane was hidden when the check
 returned.
 
 ### Tests
 
-The harness reports **465 checks passed, 0 failed** in a two-display session
-and **434** with one display, normally and under the fake-Windows-10 build.
+The harness reports **468 checks passed, 0 failed** in a two-display session
+and **437** with one display, normally and under the fake-Windows-10 build.
 
 ## Known limitations
 

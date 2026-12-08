@@ -1538,6 +1538,14 @@ int main() {
                   pageText.find("runtime::visibilityPending()") != std::string::npos &&
                   runtimeText.find("void servicePaneVisibility()") != std::string::npos,
               "show/hide requests are applied by the page poller, not the UI thread");
+        check(runtimeText.find("if (!publishedPaneAlive) publishedPaneVisible = false;") !=
+                  std::string::npos,
+              "an ensurePane exit cannot overwrite a new show or hide with a stale window read");
+        check(runtimeText.find("for (int i = 0; i < 20 && !currentPane.responding(); ++i) Sleep(100);") !=
+                      std::string::npos &&
+                  runtimeText.find("currentSession.isOpen() && !currentPane.responding()") !=
+                      std::string::npos,
+              "a briefly stalled pane gets a grace period before it is replaced");
         check(pageText.find("COINIT_APARTMENTTHREADED") != std::string::npos,
               "the Brave download page opens without blocking the UI thread");
         check(pageText.find("takePlaybackError") != std::string::npos,
@@ -1565,6 +1573,8 @@ int main() {
               "pane positioning and show/hide cannot wait on a browser that stopped responding");
         check(braveText.find("IsHungAppWindow") != std::string::npos,
               "pane style changes are skipped while the browser window is hung");
+        check(braveText.find("if (responding()) SetForegroundWindow(window);") != std::string::npos,
+              "foreground activation is skipped while the browser window is hung");
         check(braveText.find("options.startHidden") != std::string::npos &&
                   braveText.find("ShowWindowAsync(hwnd_, SW_HIDE)") != std::string::npos &&
                   braveText.find("!hiddenStart_") != std::string::npos,

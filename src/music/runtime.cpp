@@ -247,7 +247,10 @@ bool ensurePane(bool mute, std::wstring& error, bool show) {
     struct PublishOnExit {
         ~PublishOnExit() {
             publishedPaneAlive = currentPane.alive();
-            publishedPaneVisible = currentPane.alive() && currentPane.visible();
+            // Visibility is owned by the successful transition below. Re-reading
+            // the window here would publish the old state after a fresh show or
+            // hide, because both are asynchronous now.
+            if (!publishedPaneAlive) publishedPaneVisible = false;
         }
     } publishOnExit{};
     // This operation decides the pane's actual visibility. A stale hide/show
@@ -273,6 +276,13 @@ bool ensurePane(bool mute, std::wstring& error, bool show) {
     // DevTools either. An explicit start replaces it instead of retrying a dead
     // connection. This is the pane's own profile and process, never the
     // person's own Brave window.
+    if (currentPane.alive() && currentSession.isOpen() && !currentPane.responding()) {
+        // IsHungAppWindow turns true after five seconds without messages, which
+        // a machine waking from sleep or a stalled disk can also cause. Give a
+        // pane that was only briefly stalled two seconds before losing playback
+        // to a replacement; a permanently hung one still cannot be reused.
+        for (int i = 0; i < 20 && !currentPane.responding(); ++i) Sleep(100);
+    }
     if (currentPane.alive() && currentSession.isOpen() && !currentPane.responding()) {
         documentArmed = false;
         documentScriptId.clear();
@@ -1301,9 +1311,9 @@ void openPlaylist(const Playlist& playlist, bool mute) {
 }
 
 void maintainSession() {
-    const unsigned long long started = operationStarted.load();
-    if (!started || started == 1) return;
-    if (GetTickCount64() - started < OperationDeadlineMs) return;
+    const unsigned long long operationStart = operationStarted.load();
+    if (!operationStart || operationStart == 1) return;
+    if (GetTickCount64() - operationStart < OperationDeadlineMs) return;
     operationStarted = 0;
     // The page stopped answering. Dropping the socket ends the blocked call and
     // the next switch reconnects; a stuck click is worse than a reconnect.
