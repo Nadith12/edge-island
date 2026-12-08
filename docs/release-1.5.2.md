@@ -75,8 +75,8 @@ returned.
 
 ### Tests
 
-The harness reports **468 checks passed, 0 failed** in a two-display session
-and **437** with one display, normally and under the fake-Windows-10 build.
+The harness reports **469 checks passed, 0 failed** in a two-display session
+and **438** with one display, normally and under the fake-Windows-10 build.
 
 ## Known limitations
 

@@ -240,6 +240,21 @@ int freePort() {
     return port;
 }
 
+namespace {
+// The single owner of the published bits after a window transition. It records
+// show()'s actual result, not the requested one: a failed show must not leave
+// the page offering a visible pane that never appeared.
+void publishPaneTransition(bool show) {
+    if (show) {
+        publishedPaneVisible = currentPane.show(true);
+    } else {
+        currentPane.hide();
+        publishedPaneVisible = false;
+    }
+    publishedPaneAlive = currentPane.alive();
+}
+} // namespace
+
 bool ensurePane(bool mute, std::wstring& error, bool show) {
     std::lock_guard<std::recursive_mutex> operation(operationGate);
     // Publish on every exit, including failures and replacement paths, so a UI
@@ -303,9 +318,7 @@ bool ensurePane(bool mute, std::wstring& error, bool show) {
             }
             replacing = true;
         } else {
-            if (show) currentPane.show(true); else currentPane.hide();
-            publishedPaneAlive = true;
-            publishedPaneVisible = show;
+            publishPaneTransition(show);
             return true;
         }
     }
@@ -331,9 +344,7 @@ bool ensurePane(bool mute, std::wstring& error, bool show) {
                 replacing = true;
             } else {
                 armDocumentScript(false);
-                if (show) currentPane.show(true); else currentPane.hide();
-                publishedPaneAlive = true;
-                publishedPaneVisible = show;
+                publishPaneTransition(show);
                 return true;
             }
         } else {
@@ -440,9 +451,7 @@ bool ensurePane(bool mute, std::wstring& error, bool show) {
         currentSettings.panePid = currentPane.pid();
         saveSettings(currentSettings);
     }
-    if (show) currentPane.show(true); else currentPane.hide();
-    publishedPaneAlive = currentPane.alive();
-    publishedPaneVisible = show;
+    publishPaneTransition(show);
     refreshFilters();
     return true;
 }
@@ -450,15 +459,7 @@ bool ensurePane(bool mute, std::wstring& error, bool show) {
 void applyPendingPaneVisibility() {
     const int want = pendingPaneVisibility.exchange(-1);
     if (want < 0 || !currentPane.alive()) return;
-    if (want == 1) {
-        const bool shown = currentPane.show(true);
-        publishedPaneAlive = currentPane.alive();
-        publishedPaneVisible = shown;
-    } else {
-        currentPane.hide();
-        publishedPaneAlive = currentPane.alive();
-        publishedPaneVisible = false;
-    }
+    publishPaneTransition(want == 1);
 }
 
 bool paneAlive() {

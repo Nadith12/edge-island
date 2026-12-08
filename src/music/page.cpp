@@ -361,7 +361,8 @@ void beginSync() {
             if (syncAgain.exchange(false)) beginSync();
             return;
         }
-        runtime::hidePane();
+        // ensurePane(false) already hid the pane. Do not request another hide:
+        // a Show click that landed while the check ran would be overwritten.
         std::wstring detail;
         bool ok = false;
         {
