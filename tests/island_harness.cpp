@@ -1530,6 +1530,16 @@ int main() {
                   runtimeText.find("publishedPaneAlive") != std::string::npos &&
                   runtimeText.find("publishedPaneVisible") != std::string::npos,
               "pane status reads publish a cache instead of blocking the UI on a cold launch");
+        check(runtimeText.find("bool paneAlivePublished()") != std::string::npos &&
+                  pageText.find("runtime::paneAlivePublished()") != std::string::npos &&
+                  pageText.find("runtime::paneVisiblePublished()") != std::string::npos,
+              "the page timer paints published pane state and never queries the pane itself");
+        check(pageText.find("runtime::servicePaneVisibility()") != std::string::npos &&
+                  pageText.find("runtime::visibilityPending()") != std::string::npos &&
+                  runtimeText.find("void servicePaneVisibility()") != std::string::npos,
+              "show/hide requests are applied by the page poller, not the UI thread");
+        check(pageText.find("COINIT_APARTMENTTHREADED") != std::string::npos,
+              "the Brave download page opens without blocking the UI thread");
         check(pageText.find("takePlaybackError") != std::string::npos,
               "a failed playlist start is reported on the page");
         check(runtimeText.find("currentSettings.volume") != std::string::npos &&
@@ -1550,6 +1560,15 @@ int main() {
               "the cold switch carries a concrete playback failure to the page");
         std::ifstream braveSource("src/music/brave.cpp", std::ios::binary);
         std::string braveText((std::istreambuf_iterator<char>(braveSource)), std::istreambuf_iterator<char>());
+        check(braveText.find("SWP_ASYNCWINDOWPOS") != std::string::npos &&
+                  braveText.find("ShowWindowAsync") != std::string::npos,
+              "pane positioning and show/hide cannot wait on a browser that stopped responding");
+        check(braveText.find("IsHungAppWindow") != std::string::npos,
+              "pane style changes are skipped while the browser window is hung");
+        check(braveText.find("options.startHidden") != std::string::npos &&
+                  braveText.find("ShowWindowAsync(hwnd_, SW_HIDE)") != std::string::npos &&
+                  braveText.find("!hiddenStart_") != std::string::npos,
+              "a background check hides Chromium's window and never re-shows it before reading the page");
         check(braveText.find("CoInitializeEx(nullptr, COINIT_MULTITHREADED)") != std::string::npos,
               "audio-session changes initialize COM on their worker thread");
         check(braveText.find("PaneStripClass") != std::string::npos &&

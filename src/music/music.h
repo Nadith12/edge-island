@@ -123,6 +123,10 @@ struct PaneOptions {
     bool gpuAccel{false};
     int debugPort{};
     bool mute{};
+    // A background check starts the browser without putting its window on
+    // screen. Chromium creates the app window visible, so the pane hides it as
+    // soon as the window exists, before any page is read.
+    bool startHidden{};
 };
 
 // Which side of the island the panel geometry chose. Right and left put the
@@ -169,6 +173,9 @@ public:
     bool ensureWindow();
     HWND window();
     bool visible();
+    // True while the browser window is answering Windows messages. A window
+    // that is not responding must never be touched from the island's UI thread.
+    bool responding();
     bool show(bool foreground = true);
     // Chromium does not initialize a hidden app window's media pipeline until
     // that window has been shown once. Show it as a 1/255-alpha layered window
@@ -236,6 +243,9 @@ private:
     std::wstring exe_, version_, profile_, url_, error_;
     int port_{};
     bool mute_{};
+    // A background start hides Chromium's window as soon as it exists. adopt()
+    // must not re-show it for the taskbar-style refresh while that is true.
+    bool hiddenStart_{};
     bool warmupLayered_{};
     bool mediaPrimed_{};
     HWND strip_{};
@@ -378,8 +388,20 @@ cdp::Session& session();
 // start/stop so a poll tick cannot touch a handle that is being replaced.
 bool paneAlive();
 bool paneVisible();
+// Non-blocking snapshots for the island's UI thread. They only read the
+// published atomics: no pane gate, no browser window call and no wait for a
+// cold launch. Everything the page paints comes from these.
+bool paneAlivePublished();
+bool paneVisiblePublished();
+// A show/hide from the page is a request, not a window call. The page poller
+// applies it on its own thread (servicePaneVisibility), so a browser that has
+// stopped responding can never block the island's message loop.
 void showPane();
 void hidePane();
+// True while a show/hide request is waiting for the page poller. The poller
+// checks it during its idle sleep so a click is not delayed by a whole tick.
+bool visibilityPending();
+void servicePaneVisibility();
 void maintainPane();
 bool ensurePane(bool mute, std::wstring& error, bool show);
 // Keeps the pane's Windows audio session aligned with the launch mode, under

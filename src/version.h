@@ -1,4 +1,4 @@
 #pragma once
-#define EDGE_ISLAND_VERSION L"1.5.1"
-#define EDGE_ISLAND_VERSION_A "1.5.1"
-#define EDGE_ISLAND_VERSION_4 L"1.5.1.0"
+#define EDGE_ISLAND_VERSION L"1.5.2"
+#define EDGE_ISLAND_VERSION_A "1.5.2"
+#define EDGE_ISLAND_VERSION_4 L"1.5.2.0"

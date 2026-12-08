@@ -1,5 +1,8 @@
 #include "page.h"
 
+#include <objbase.h>
+#include <shellapi.h>
+
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
@@ -95,8 +98,17 @@ void startPoll() {
         Track lastSeen;
         ULONGLONG hiddenSince{}, pausedSince{}, lastReload{};
         while (!pollQuit) {
-            for (int i = 0; i < 15 && !pollQuit; ++i) Sleep(100);
+            for (int i = 0; i < 15 && !pollQuit; ++i) {
+                // Apply a pane click within 100 ms instead of waiting out the
+                // whole 1.5 s tick. The request itself is still serviced here.
+                if (runtime::visibilityPending()) break;
+                Sleep(100);
+            }
             if (pollQuit) break;
+            // Apply a Show/Hide request from the UI thread here. The page never
+            // performs a browser window call itself, so a pane that has stopped
+            // answering cannot block the island's message loop.
+            runtime::servicePaneVisibility();
             // Session audio follows the launch mode even when the island page is
             // hidden (a shown pane can start playback on its own). A normal pane
             // clears a remembered mute exactly once, then leaves the Windows
@@ -167,8 +179,11 @@ void startPoll() {
                 if (settled || ++volumeTries > 12) {
                     volumeRestored = true;
                     volumeTries = 0;
+                    // Read before taking the page lock: this is a DevTools call
+                    // and a slow page must not block the island while it paints.
+                    const auto settledFlags = runtime::playerFlags();
                     std::lock_guard<std::mutex> lock(stateGate);
-                    current.flags = runtime::playerFlags();
+                    current.flags = settledFlags;
                 }
             }
             // While the sign-in pane is up, the page's own LOGGED_IN answer is
@@ -539,8 +554,10 @@ void tick() {
     if (!initialized || quitting) return;
     pollActiveUntil = GetTickCount64() + 3000;
     std::lock_guard<std::mutex> lock(stateGate);
-    current.paneAlive = runtime::paneAlive();
-    current.paneVisible = runtime::paneVisible();
+    // Published snapshots only: the timer that calls this runs on the island's
+    // UI thread and must never wait for, or call into, the browser.
+    current.paneAlive = runtime::paneAlivePublished();
+    current.paneVisible = runtime::paneVisiblePublished();
     current.starting = starting.load() || runtime::playbackPending();
     current.syncing = syncing.load();
     current.library = library::snapshot();
@@ -659,8 +676,8 @@ void playIndex(int index) {
         // A row click is the click: centre it and start it. A second click is
         // not required just because the row was above or below the centre.
         current.selected = index;
-        current.notice = runtime::paneAlive() ? L"Opening " + lists[index].title
-                                               : L"Starting player…";
+        current.notice = runtime::paneAlivePublished() ? L"Opening " + lists[index].title
+                                                        : L"Starting player…";
         noticeUntil = GetTickCount64() + 30000;
     }
     runtime::playPlaylistAsync(lists[index], mutedByEnvironment());
@@ -703,18 +720,19 @@ void togglePane() {
         return;
     }
 #endif
-    if (!runtime::paneAlive()) {
+    if (!runtime::paneAlivePublished()) {
         startPane(true);
         return;
     }
-    // showPane/hidePane use try_lock and publish their state. They never wait
-    // behind a cold launch, so this click cannot freeze the island.
-    if (runtime::paneVisible()) runtime::hidePane();
+    // These only record the request and its expected state; the page poller
+    // performs the window call on its own thread. A cold launch, or a browser
+    // that has stopped responding, can therefore never freeze this click.
+    if (runtime::paneVisiblePublished()) runtime::hidePane();
     else runtime::showPane();
     {
         std::lock_guard<std::mutex> lock(stateGate);
-        current.paneAlive = runtime::paneAlive();
-        current.paneVisible = runtime::paneVisible();
+        current.paneAlive = runtime::paneAlivePublished();
+        current.paneVisible = runtime::paneVisiblePublished();
     }
 }
 
@@ -725,7 +743,7 @@ void openPane() {
         return;
     }
 #endif
-    if (!runtime::paneAlive()) {
+    if (!runtime::paneAlivePublished()) {
         startPane(true);
         return;
     }
@@ -733,8 +751,8 @@ void openPane() {
     runtime::showPane();
     {
         std::lock_guard<std::mutex> lock(stateGate);
-        current.paneAlive = runtime::paneAlive();
-        current.paneVisible = runtime::paneVisible();
+        current.paneAlive = runtime::paneAlivePublished();
+        current.paneVisible = runtime::paneVisiblePublished();
     }
 }
 
@@ -748,8 +766,8 @@ void cancelSignIn() {
     signingIn = false;
     signInPaneSeen = false;
     signInStartedAt = 0;
-    // The browser may be visible; hide it without waiting for a launch gate.
-    // A pending hide is applied by the next pane read.
+    // The browser may be visible; request a hide without waiting for a launch
+    // gate. The page poller applies it on its own thread.
     runtime::hidePane();
     {
         std::lock_guard<std::mutex> lock(stateGate);
@@ -761,7 +779,7 @@ void cancelSignIn() {
 }
 
 void foregroundChanged(HWND window) {
-    if (!window || !runtime::paneAlive()) return;
+    if (!window || !runtime::paneAlivePublished()) return;
     if (runtime::pane().window() == window) runtime::pane().raiseStrip();
 }
 
@@ -774,7 +792,7 @@ void quitBrowser() {
         return;
     }
 #endif
-    if (!runtime::paneAlive()) return;
+    if (!runtime::paneAlivePublished()) return;
     signingIn = false;
     signInPaneSeen = false;
     signInStartedAt = 0;
@@ -803,9 +821,20 @@ void signIn(const std::wstring& origin) {
 }
 
 void openBrave() {
-    if (reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr, L"open", braveDownloadUrl().c_str(), nullptr, nullptr,
-                                              SW_SHOWNORMAL)) <= 32)
-        setNotice(L"Could not open the Brave download page.");
+    // ShellExecute can wait on the shell and the default browser. On a machine
+    // with a broken association that is a visible freeze, so keep it off the
+    // island's message loop. COM is per-thread; this worker initializes its own
+    // apartment for the shell call.
+    std::thread([] {
+        const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        const INT_PTR result = reinterpret_cast<INT_PTR>(ShellExecuteW(
+            nullptr, L"open", braveDownloadUrl().c_str(), nullptr, nullptr, SW_SHOWNORMAL));
+        if (SUCCEEDED(com)) CoUninitialize();
+        if (result <= 32) {
+            setNotice(L"Could not open the Brave download page.");
+            postChanged();
+        }
+    }).detach();
 }
 
 void setVolume(int percent) {

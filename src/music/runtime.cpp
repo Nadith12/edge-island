@@ -269,6 +269,17 @@ bool ensurePane(bool mute, std::wstring& error, bool show) {
         return running;
     };
     bool replacing = false;
+    // A browser window that has stopped answering Windows messages cannot serve
+    // DevTools either. An explicit start replaces it instead of retrying a dead
+    // connection. This is the pane's own profile and process, never the
+    // person's own Brave window.
+    if (currentPane.alive() && currentSession.isOpen() && !currentPane.responding()) {
+        documentArmed = false;
+        documentScriptId.clear();
+        currentSession.close();
+        currentPane.shutdown(nullptr);
+        replacing = true;
+    }
     if (currentPane.alive() && currentSession.isOpen()) {
         if (silencedLeftover()) {
             documentArmed = false;
@@ -369,6 +380,10 @@ bool ensurePane(bool mute, std::wstring& error, bool show) {
     options.offsetY = currentSettings.paneOffsetY;
     options.layoutVersion = currentSettings.paneLayout;
     options.gpuAccel = currentSettings.gpuAccel;
+    // A check that starts the pane does it behind the page: Chromium's first
+    // window is created visible, so the pane hides it immediately instead of
+    // presenting a browser the person did not ask to see.
+    options.startHidden = !show;
     std::vector<wchar_t> gpu(8);
     DWORD gpuLength = GetEnvironmentVariableW(L"EDGEISLAND_MUSIC_GPU", gpu.data(), DWORD(gpu.size()));
     if (gpuLength && gpuLength < gpu.size()) options.gpuAccel = gpu.data()[0] == L'1';
@@ -426,21 +441,22 @@ void applyPendingPaneVisibility() {
     const int want = pendingPaneVisibility.exchange(-1);
     if (want < 0 || !currentPane.alive()) return;
     if (want == 1) {
-        currentPane.show(true);
-        publishedPaneAlive = true;
-        publishedPaneVisible = true;
+        const bool shown = currentPane.show(true);
+        publishedPaneAlive = currentPane.alive();
+        publishedPaneVisible = shown;
     } else {
         currentPane.hide();
+        publishedPaneAlive = currentPane.alive();
         publishedPaneVisible = false;
     }
 }
 
 bool paneAlive() {
-    // try_lock: a UI timer tick must return even while a cold pane launch is
+    // try_lock: a worker read must return even while a cold pane launch is
     // holding the gate. The worker publishes the new state before releasing it.
+    // This is read-only: window work is never done from a caller's thread here.
     std::unique_lock<std::recursive_mutex> operation(operationGate, std::try_to_lock);
     if (!operation.owns_lock()) return publishedPaneAlive.load();
-    applyPendingPaneVisibility();
     const bool alive = currentPane.alive();
     publishedPaneAlive = alive;
     if (!alive) publishedPaneVisible = false;
@@ -450,7 +466,6 @@ bool paneAlive() {
 bool paneVisible() {
     std::unique_lock<std::recursive_mutex> operation(operationGate, std::try_to_lock);
     if (!operation.owns_lock()) return publishedPaneVisible.load();
-    applyPendingPaneVisibility();
     const bool alive = currentPane.alive();
     const bool visible = alive && currentPane.visible();
     publishedPaneAlive = alive;
@@ -458,27 +473,32 @@ bool paneVisible() {
     return visible;
 }
 
+bool paneAlivePublished() { return publishedPaneAlive.load(); }
+bool paneVisiblePublished() { return publishedPaneVisible.load(); }
+
 void showPane() {
-    std::unique_lock<std::recursive_mutex> operation(operationGate, std::try_to_lock);
-    if (!operation.owns_lock()) {
-        pendingPaneVisibility = 1;
-        return;
-    }
-    pendingPaneVisibility = -1;
-    currentPane.show(true);
-    publishedPaneAlive = true;
+    // The page calls this on the island's UI thread. Record the request and the
+    // expected state; the page poller performs the window call on its own
+    // thread, safe even when the browser has stopped answering messages.
+    pendingPaneVisibility = 1;
     publishedPaneVisible = true;
 }
 
 void hidePane() {
-    std::unique_lock<std::recursive_mutex> operation(operationGate, std::try_to_lock);
-    if (!operation.owns_lock()) {
-        pendingPaneVisibility = 0;
-        return;
-    }
-    pendingPaneVisibility = -1;
-    currentPane.hide();
+    pendingPaneVisibility = 0;
     publishedPaneVisible = false;
+}
+
+bool visibilityPending() { return pendingPaneVisibility.load() >= 0; }
+
+void servicePaneVisibility() {
+    // Worker-side half of showPane/hidePane. The poller calls this every tick so
+    // a click is applied within about 1.5 s without touching a browser window
+    // from the UI thread. No request means no gate: an idle tick must not queue
+    // behind a long playlist switch.
+    if (pendingPaneVisibility.load() < 0) return;
+    std::lock_guard<std::recursive_mutex> operation(operationGate);
+    applyPendingPaneVisibility();
 }
 
 void maintainPane() {

@@ -758,6 +758,7 @@ bool Pane::start(const PaneOptions& options) {
     url_ = options.url.empty() ? L"https://music.youtube.com/" : options.url;
     port_ = options.debugPort;
     mute_ = options.mute;
+    hiddenStart_ = options.startHidden;
     offsetX_ = options.offsetX;
     offsetY_ = options.offsetY;
     side_ = PaneSide::Right;
@@ -808,6 +809,10 @@ bool Pane::start(const PaneOptions& options) {
     } else {
         command += L" --window-size=" + options.windowSize;
     }
+    // Chromium's first window would otherwise appear where it likes for the
+    // moment between creation and the hide below. A background start parks it
+    // off every monitor, and layoutPanel places it properly while it is hidden.
+    if (options.startHidden) command += L" --window-position=-32000,-32000";
     if (port_ > 0) command += L" --remote-debugging-port=" + std::to_wstring(port_);
     // Verification runs only: the flag silences output without telling the page
     // its media is muted, so Chromium keeps its normal playback path.
@@ -846,6 +851,11 @@ bool Pane::start(const PaneOptions& options) {
         error_ = L"Brave started but its window did not appear within 30 s.";
         return false;
     }
+    // A background check must not put a browser window on screen. Chromium
+    // creates the app window visible; hiding it here, before the DevTools wait
+    // and before adopt(), keeps a cold read invisible and means a slow first
+    // page can never present a blank, unresponsive window to the person.
+    if (options.startHidden) ShowWindowAsync(hwnd_, SW_HIDE);
     if (mute_) setMuted(true);
     // Before the first show, so the pane never puts a Brave button in the
     // taskbar even for one frame.
@@ -892,6 +902,7 @@ bool Pane::attachExisting(DWORD pid, int port, const std::wstring& profile) {
     version_.clear();
     hwnd_ = nullptr;
     mute_ = false;
+    hiddenStart_ = false;
     mediaPrimed_ = false;
     warmupLayered_ = false;
     error_.clear();
@@ -922,7 +933,9 @@ void Pane::detach() {
     // the panel is visible, hide the body first rather than leave a caption bar
     // with no Edge Island strip over it. Hiding keeps audio and the process alive.
     HWND window = ensureWindow() ? hwnd_ : nullptr;
-    if (window) ShowWindow(window, SW_HIDE);
+    // Async: an island exit must not wait for a browser that has stopped
+    // answering window messages.
+    if (window) ShowWindowAsync(window, SW_HIDE);
     hideStrip();
     // Closing these handles does not end the browser: the job has no
     // kill-on-close limit and the process handle is only a handle.
@@ -960,6 +973,13 @@ bool Pane::visible() {
     return window && IsWindowVisible(window);
 }
 
+bool Pane::responding() {
+    HWND window = ensureWindow() ? hwnd_ : nullptr;
+    // IsHungAppWindow is a read-only query; unlike SetWindowLongPtr it does not
+    // send anything to the browser's thread, so it is safe from a UI timer.
+    return window && !IsHungAppWindow(window);
+}
+
 bool Pane::toolWindow() {
     HWND window = ensureWindow() ? hwnd_ : nullptr;
     if (!window) return false;
@@ -988,16 +1008,24 @@ void Pane::adopt() {
     // SetWindowPos, so the pane keeps the island's z-order band only that way.
     const bool topmost = island && (GetWindowLongPtrW(island, GWL_EXSTYLE) & WS_EX_TOPMOST);
     if (topmost)
-        SetWindowPos(window, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        SetWindowPos(window, HWND_TOPMOST, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
     else if (style & WS_EX_TOPMOST)
-        SetWindowPos(window, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-    if (wanted != style) {
-        const bool shown = IsWindowVisible(window) != 0;
+        SetWindowPos(window, HWND_NOTOPMOST, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+    // A style change is delivered to the browser's thread, so it is only safe
+    // while that thread is answering. A hung browser is left alone until
+    // maintain() finds it responsive again.
+    if (wanted != style && !IsHungAppWindow(window)) {
+        // A hidden background start must never be re-shown by the taskbar-style
+        // refresh: that would put the browser on screen before the check is
+        // done. show() clears this flag when the person asks for the pane.
+        const bool shown = !hiddenStart_ && IsWindowVisible(window) != 0;
         SetWindowLongPtrW(window, GWL_EXSTYLE, wanted);
         // The shell re-evaluates a window's taskbar button when it is shown.
         if (shown) {
-            ShowWindow(window, SW_HIDE);
-            ShowWindow(window, SW_SHOWNOACTIVATE);
+            ShowWindowAsync(window, SW_HIDE);
+            ShowWindowAsync(window, SW_SHOWNOACTIVATE);
         }
     }
     layoutPanel();
@@ -1077,24 +1105,19 @@ bool Pane::layoutPanel() {
     const bool stripChanged = !EqualRect(&placement.strip, &stripApplied_);
     const bool stripShowing = IsWindowVisible(strip_) != 0;
     if (bodyChanged) {
-        HDWP defer = BeginDeferWindowPos(2);
-        if (defer) {
-            defer = DeferWindowPos(defer, window, nullptr, placement.body.left, placement.body.top,
-                                   placement.body.right - placement.body.left,
-                                   placement.body.bottom - placement.body.top,
-                                   SWP_NOZORDER | SWP_NOACTIVATE);
-            defer = DeferWindowPos(defer, strip_, nullptr, placement.strip.left, placement.strip.top,
-                                   placement.strip.right - placement.strip.left, stripHeight_,
-                                   SWP_NOZORDER | SWP_NOACTIVATE | (stripShowing ? 0 : SWP_HIDEWINDOW));
-            if (defer) EndDeferWindowPos(defer);
-        } else {
-            SetWindowPos(window, nullptr, placement.body.left, placement.body.top,
-                         placement.body.right - placement.body.left,
-                         placement.body.bottom - placement.body.top, SWP_NOZORDER | SWP_NOACTIVATE);
-            SetWindowPos(strip_, nullptr, placement.strip.left, placement.strip.top,
-                         placement.strip.right - placement.strip.left, stripHeight_,
-                         SWP_NOZORDER | SWP_NOACTIVATE | (stripShowing ? 0 : SWP_HIDEWINDOW));
-        }
+        // Chromium owns the body window on another thread. Position it with an
+        // asynchronous request: a browser that has stopped pumping messages can
+        // then never park the caller. This matters most on the strip's 120 ms
+        // timer, which runs on the island's UI thread.
+        SetWindowPos(window, nullptr, placement.body.left, placement.body.top,
+                     placement.body.right - placement.body.left,
+                     placement.body.bottom - placement.body.top,
+                     SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+        // The strip is Edge Island's own window, so it can be moved directly;
+        // only the browser's window crosses an input queue.
+        SetWindowPos(strip_, nullptr, placement.strip.left, placement.strip.top,
+                     placement.strip.right - placement.strip.left, stripHeight_,
+                     SWP_NOZORDER | SWP_NOACTIVATE | (stripShowing ? 0 : SWP_HIDEWINDOW));
         bodyApplied_ = placement.body;
     } else if (stripChanged) {
         SetWindowPos(strip_, nullptr, placement.strip.left, placement.strip.top,
@@ -1133,7 +1156,7 @@ void Pane::geometryTick() {
             // An island-owned strip is hidden with its owner. Hiding the body as
             // well keeps a visible Chromium window from exposing the native
             // caption with no strip to cover it. Playback continues hidden.
-            ShowWindow(window, SW_HIDE);
+            ShowWindowAsync(window, SW_HIDE);
             if (strip_) ShowWindow(strip_, SW_HIDE);
             KillTimer(strip_, PaneStripTimer);
             geometryTimer_ = false;
@@ -1235,15 +1258,19 @@ void Pane::maintain() {
     HWND island = islandWindow();
     if (island && (GetWindowLongPtrW(island, GWL_EXSTYLE) & WS_EX_TOPMOST) &&
         !(GetWindowLongPtrW(window, GWL_EXSTYLE) & WS_EX_TOPMOST))
-        SetWindowPos(window, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        SetWindowPos(window, HWND_TOPMOST, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+    // Style messages go to the browser thread; skip them while it is hung and
+    // try again on a later tick.
+    if (!responding()) return;
     LONG_PTR style = GetWindowLongPtrW(window, GWL_EXSTYLE);
     LONG_PTR wanted = (style | WS_EX_TOOLWINDOW) & ~WS_EX_APPWINDOW;
     if (wanted == style) return;
     const bool shown = IsWindowVisible(window) != 0;
     SetWindowLongPtrW(window, GWL_EXSTYLE, wanted);
     if (shown) {
-        ShowWindow(window, SW_HIDE);
-        ShowWindow(window, SW_SHOWNOACTIVATE);
+        ShowWindowAsync(window, SW_HIDE);
+        ShowWindowAsync(window, SW_SHOWNOACTIVATE);
     }
 }
 
@@ -1265,9 +1292,9 @@ bool Pane::beginMediaWarmUp() {
     // 1/255 alpha is effectively invisible, but Windows still treats the app
     // window as shown, which is what starts the media pipeline.
     SetLayeredWindowAttributes(window, 0, 1, LWA_ALPHA);
-    ShowWindow(window, SW_SHOWNOACTIVATE);
+    ShowWindowAsync(window, SW_SHOWNOACTIVATE);
     SetWindowPos(window, HWND_TOP, 0, 0, 0, 0,
-                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS);
     warmupLayered_ = true;
     mediaPrimed_ = true;
     return true;
@@ -1279,7 +1306,7 @@ void Pane::endMediaWarmUp() {
     if (window) {
         // Hide before dropping the layer so the fully opaque player can never
         // flash on screen for a frame.
-        ShowWindow(window, SW_HIDE);
+        ShowWindowAsync(window, SW_HIDE);
         LONG_PTR style = GetWindowLongPtrW(window, GWL_EXSTYLE);
         SetWindowLongPtrW(window, GWL_EXSTYLE, style & ~WS_EX_LAYERED);
     }
@@ -1291,6 +1318,9 @@ void Pane::endMediaWarmUp() {
 
 bool Pane::show(bool foreground) {
     endMediaWarmUp();
+    // From here the person has asked for the browser, so the usual style/taskbar
+    // refresh and any later adopt() may show it again.
+    hiddenStart_ = false;
     mediaPrimed_ = true;
     geometrySettledUntil_ = GetTickCount64() + 800;
     HWND window = ensureWindow() ? hwnd_ : nullptr;
@@ -1298,7 +1328,7 @@ bool Pane::show(bool foreground) {
     adopt();
     if (!layoutPanel()) {
         // Fail closed: no island anchor means no visible native-caption window.
-        ShowWindow(window, SW_HIDE);
+        ShowWindowAsync(window, SW_HIDE);
         if (strip_) {
             ShowWindow(strip_, SW_HIDE);
             KillTimer(strip_, PaneStripTimer);
@@ -1306,8 +1336,8 @@ bool Pane::show(bool foreground) {
         }
         return false;
     }
-    if (IsIconic(window)) ShowWindow(window, SW_RESTORE);
-    ShowWindow(window, SW_SHOW);
+    if (IsIconic(window)) ShowWindowAsync(window, SW_RESTORE);
+    ShowWindowAsync(window, SW_SHOW);
     if (strip_ && stripApplied_.right > stripApplied_.left) {
         ShowWindow(strip_, SW_SHOWNOACTIVATE);
         SetWindowPos(strip_, nullptr, stripApplied_.left, stripApplied_.top,
@@ -1321,7 +1351,8 @@ bool Pane::show(bool foreground) {
         ShowWindow(strip_, SW_HIDE);
     }
     if (foreground) {
-        SetWindowPos(window, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+        SetWindowPos(window, HWND_TOP, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS);
         SetForegroundWindow(window);
     }
     // Showing the body can put it above the strip. Reassert the strip after the
@@ -1346,7 +1377,7 @@ bool Pane::showForSignIn() {
     desiredHeight_ = (std::max)(desiredHeight_, 760 * scale / 96);
     if (!show(true)) return false;
     if (!layoutPanel()) {
-        if (window) ShowWindow(window, SW_HIDE);
+        if (window) ShowWindowAsync(window, SW_HIDE);
         if (strip_) ShowWindow(strip_, SW_HIDE);
         return false;
     }
@@ -1445,8 +1476,9 @@ bool Pane::hide() {
     if (!window) return false;
     // Hiding keeps the renderer and the audio pipeline alive: that is what lets
     // playback continue at the measured idle cost. Never use TerminateProcess
-    // here, and never close the window.
-    ShowWindow(window, SW_HIDE);
+    // here, and never close the window. Async so the caller cannot sit inside a
+    // browser that is not pumping messages.
+    ShowWindowAsync(window, SW_HIDE);
     if (strip_) ShowWindow(strip_, SW_HIDE);
     KillTimer(strip_, PaneStripTimer);
     geometryTimer_ = false;
@@ -1633,7 +1665,9 @@ void Pane::shutdown(std::wstring* how) {
                 savedChanged = true;
             }
             // Hide first so the pane cannot flash a white frame on its way out.
-            ShowWindow(window, SW_HIDE);
+            // Both calls are asynchronous: shutdown must still be able to end a
+            // browser that has stopped answering.
+            ShowWindowAsync(window, SW_HIDE);
             PostMessageW(window, WM_CLOSE, 0, 0);
         }
         if (WaitForSingleObject(process_, 2600) == WAIT_OBJECT_0) {
