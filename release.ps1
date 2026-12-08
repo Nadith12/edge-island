@@ -1,3 +1,7 @@
+param(
+    [switch]$VerifyOnly
+)
+
 $ErrorActionPreference = 'Stop'
 Set-Location -LiteralPath $PSScriptRoot
 
@@ -15,11 +19,20 @@ $header = Get-Content 'src/version.h' -Raw
 $manifest = Get-Content 'package/AppxManifest.xml' -Raw
 $packageScript = Get-Content 'package/DesktopSetup.cs' -Raw
 $resourceScript = Get-Content 'src/version.rc' -Raw
+$readme = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'README.md'), [Text.Encoding]::UTF8)
 if ($header -notmatch ('EDGE_ISLAND_VERSION L"' + [regex]::Escape($Version) + '"')) { throw "src/version.h does not report $Version" }
 if ($header -notmatch ('EDGE_ISLAND_VERSION_4 L"' + [regex]::Escape($Version) + '\.0"')) { throw "src/version.h does not report $Version.0" }
 if ($manifest -notmatch ('Version="' + [regex]::Escape($Version) + '\.0"')) { throw "AppxManifest.xml does not use $Version.0" }
 if ($packageScript -notmatch ('AssemblyInformationalVersion\("' + [regex]::Escape($Version) + '"\)')) { throw "DesktopSetup.cs does not report $Version" }
 if ($resourceScript -notmatch ('FILEVERSION\s+' + [regex]::Escape(($Version -replace '\.', ',')))) { throw "version.rc does not report $Version" }
+if ($readme -notmatch ('EdgeIsland-' + [regex]::Escape($Version) + '-win64\.zip')) { throw "README.md does not name the $Version installer archive" }
+if ($readme -notmatch ('EdgeIsland-' + [regex]::Escape($Version) + '-source\.zip')) { throw "README.md does not name the $Version source archive" }
+if ($readme -notmatch ('Edge Island ' + [regex]::Escape($Version) + '\*\*')) { throw "README.md does not report Edge Island $Version" }
+
+if ($VerifyOnly) {
+    Write-Host "Version $Version matches the app, setup, manifest, version resource and README."
+    return
+}
 
 # Always build from the current tree. The hashes below are calculated from the
 # archives that contain these exact binaries, not from an earlier build.
