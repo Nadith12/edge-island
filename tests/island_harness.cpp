@@ -1543,8 +1543,9 @@ int main() {
               "an ensurePane exit cannot overwrite a new show or hide with a stale window read");
         check(runtimeText.find("void publishPaneTransition(bool show)") != std::string::npos &&
                   runtimeText.find("publishedPaneVisible = currentPane.show(true);") !=
-                      std::string::npos,
-              "a show that fails is published as hidden, not as the requested state");
+                      std::string::npos &&
+                  runtimeText.find("publishedPaneVisible = show;") == std::string::npos,
+              "every pane path publishes the actual show result, never the requested state");
         check(runtimeText.find("for (int i = 0; i < 20 && !currentPane.responding(); ++i) Sleep(100);") !=
                       std::string::npos &&
                   runtimeText.find("currentSession.isOpen() && !currentPane.responding()") !=

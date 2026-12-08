@@ -305,9 +305,8 @@ void startPane(bool showAfter) {
         std::wstring error;
         const bool ok = !quitting.load() &&
                         runtime::ensurePane(mutedByEnvironment(), error, showAfter);
-        // ensurePane may show the browser while it is being adopted. Playback
-        // belongs behind the island page, so the hidden path hides it again.
-        if (ok && !showAfter) runtime::hidePane();
+        // ensurePane applies the requested visibility itself. A second hide here
+        // could overwrite a Show click that landed during the launch.
         if (!ok && !quitting.load()) setNotice(error.empty() ? L"Brave did not start." : error);
         starting = false;
         postChanged();

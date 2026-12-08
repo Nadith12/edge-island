@@ -373,9 +373,7 @@ bool ensurePane(bool mute, std::wstring& error, bool show) {
                 documentScriptId.clear();
                 currentPane.setManualOffset(currentSettings.paneOffsetX, currentSettings.paneOffsetY);
                 armDocumentScript(false);
-                if (show) currentPane.show(true); else currentPane.hide();
-                publishedPaneAlive = true;
-                publishedPaneVisible = show;
+                publishPaneTransition(show);
                 refreshFilters();
                 return true;
             } else {
@@ -492,7 +490,9 @@ void showPane() {
     // expected state; the page poller performs the window call on its own
     // thread, safe even when the browser has stopped answering messages.
     pendingPaneVisibility = 1;
-    publishedPaneVisible = true;
+    // Do not claim a visible browser when no pane exists; the request still
+    // waits for the next service and a successful show publishes itself.
+    if (publishedPaneAlive.load()) publishedPaneVisible = true;
 }
 
 void hidePane() {
