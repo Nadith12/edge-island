@@ -16,7 +16,7 @@ Edge Island is a Windows shell replacement that turns the taskbar into a rounded
 
 ## Install
 
-1. Download **`EdgeIsland-1.5.0-win64.zip`** from the release.
+1. Download **`EdgeIsland-1.5.1-win64.zip`** from the release.
 2. Extract **`EdgeIslandSetup.exe`** anywhere and run it.
 3. Edge Island opens on the taskbar. That is the whole install.
 
@@ -169,11 +169,11 @@ The allow list stores exact AUMIDs under `[Notifications]` in `settings.ini`; it
 
 | File | Contents |
 | --- | --- |
-| `EdgeIsland-1.5.0-win64.zip` | **`EdgeIslandSetup.exe`** only. This is the complete per-user installer. |
-| `EdgeIsland-1.5.0-source.zip` | Source, tests, package assets, build scripts, LICENSE and this README. |
+| `EdgeIsland-1.5.1-win64.zip` | **`EdgeIslandSetup.exe`** only. This is the complete per-user installer. |
+| `EdgeIsland-1.5.1-source.zip` | Source, tests, package assets, build scripts, LICENSE and this README. |
 | `SHA256SUMS.txt` | SHA-256 of both release archives. |
 
-The app reports its version in **Island settings** (next to the title) and in the tray icon tooltip: **Edge Island 1.5.0**. Setup and the app executable report **1.5.0** in their Windows file properties.
+The app reports its version in **Island settings** (next to the title) and in the tray icon tooltip: **Edge Island 1.5.1**. Setup and the app executable report **1.5.1** in their Windows file properties.
 
 ## Build from source
 
@@ -212,14 +212,14 @@ The source archive includes `tests/`, including the harness. The full MSIX packa
 
 ### Tests
 
-The harness includes the production `main.cpp`, so its settings, layout and menu-placement checks run against the real code. In the current two-display session it reports **439 checks, 0 failed**; a one-display session reports **408**, because 31 checks exercise the secondary island's window, top edge and both brightness paths and are skipped when there is no second display. The earlier README's **341** was the two-display count before this page pass; no check was renamed, lost or silently failing. Measured on the verification machine, the 1.3.4 tree's harness reports **252**; the 1.3.5–1.3.7 work adds **48** checks: menu placement at all four work-area edges and the height budget, eleven keyboard mappings and hook pass-through cases, ten right-click routing cases that prove the island menu is unreachable, the bell menu's six commands across eight rows, seven command-mapping cases for those rows, and eight cases for the screen-to-client conversion of a real context-menu point, including a valid negative coordinate on a left-hand monitor. Version 1.4.0 adds the player checks: the Music page keeps its slot, globe icon and order; the player's transport, shuffle/repeat, volume, Sync, pane and per-origin sign-in controls and five roller rows are hit-testable in the real 400×376 card inside the 416 px island; the cover and bell paths select the same page; selecting it no longer samples network stats; source assertions prove the old network name, connection text and speeds are gone; a secondary dock window's close still exits instead of being ignored; a dock-only cover entry falls back to the primary island's one player page; and the player's fixed and playlist-row action ids stay clear of the toast menu ids. The first-run pass adds the signed-out card, in-progress state, signed-in-not-read state, unproven-session state, cancelled-sign-in persistence, one-start cold path and source checks for the hidden-pane media warm-up. The piece-4 pass adds two checks that a no-link notice stays in the list and explains itself, two checks that its banner does the same, the player hint's width fit, and the clickable top-strip hit target. It also repaints a visible floating panel on the shared card pulse only while feedback is live or expiring, so a failed quick-control action's one-line message expires instead of staying painted. The piece-5 pass adds 32 checks for the real-build OS gates: fake-10 rounded-corner/power/tray/shortcut branches, fake-11 22621/22631/26100 branches, the Controls paint, the launcher's DWM-vs-region path and the shell-route wiring. The piece-3 pass adds the right-first anchor math, left and below fallbacks, drag clamping, full-work-area manual height, a secondary-monitor origin, 150% DPI scaling, the single-control island-owned strip and foreground raise, the UI-thread strip creation, the restart settle/reset, the fail-closed hidden-island show, the already-visible warm-up guard, and the **Quit browser** control's visibility and action. The **221** figure in the 1.3.4 notes did not match the harness that was actually shipped: that tests folder already contained 31 more assertions than the note claimed, and none were removed. The count below is measured, not asserted.
+The harness includes the production `main.cpp`, so its settings, layout and menu-placement checks run against the real code. In the current two-display session it reports **459 checks, 0 failed**; a one-display session reports **428**, because 31 checks exercise the secondary island's window, top edge and both brightness paths and are skipped when there is no second display. The earlier README's **341** was the two-display count before this page pass; no check was renamed, lost or silently failing. Measured on the verification machine, the 1.3.4 tree's harness reports **252**; the 1.3.5–1.3.7 work adds **48** checks: menu placement at all four work-area edges and the height budget, eleven keyboard mappings and hook pass-through cases, ten right-click routing cases that prove the island menu is unreachable, the bell menu's six commands across eight rows, seven command-mapping cases for those rows, and eight cases for the screen-to-client conversion of a real context-menu point, including a valid negative coordinate on a left-hand monitor. Version 1.4.0 adds the player checks: the Music page keeps its slot, globe icon and order; the player's transport, shuffle/repeat, volume, Sync, pane and per-origin sign-in controls and five roller rows are hit-testable in the real 400×376 card inside the 416 px island; the cover and bell paths select the same page; selecting it no longer samples network stats; source assertions prove the old network name, connection text and speeds are gone; a secondary dock window's close still exits instead of being ignored; a dock-only cover entry falls back to the primary island's one player page; and the player's fixed and playlist-row action ids stay clear of the toast menu ids. The first-run pass adds the signed-out card, in-progress state, signed-in-not-read state, unproven-session state, cancelled-sign-in persistence, one-start cold path and source checks for the hidden-pane media warm-up. The piece-4 pass adds two checks that a no-link notice stays in the list and explains itself, two checks that its banner does the same, the player hint's width fit, and the clickable top-strip hit target. It also repaints a visible floating panel on the shared card pulse only while feedback is live or expiring, so a failed quick-control action's one-line message expires instead of staying painted. The piece-5 pass adds 32 checks for the real-build OS gates: fake-10 rounded-corner/power/tray/shortcut branches, fake-11 22621/22631/26100 branches, the Controls paint, the launcher's DWM-vs-region path and the shell-route wiring. The piece-3 pass adds the right-first anchor math, left and below fallbacks, drag clamping, full-work-area manual height, a secondary-monitor origin, 150% DPI scaling, the single-control island-owned strip and foreground raise, the UI-thread strip creation, the restart settle/reset, the fail-closed hidden-island show, the already-visible warm-up guard, and the **Quit browser** control's visibility and action. The **221** figure in the 1.3.4 notes did not match the harness that was actually shipped: that tests folder already contained 31 more assertions than the note claimed, and none were removed. The 1.5.1 pass adds 20 checks for the Music page's bounded check states, its visible **Check again** / **Sign in** / **Open browser** actions, and the volume-settle path. The count below is measured, not asserted.
 
 ```bat
 tests\build_harness.cmd
 work\island_harness8.exe
 ```
 
-It reports **439 checks passed, 0 failed** with a second display (408 with one display). The harness covers:
+It reports **459 checks passed, 0 failed** with a second display (428 with one display). The harness covers:
 
 - notification delivery while suppression is active (payload retention),
 - per-app allow-list decisions and exact AUMID matching,
@@ -301,7 +301,7 @@ Edge Island is released under the **MIT License**. See [LICENSE](LICENSE).
 ## Source layout
 
 - `src/` — the app (`main.cpp`, dock, island, cards, content, clipboard, capture, text and system integration). `src/toasts.cpp` is the toast database reader and suppression filter; `src/appmenu.cpp` is the styled right-click app menu and the notification-centre route. `src/music/` is the music engine and the Music-page player module; it is compiled into `EdgeIsland.exe`.
-- `tests/` — the 439-check harness with a second display (408 with one display) and its build script.
+- `tests/` — the 459-check harness with a second display (428 with one display) and its build script.
 - `package/` — legacy `NotificationAccess.cpp`, sparse identity manifest and artwork (not used by the distributed setup).
 - `build.cmd` — app and legacy notification-helper build.
 - `desktop-setup.ps1` — one-step per-user setup build.
