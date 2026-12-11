@@ -1,7 +1,7 @@
 @echo off
 setlocal
 cd /d "%~dp0"
-if not exist bin\EdgeIsland.exe (call build.cmd || exit /b 1)
+call build.cmd || exit /b 1
 set "PACKER="
 for /f "delims=" %%i in ('dir /b /ad /o-n "%ProgramFiles(x86)%\Windows Kits\10\bin\10.*"') do if not defined PACKER if exist "%ProgramFiles(x86)%\Windows Kits\10\bin\%%i\x64\makeappx.exe" set "PACKER=%ProgramFiles(x86)%\Windows Kits\10\bin\%%i\x64\makeappx.exe"
 if not defined PACKER exit /b 1

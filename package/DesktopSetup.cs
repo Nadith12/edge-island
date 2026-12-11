@@ -160,52 +160,23 @@ internal static class DesktopSetup
             PostMessage(dock, 0x10, IntPtr.Zero, IntPtr.Zero);
         }
 
-        // Give the app's own WM_CLOSE path time to restore the Windows taskbar
-        // and stop its guard. Only then fall back to terminating the copies that
-        // are genuinely running this installation.
-        var gracefulUntil = DateTime.UtcNow.AddSeconds(6);
+        // The app and the taskbar guard share the same executable. Killing
+        // both would remove the only process able to restore Explorer.
+        var gracefulUntil = DateTime.UtcNow.AddSeconds(12);
         while (DateTime.UtcNow < gracefulUntil)
         {
             if (!AnyInstalledProcess()) return;
             Thread.Sleep(150);
         }
 
-        var deadline = DateTime.UtcNow.AddSeconds(12);
-        do
-        {
-            bool found = false;
-            foreach (var process in Process.GetProcessesByName("EdgeIsland"))
-            {
-                try
-                {
-                    if (!IsInstalledProcess(process)) continue;
-                    found = true;
-                    process.Kill();
-                    process.WaitForExit(3000);
-                }
-                catch (Exception)
-                {
-                    // The process may already be exiting or its module may be denied.
-                }
-                finally
-                {
-                    process.Dispose();
-                }
-            }
-            if (!found) return;
-            Thread.Sleep(250);
-        }
-        while (DateTime.UtcNow < deadline);
-
         if (AnyInstalledProcess())
-            throw new IOException("Edge Island is still running. Open Setup again after it exits.");
+            throw new IOException("Edge Island is still running. Exit it from the clock menu and try Setup again.");
     }
 
-    static void DesktopShortcut()
+    static void DesktopShortcut(string path)
     {
-        string desktop = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
         dynamic shell = Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell"));
-        dynamic shortcut = shell.CreateShortcut(Path.Combine(desktop, "Edge Island.lnk"));
+        dynamic shortcut = shell.CreateShortcut(path);
         shortcut.TargetPath = App;
         shortcut.WorkingDirectory = Folder;
         shortcut.IconLocation = Path.Combine(Folder, "EdgeIsland.ico") + ",0";
@@ -220,6 +191,10 @@ internal static class DesktopSetup
         string backup = Path.Combine(LocalPrograms, ".EdgeIsland-previous-" + Guid.NewGuid().ToString("N"));
         bool movedOld = false;
         bool swapped = false;
+        string shortcut = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory),
+                                       "Edge Island.lnk");
+        byte[] priorShortcut = File.Exists(shortcut) ? File.ReadAllBytes(shortcut) : null;
+        bool shortcutTouched = false;
         try
         {
             Step("Creating the staging folder", () => Directory.CreateDirectory(Path.Combine(stage, "Assets")));
@@ -236,7 +211,6 @@ internal static class DesktopSetup
             // new single-exe player starts so two browsers cannot share the
             // profile and the old tray icon cannot linger.
             Step("Stopping the retired music player", CloseLegacyMusic);
-            Step("Removing the retired music player", RemoveLegacyMusic);
             if (Directory.Exists(Folder))
             {
                 Step("Moving the previous installation aside", () =>
@@ -251,26 +225,29 @@ internal static class DesktopSetup
                 swapped = true;
             });
 
-            // Notification reading uses Windows' own toast database, so no
-            // package identity is installed or trusted. Remove the legacy
-            // identity from 1.3.3 and earlier if it is present; that identity is
-            // per-user and its removal needs no administrator rights.
-            try { RemovePackage(); } catch { }
-
-            Step("Creating the desktop shortcut", DesktopShortcut);
+            shortcutTouched = true;
+            Step("Creating the desktop shortcut", () => DesktopShortcut(shortcut));
             Process launched = null;
             Step("Starting Edge Island", () =>
             {
                 launched = Process.Start(new ProcessStartInfo(App) { WorkingDirectory = Folder, UseShellExecute = false });
             });
             // This is an ordinary per-user launch; no package activation forwards it.
-            if (launched == null || (launched.WaitForExit(5000) && !AnyInstalledProcess()))
-                throw new IOException("Edge Island exited during startup.");
+            using (launched)
+            {
+                if (launched == null || launched.WaitForExit(5000))
+                    throw new IOException("Edge Island exited during startup.");
+            }
 
             // The installation has succeeded. The backup is no longer the rollback
             // point; remove it only now so shortcut or launch failures can restore it.
             swapped = false;
             movedOld = false;
+            shortcutTouched = false;
+            // Preserve the old player's files and package identity if an
+            // upgrade rolls back before the new executable starts.
+            RemoveLegacyMusic();
+            try { RemovePackage(); } catch { }
             try { if (Directory.Exists(backup)) Directory.Delete(backup, true); }
             catch { }
         }
@@ -282,13 +259,22 @@ internal static class DesktopSetup
             {
                 if (swapped && Directory.Exists(Folder)) Directory.Delete(Folder, true);
             }
-            catch { }
+            catch (Exception e) { Log("Failed to remove incomplete upgrade: " + e); }
             try
             {
                 if (movedOld && !Directory.Exists(Folder) && Directory.Exists(backup))
                     Directory.Move(backup, Folder);
             }
-            catch { }
+            catch (Exception e) { Log("Previous installation preserved at " + backup + ": " + e); }
+            if (shortcutTouched)
+            {
+                try
+                {
+                    if (priorShortcut != null) File.WriteAllBytes(shortcut, priorShortcut);
+                    else File.Delete(shortcut);
+                }
+                catch (Exception e) { Log("Unable to restore desktop shortcut: " + e); }
+            }
             throw;
         }
         finally

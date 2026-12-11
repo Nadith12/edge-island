@@ -45,9 +45,10 @@ void chooseCaptureFolder(bool screenshots,HWND owner){
     if(chosen.empty()){render(panel);renderIslands();return;}
     auto shots=content::screenshotFolder(),videos=content::videoFolder();
     if(screenshots)shots=chosen;else videos=chosen;
-    content::setSaveFolders(shots,videos);
-    savePrefString(screenshots?L"ScreenshotFolder":L"VideoFolder",chosen.wstring());
-    cardFeedback((screenshots?L"Screenshots save to ":L"Videos save to ")+folderLabel(chosen));
+    if(savePrefString(screenshots?L"ScreenshotFolder":L"VideoFolder",chosen.wstring())){
+        content::setSaveFolders(shots,videos);
+        cardFeedback((screenshots?L"Screenshots save to ":L"Videos save to ")+folderLabel(chosen));
+    }
     render(panel);renderIslands();
 }
 void captureScreenshot(int display){

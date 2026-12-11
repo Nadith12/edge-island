@@ -10,6 +10,8 @@
 #include "trim.h"
 #include "instruments.h"
 #include "screen.h"
+#include "profile.h"
+#include "preview.h"
 #include "version.h"
 #include "music/page.h"
 #include <dwmapi.h>
@@ -53,6 +55,9 @@ struct View {
     ULONGLONG started{}, phaseAt{}, freeSince{};
     DockPhase phase{DockPhase::Idle};
     bool tracking{}, visible{}, slideGoal{true}, autoHidden{}, fullscreen{};
+    bool frameReady{};
+    // Screen rectangle the last frame was painted at; the preview anchors to it.
+    RECT frame{};
     bool hint{}, reveal{}, topHoverPending{}, openedFromEdge{};
     int pressed{}, hot{};
     int sliderPreview{-1}, brightness{-1};
@@ -156,6 +161,8 @@ void hideDockNow(View& v);
 void showDock(View& v,bool show);
 void renderDocks();
 void syncDocks();
+void startStartKeyHook();
+void stopStartKeyHook();
 void refreshFront();
 void showExtraDocks(bool show);
 void animate(View& v,float goal);
@@ -302,25 +309,20 @@ void readPrefs(){
 }
 // Defined with the island cards, where the pulse timer id and feedback live.
 void reportSettingsSaveFailure();
-bool savePref(const wchar_t* key,bool value){
-    if(ini.empty()){reportSettingsSaveFailure();return false;}
-    std::error_code ec;std::filesystem::create_directories(std::filesystem::path(ini).parent_path(),ec);
-    if(!WritePrivateProfileStringW(L"Appearance",key,value ? L"1" : L"0",ini.c_str())){
+bool writePreference(const wchar_t* section,const wchar_t* key,const wchar_t* value){
+    if(!profile::prepare(ini) || !WritePrivateProfileStringW(section,key,value,ini.c_str())){
         reportSettingsSaveFailure();return false;
     }
     return true;
+}
+bool savePref(const wchar_t* key,bool value){
+    return writePreference(L"Appearance",key,value?L"1":L"0");
 }
 bool savePrefString(const wchar_t* key,const std::wstring& value){
-    if(ini.empty()){reportSettingsSaveFailure();return false;}
-    std::error_code ec;std::filesystem::create_directories(std::filesystem::path(ini).parent_path(),ec);
-    if(!WritePrivateProfileStringW(L"Capture",key,value.c_str(),ini.c_str())){
-        reportSettingsSaveFailure();return false;
-    }
-    return true;
+    return writePreference(L"Capture",key,value.c_str());
 }
 void saveToastPreferences(){
-    if(ini.empty()){reportSettingsSaveFailure();return;}
-    std::error_code ec;std::filesystem::create_directories(std::filesystem::path(ini).parent_path(),ec);
+    if(!profile::prepare(ini)){reportSettingsSaveFailure();return;}
     bool ok=WritePrivateProfileStringW(L"Notifications",L"SilenceWindows",silenceWindowsToasts?L"1":L"0",ini.c_str())!=0;
     std::wstring allowed;
     for(const auto& app:allowedToastApps){if(!allowed.empty())allowed+=L';';allowed+=app;}
@@ -348,9 +350,9 @@ void geometry(){
     GetMonitorInfoW(dock.monitor,&monitor);
     dock.screen=monitor;
     dock.device=monitor.szDevice;
-    float s=float(GetDpiForSystem())/96;
-    if(dock.hwnd) s=float(GetDpiForWindow(dock.hwnd))/96;
-    dock.scale=island.scale=std::max(0.75f,s);
+    // On a primary-display swap the old HWND may still be on the previous
+    // display until UpdateLayeredWindow positions it.
+    dock.scale=island.scale=monitorScale(dock.monitor);
     island.monitor=dock.monitor;island.screen=monitor;island.device=monitor.szDevice;
     dock.limit=dockLimitFor(dock);
 }
@@ -419,6 +421,30 @@ void loadCover(){
 }
 int visibleApps(const View& v){return std::min(int(apps.size()),v.limit);}
 float dockWidth(const View& v){return 62.f+docklayout::systemSpan(dockMetrics())+44.f*(visibleApps(v)+(int(apps.size())>v.limit))+v.progress*(wave ? 18.f : 0.f);}
+RECT hitScreenRect(const View& v,int action){
+    for(auto& hit:v.hits)
+        if(hit.action==action)
+            return {LONG(std::lround(v.frame.left+hit.rect.X*v.scale)),
+                    LONG(std::lround(v.frame.top+hit.rect.Y*v.scale)),
+                    LONG(std::lround(v.frame.left+(hit.rect.X+hit.rect.Width)*v.scale)),
+                    LONG(std::lround(v.frame.top+(hit.rect.Y+hit.rect.Height)*v.scale))};
+    return {};
+}
+// The dock button under the pointer owns the live preview. Leaving the button
+// cancels a pending delay; an open popup keeps its own travel grace.
+void trackDockPreview(View& v){
+    if(v.kind!=Surface::Dock || !v.visible || v.morph<.999f || menuOpen || startMenuOpen){
+        preview::left();return;
+    }
+    int index=v.hot-AppFirst;
+    if(index<0 || index>=visibleApps(v) || apps[size_t(index)].windows.empty()){
+        preview::left();return;
+    }
+    RECT anchor=hitScreenRect(v,v.hot);
+    if(IsRectEmpty(&anchor)){preview::left();return;}
+    auto& app=apps[size_t(index)];
+    preview::hover(v.hwnd,app.key,app.label,app.icon,app.windows,anchor,v.scale);
+}
 void drawDock(Canvas& c,View& v,float morph){
     float w=v.width,h=v.height;
     float p=v.progress*morph;
@@ -768,7 +794,7 @@ void paintSurface(View& v,SIZE size,BYTE* pixels){
 void render(View& v){
     if(!v.hwnd || !v.visible) return;
     if(v.kind==Surface::Island && v.fullscreen) return;
-    if(v.kind==Surface::Dock && fullscreen && (&v!=&dock || !primaryStartOpen()))return;
+    if(v.kind==Surface::Dock && v.fullscreen && startDock!=&v)return;
     Page savedPage=page;bool savedControls=controlsTab;
     if(v.kind==Surface::Island){page=Page(v.pageIndex);controlsTab=v.controlsPage;}
     auto restorePage=[&]{page=savedPage;controlsTab=savedControls;};
@@ -815,11 +841,12 @@ void render(View& v){
     HDC dc=CreateCompatibleDC(nullptr); BITMAPINFO bi{};
     bi.bmiHeader={sizeof(BITMAPINFOHEADER),size.cx,-size.cy,1,32,BI_RGB};
     void* pixels{}; HBITMAP dib=CreateDIBSection(dc,&bi,DIB_RGB_COLORS,&pixels,nullptr,0);
-    if(!pixels){ DeleteDC(dc); restorePage(); return; }
+    if(!pixels){ v.frameReady=false;DeleteDC(dc); restorePage(); return; }
     auto old=SelectObject(dc,dib);
     paintSurface(v,size,static_cast<BYTE*>(pixels));
     POINT src{}; BLENDFUNCTION blend{AC_SRC_OVER,0,255,AC_SRC_ALPHA};
-    UpdateLayeredWindow(v.hwnd,nullptr,&dst,&size,dc,&src,0,&blend,ULW_ALPHA);
+    v.frame={dst.x,dst.y,dst.x+size.cx,dst.y+size.cy};
+    v.frameReady=UpdateLayeredWindow(v.hwnd,nullptr,&dst,&size,dc,&src,0,&blend,ULW_ALPHA)!=FALSE;
     SelectObject(dc,old); DeleteObject(dib); DeleteDC(dc);
     if(v.kind==Surface::Island && !IsWindowVisible(v.hwnd))ShowWindow(v.hwnd,SW_SHOWNOACTIVATE);
     restorePage();
@@ -840,7 +867,7 @@ void showExtraDocks(bool show){
         if(show){
             d->slide=1.f;d->morph=1.f;d->slideGoal=true;d->phase=DockPhase::Idle;
             render(*d);
-            if(!IsWindowVisible(d->hwnd))ShowWindow(d->hwnd,SW_SHOWNOACTIVATE);
+            if(!d->fullscreen && !IsWindowVisible(d->hwnd))ShowWindow(d->hwnd,SW_SHOWNOACTIVATE);
             SetTimer(d->hwnd,DockWatch,50,nullptr);
         }else{
             KillTimer(d->hwnd,DockSlide);KillTimer(d->hwnd,DockAutoHide);KillTimer(d->hwnd,DockWatch);KillTimer(d->hwnd,Animation);
@@ -850,14 +877,19 @@ void showExtraDocks(bool show){
         }
     }
 }
+bool docksReady(size_t displays){
+    return dock.frameReady && displays==extraDocks.size()+1 &&
+        std::all_of(extraDocks.begin(),extraDocks.end(),[](const auto& view){return view->frameReady;});
+}
 void syncDocks(){
     if(syncingDocks)return;
     syncingDocks=true;
     struct Entry {HMONITOR handle;MONITORINFOEXW info;};
     std::vector<Entry> monitors;
-    EnumDisplayMonitors(nullptr,nullptr,+[](HMONITOR handle,HDC,LPRECT,LPARAM data)->BOOL{
+    bool enumerated=EnumDisplayMonitors(nullptr,nullptr,+[](HMONITOR handle,HDC,LPRECT,LPARAM data)->BOOL{
         MONITORINFOEXW info{sizeof(MONITORINFOEXW)};
-        if(GetMonitorInfoW(handle,reinterpret_cast<MONITORINFO*>(&info)))reinterpret_cast<std::vector<Entry>*>(data)->push_back({handle,info});
+        if(!GetMonitorInfoW(handle,reinterpret_cast<MONITORINFO*>(&info)))return FALSE;
+        reinterpret_cast<std::vector<Entry>*>(data)->push_back({handle,info});
         return TRUE;
     },reinterpret_cast<LPARAM>(&monitors));
     for(auto it=extraDocks.begin();it!=extraDocks.end();){
@@ -891,6 +923,11 @@ void syncDocks(){
         SetTimer(extraDocks.back()->hwnd,DockWatch,50,nullptr);
     }
     showExtraDocks(replacement);
+    if(replacement && dock.hwnd && (!enumerated || !docksReady(monitors.size()))){
+        restoreTaskbars();guarding=false;replacement=false;
+        stopStartKeyHook();showExtraDocks(false);
+        content::notice(L"Windows taskbar kept visible",L"Edge Island could not draw a dock on every display.");
+    }
     syncingDocks=false;
     refreshFront();
 }
@@ -987,6 +1024,7 @@ void dismiss(){
     if(owner && owner->device==panel.device && !owner->tracking) SetTimer(owner->hwnd,Collapse,240,nullptr);
 }
 void showPanel(bool settings,View& source){
+    preview::dismiss();
     if(panel.visible && isSettings==settings){dismiss();return;}
     hideIslandHints();
     if(settings) reconcileStartup();
@@ -1081,6 +1119,7 @@ NotificationCommand notificationCommand(int id){
     return NotificationCommand::None;
 }
 void showNotificationMenu(View& source){
+    preview::dismiss();
     HMENU m=buildNotificationMenu();
     POINT p{};GetCursorPos(&p);SetForegroundWindow(source.hwnd);menuOpen=true;
     int id=TrackPopupMenu(m,TPM_RETURNCMD|TPM_RIGHTBUTTON,p.x,p.y,0,source.hwnd,nullptr);
@@ -1103,6 +1142,7 @@ void showNotificationMenu(View& source){
     }
 }
 void showToastAllowMenu(){
+    preview::dismiss();
     auto known=instruments::toastApps();
     if(known.empty()){cardFeedback(L"No app notifications seen yet");return;}
     HMENU m=CreatePopupMenu();
@@ -1120,6 +1160,7 @@ void showToastAllowMenu(){
     }
 }
 void trayMenuApps(){
+    preview::dismiss();
     HMENU m=CreatePopupMenu(); for(int i=visibleApps(dock);i<int(apps.size());++i) AppendMenuW(m,MF_STRING,AppFirst+i,apps[i].label.c_str());
     POINT p; GetCursorPos(&p); HWND active=front; SetForegroundWindow(dock.hwnd); menuOpen=true;
     int id=TrackPopupMenu(m,TPM_RETURNCMD|TPM_RIGHTBUTTON,p.x,p.y,0,dock.hwnd,nullptr);
@@ -1149,6 +1190,7 @@ void transportFeedback(View& v,const std::wstring& message){
     cardFeedback(message);
 }
 void invoke(View& v,int action,float x,float y){
+    preview::dismiss();
     bool dockHasIsland=true;
     if(v.kind==Surface::Island)focusIsland(v);
     else if(v.kind==Surface::Dock){
@@ -1208,7 +1250,7 @@ void invoke(View& v,int action,float x,float y){
     case Tray:
         closeLauncher();dismiss();
         anchor.x=bounds.left+LONG((fromTop?x:v.width-188)*v.scale);
-        showTrayOverflow(v.kind==Surface::Dock?v.hwnd:dock.hwnd,anchor,fromTop);
+        showTrayOverflow(dock.hwnd,anchor,fromTop,v.scale);
         break;
     case Bell:
         // The dock's bell is Windows' notification centre, like the real taskbar.
@@ -1246,14 +1288,21 @@ void invoke(View& v,int action,float x,float y){
     case HoverOption:case WaveOption:case TimeOption:case StartupOption:case IslandAllOption:case SilenceOption:applyPreference(action);break;
     case AllowedAppsOption:showToastAllowMenu();break;
     case ReplaceOption:{
+        bool disabling=replacement;
         if(replacement){
             if(startMenuOpen && startDock!=&dock)closeStartMenu();
-            restoreTaskbars();replacement=false;guarding=false;
-        }else{prepareTrayOverflow();replacement=replaceTaskbars(recoveryAttempt);guarding=replacement;}
-        savePref(L"ReplaceTaskbar",replacement);
+            restoreTaskbars();replacement=false;guarding=false;stopStartKeyHook();
+        }else{
+            prepareTrayOverflow();replacement=true;syncDocks();
+            replacement=replacement && replaceTaskbars(recoveryAttempt);guarding=replacement;
+            if(guarding)startStartKeyHook();
+        }
+        guardRetryAt=0;
+        if(!disabling && !replacement)cardFeedback(L"Windows taskbar could not be hidden");
+        else if(savePref(L"ReplaceTaskbar",replacement))
+            cardFeedback(replacement?L"Windows taskbar replaced":L"Windows taskbar restored");
         showExtraDocks(replacement);
-        cardFeedback(replacement?L"Windows taskbar replaced":L"Windows taskbar could not be hidden");
-        SetTimer(dock.hwnd,LayoutChanged,420,nullptr);render(panel);break;
+        SetTimer(dock.hwnd,LayoutChanged,420,nullptr);renderIslands();render(panel);break;
     }
     case TaskbarOption:
         if(!openUri(L"ms-settings:taskbar"))cardFeedback(L"Windows Settings could not open");
@@ -1551,6 +1600,7 @@ void watchPrimaryCoverage(){
     }
 }
 void openStartMenu(View& source){
+    preview::dismiss();
     // A second press of the Windows key or the dock's Start button closes it again.
     if(launcherOpen()){ closeStartMenu(); return; }
     // Re-read the current foreground before a secondary launcher can pin another dock.
@@ -1848,7 +1898,8 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
         case WM_CHAR:if(v->kind==Surface::Island){focusIsland(*v);if(typingCity){cityKey(wchar_t(wp));return 0;}}break;
     case WM_MOUSEWHEEL:
         if(v->kind==Surface::Island){focusIsland(*v);}
-        if(v->kind==Surface::Island && v->goal==1){int delta=GET_WHEEL_DELTA_WPARAM(wp)>0?-1:1;
+        if(v->kind==Surface::Island && v->goal==1){
+            int delta=GET_WHEEL_DELTA_WPARAM(wp)>0?-1:1;
             if(page==Page::Clips)clipOffset+=delta;else if(page==Page::Notices)noticeOffset+=delta;
             else if(page==Page::Shelf)shelfIndex+=delta;else if(page==Page::Network)music::ui::scroll(delta);
             renderIslands();}return 0;
@@ -1878,6 +1929,7 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
             auto path=content::shelf[shelfIndex];v->pressed=0;ReleaseCapture();startingDrag=true;content::dragFile(path);startingDrag=false;return 0;
         }
         if(v->kind==Surface::Island && musicDrag!=MusicDrag::None){updateMusicDrag(x,y);return 0;}
+        if(v->kind==Surface::Island && playerSeekDrag){updatePlayerSeek(x);return 0;}
         if(v->kind==Surface::Island && page==Page::Network && playerVolumePreview>=0){
             float local=x-(v->width-music::ui::PageWidth)*.5f;
             int next=playerVolumeValueAt(local);
@@ -1891,6 +1943,7 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
             if(v->kind==Surface::Island && hoverOpen && v->goal) SetTimer(hwnd,HoverOpen,130,nullptr);
         }
         float last=v->pointer;v->pointer=x;v->hot=v->at(x,y);
+        if(v->kind==Surface::Dock)trackDockPreview(*v);
         if(v->pressed==Volume || v->pressed==Brightness){
             int level=brightnessSliderValue(y,v->kind==Surface::Island);
             if(level!=v->sliderPreview){v->sliderPreview=level;render(*v);}
@@ -1905,8 +1958,9 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
         SetCursor(LoadCursor(nullptr,v->hot?IDC_HAND:IDC_ARROW)); return 0;
     }
     case WM_MOUSELEAVE:
+        if(v->kind==Surface::Dock)preview::left();
         v->tracking=false;v->hot=0;v->pointer=-1000;KillTimer(hwnd,HoverOpen);
-        if(v->kind==Surface::Island && musicDrag!=MusicDrag::None) KillTimer(hwnd,Collapse);
+        if(v->kind==Surface::Island && (musicDrag!=MusicDrag::None||playerSeekDrag)) KillTimer(hwnd,Collapse);
         else if(v!=&panel) SetTimer(hwnd,Collapse,200,nullptr);
         return 0;
     case WM_LBUTTONDOWN:
@@ -1914,6 +1968,10 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
         pressPoint={GET_X_LPARAM(lp),GET_Y_LPARAM(lp)};
         v->pressed=v->at(x,y);
         pressedNoticeSerial=v->kind==Surface::Island?noticePressSerial(*v):0;
+        if(v->kind==Surface::Island && page==Page::Network && v->pressed==PlayerSeek){
+            if(beginPlayerSeek(x)){SetCapture(hwnd);pressedNoticeSerial=0;return 0;}
+            v->pressed=0;return 0;
+        }
         if(v->kind==Surface::Island && page==Page::Network && v->pressed==PlayerVolume){
             float local=x-(v->width-music::ui::PageWidth)*.5f;
             playerVolumePreview=playerVolumeValueAt(local);
@@ -1931,6 +1989,7 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
         }
         return 0;
     case WM_LBUTTONUP:{
+        if(playerSeekDrag){v->pressed=0;finishPlayerSeek(false);pressedNoticeSerial=0;return 0;}
         if(musicDrag!=MusicDrag::None){v->pressed=0;finishMusicDrag(false);pressedNoticeSerial=0;return 0;}
         if(v->kind==Surface::Island && page==Page::Network && playerVolumePreview>=0){
             int value=playerVolumePreview;playerVolumePreview=-1;
@@ -1946,10 +2005,12 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
         return 0;
     }
     case WM_CAPTURECHANGED:
+        if(playerSeekDrag)cancelPlayerSeek();
         if(musicDrag!=MusicDrag::None)cancelMusicDrag();
         playerVolumePreview=-1;
         v->pressed=0;v->sliderPreview=-1;pressedNoticeSerial=0;return 0;
     case WM_CONTEXTMENU:{
+        if(v->kind==Surface::Dock)preview::dismiss();
         if(v->kind==Surface::Island)focusIsland(*v);
         // The keyboard menu key sends (-1,-1); a mouse right-click sends screen
         // coordinates, so both must be normalised before v->at() is asked.
@@ -1976,6 +2037,7 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
         if(v->kind==Surface::Island)focusIsland(*v);
         if(typingCity && v->kind==Surface::Island)return DefWindowProcW(hwnd,msg,wp,lp);
                 if(wp==VK_ESCAPE){
+            if(playerSeekDrag){cancelPlayerSeek();return 0;}
             if(musicDrag!=MusicDrag::None){cancelMusicDrag();return 0;}
             if(capturePick!=CapturePick::None){capturePick=CapturePick::None;renderIslands();return 0;}
             if(v->pressed){v->pressed=0;v->sliderPreview=-1;if(GetCapture()==hwnd)ReleaseCapture();render(*v);}
@@ -2004,7 +2066,7 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
             render(*v);if(v->kind==Surface::Island && panel.visible && isSettings && panel.device==v->device) render(panel);break;
         }
         case HoverOpen:KillTimer(hwnd,HoverOpen);if(v->kind==Surface::Island)focusIsland(*v);if(v->tracking && hoverOpen && v->goal){animate(*v,1);if(controlsTab){setBrightnessTarget(v->device);sendCommand(Command::Controls);}else if(page==Page::Music)sendCommand(Command::Controls);updateCardTimer();}break;
-        case Collapse:KillTimer(hwnd,Collapse);if(v->kind==Surface::Island){POINT pt{};if(GetCursorPos(&pt) && topCenter(*v,pt))break;}if(!v->tracking && musicDrag==MusicDrag::None && !menuOpen && !modalCard && !startingDrag && !typingCity && !(v->kind==Surface::Island && panel.visible && isSettings && panel.device==v->device)){if(v->kind==Surface::Island)capturePick=CapturePick::None;animate(*v,0);}break;
+        case Collapse:KillTimer(hwnd,Collapse);if(v->kind==Surface::Island){POINT pt{};if(GetCursorPos(&pt) && topCenter(*v,pt))break;}if(!v->tracking && musicDrag==MusicDrag::None && !playerSeekDrag && !menuOpen && !modalCard && !startingDrag && !typingCity && !(v->kind==Surface::Island && panel.visible && isSettings && panel.device==v->device)){if(v->kind==Surface::Island)capturePick=CapturePick::None;animate(*v,0);}break;
         case EdgeWatch:{
             POINT pt{};if(GetCursorPos(&pt))checkTopEdge(pt);
             break;}
@@ -2022,16 +2084,13 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
         case DockWatch:
             if(v==&dock){
                 // The helper can be killed independently of the app. Put the stock bar
-                // back when it disappears, then restart supervision; repeated deaths
-                // back off for 30 seconds instead of spawning in a loop.
+                // back when it disappears. Stop retrying after repeated deaths.
                 if(guarding && !taskbarGuardRunning()){
                     guarding=false;restoreTaskbars();
-                    renderDocks();renderIslands();render(panel);
-                }
-                if(replacement && !guarding && !taskbarGuardRunning() && GetTickCount64()>=guardRetryAt){
+                    bool retry=GetTickCount64()>=guardRetryAt;
                     guardRetryAt=GetTickCount64()+30000;
-                    if(replaceTaskbars(recoveryAttempt))guarding=true;
-                    else{replacement=false;savePref(L"ReplaceTaskbar",false);showExtraDocks(false);
+                    if(retry && replaceTaskbars(recoveryAttempt))guarding=true;
+                    else{replacement=false;stopStartKeyHook();showExtraDocks(false);
                          content::notice(L"Windows taskbar kept visible",L"Edge Island could not restart its taskbar helper.");
                          renderDocks();renderIslands();render(panel);}
                 }
@@ -2049,7 +2108,7 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
             break;
         case Elapsed:sendCommand(Command::Refresh);state.media=getSnapshot().media;renderIslands();break;
         case PointerFrame:KillTimer(hwnd,PointerFrame);pointerFramePending=false;render(dock);break;
-        case LayoutChanged:KillTimer(hwnd,LayoutChanged);geometry();syncDocks();syncIslands();renderDocks();renderIslands();render(panel);break;
+        case LayoutChanged:KillTimer(hwnd,LayoutChanged);preview::dismiss();geometry();syncDocks();syncIslands();renderDocks();renderIslands();render(panel);break;
         case AppsChanged:KillTimer(hwnd,AppsChanged);apps=listApps(apps);geometry();syncDocks();syncIslands();renderDocks();break;
         }
         return 0;
@@ -2069,7 +2128,9 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
     case ForegroundChanged:refreshFront();music::ui::foregroundChanged(reinterpret_cast<HWND>(wp));return 0;
     case TrayMessage:if(lp==WM_RBUTTONUP || lp==WM_LBUTTONUP) showNotificationMenu(dock);return 0;
     case WM_DISPLAYCHANGE:
-        if(dock.hwnd && island.hwnd){
+        if(v==&dock && island.hwnd){
+            preview::dismiss();
+            closeTrayOverflow();
             // A source name can be reused by a different panel after a topology
             // change; drop the cached WMI instance/backend before repainting.
             resetBrightnessCache();
@@ -2078,10 +2139,13 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
             else if(View* controls=controlsIsland()){setBrightnessTarget(controls->device);sendCommand(Command::Controls);}
         }return 0;
     case WM_DPICHANGED:case WM_SETTINGCHANGE:
-        if(dock.hwnd && island.hwnd){geometry();syncDocks();syncIslands();renderDocks();renderIslands();render(panel);}return 0;
+        // Moving a layered window can send WM_DPICHANGED synchronously.
+        // Relayout once on the primary thread after the current render unwinds.
+        if(dock.hwnd && island.hwnd)SetTimer(dock.hwnd,LayoutChanged,30,nullptr);
+        return 0;
     case WM_TIMECHANGE:armMinute();renderDocks();renderIslands();return 0;
     case WM_POWERBROADCAST:
-        if(v==&dock && (wp==PBT_APMRESUMEAUTOMATIC || wp==PBT_APMRESUMESUSPEND)){stopStartKeyHook();startStartKeyHook();}
+        if(v==&dock && guarding && (wp==PBT_APMRESUMEAUTOMATIC || wp==PBT_APMRESUMESUSPEND)){stopStartKeyHook();startStartKeyHook();}
         if(panel.visible) sendCommand(Command::Controls);return TRUE;
     case WM_CLOSE:
         if(v==&panel)dismiss();
@@ -2187,21 +2251,25 @@ int WINAPI wWinMain(HINSTANCE h,HINSTANCE,PWSTR arguments,int){
         savePref(L"WelcomeShown",true);
     }
     prepareTrayOverflow();
+    // Keep Explorer available until every display has a successfully painted dock.
+    syncDocks();
     if(replacement){
         replacement=replaceTaskbars(recoveryAttempt);guarding=replacement;
-        if(!replacement)content::notice(L"Windows taskbar kept visible",L"Edge Island could not hide the stock taskbar.");
+        if(!replacement){
+            showExtraDocks(false);
+            content::notice(L"Windows taskbar kept visible",L"Edge Island could not hide the stock taskbar.");
+        }
     }
-    syncDocks();syncIslands();renderDocks();renderIslands();startSystem(dock.hwnd); armMinute(); refreshFront();SetTimer(island.hwnd,EdgeWatch,50,nullptr);SetTimer(dock.hwnd,DockWatch,100,nullptr);instruments::connectNotices(island.hwnd,true);
-    startStartKeyHook();
+    syncIslands();renderDocks();renderIslands();startSystem(dock.hwnd); armMinute(); refreshFront();SetTimer(island.hwnd,EdgeWatch,50,nullptr);SetTimer(dock.hwnd,DockWatch,100,nullptr);instruments::connectNotices(island.hwnd,true);
+    if(guarding)startStartKeyHook();
     MSG msg{};while(GetMessageW(&msg,nullptr,0,0)>0){TranslateMessage(&msg);DispatchMessageW(&msg);}
-    // Let the pane outlive the island: playback survives closing the app, and
-    // the next launch attaches to the same pane on the same profile.
-    music::ui::shutdown();
     // Stop the crash supervisor before any cleanup that can fail. Otherwise a crash
     // while exiting could look like an app crash and relaunch what the user closed.
-    appmenu::close();
     restoreTaskbars();guarding=false;
     stopStartKeyHook();
+    // Playback can outlive the island. Release Explorer before waiting for the player.
+    music::ui::shutdown();
+    appmenu::close();
     WTSUnRegisterSessionNotification(dock.hwnd);
     closeTrayOverflow();editor::close();trim::shutdown();instruments::stop();content::shutdown();if(nightWindow)DestroyWindow(nightWindow);disposeLauncher();stopSystem(); Shell_NotifyIconW(NIM_DELETE,&trayIcon);
     if(trayIconOwned && trayIconHandle)DestroyIcon(trayIconHandle);

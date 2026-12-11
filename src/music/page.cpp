@@ -53,6 +53,8 @@ int volumeSets{};
 int lastVolume = -1;
 int coldPlays{};
 int lastTransport = -1;
+int seeksGenerated{};
+double lastSeekFraction = -1;
 int shufflesGenerated{};
 int loopsGenerated{};
 int syncsGenerated{};
@@ -693,6 +695,38 @@ void transport(Transport command) {
     doTransport(command);
 }
 
+void seek(double fraction) {
+    fraction = std::clamp(fraction, 0.0, 1.0);
+#ifdef EDGE_ISLAND_TEST_HOOKS
+    if (testMode) {
+        lastSeekFraction = fraction;
+        ++seeksGenerated;
+        if (testState.track.has && testState.track.duration > 0)
+            testState.track.position = fraction * testState.track.duration;
+        return;
+    }
+#endif
+    // The target is claimed here, not after the browser answers. The card's
+    // time and bar therefore move on release, and a slow pane cannot make the
+    // seek look like it snapped back first. The next pane tick corrects it.
+    {
+        std::lock_guard<std::mutex> lock(stateGate);
+        if (current.track.has && current.track.duration > 0)
+            current.track.position = fraction * current.track.duration;
+    }
+    postChanged();
+    enqueueAction([fraction]() {
+        std::wstring note;
+        if (!runtime::seek(fraction, note)) {
+            setNotice(note.empty() ? L"The player could not seek." : note);
+            return;
+        }
+        const Track track = runtime::paneTrack();
+        std::lock_guard<std::mutex> lock(stateGate);
+        current.track = track;
+    });
+}
+
 void toggleShuffle() {
 #ifdef EDGE_ISLAND_TEST_HOOKS
     if (testMode) {
@@ -889,6 +923,8 @@ void testReset() {
     opensGenerated = 0;
     lastPlayIndex = -1;
     lastTransport = -1;
+    seeksGenerated = 0;
+    lastSeekFraction = -1;
     shufflesGenerated = loopsGenerated = syncsGenerated =     panesGenerated = signInsGenerated = signInsCancelled = quitBrowsersGenerated = 0;
     lastSelected = -1;
     volumeSets = 0;
@@ -910,6 +946,8 @@ int testOpenCount() { return opensGenerated; }
 int testPlayIndex() { return lastPlayIndex; }
 int testSelectedIndex() { return lastSelected; }
 int testTransportAction() { return lastTransport; }
+int testSeekCount() { return seeksGenerated; }
+double testSeekFraction() { return lastSeekFraction; }
 int testShuffleCount() { return shufflesGenerated; }
 int testLoopCount() { return loopsGenerated; }
 int testSyncCount() { return syncsGenerated; }

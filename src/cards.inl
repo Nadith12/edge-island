@@ -15,7 +15,7 @@ enum CardAction { Palette=4000, MusicVolume, NoticeClear, NoticeAccess, NoticeBa
     // transport/sync/pane actions so a click maps to the playlist at hand.
     PlayerPrevious=4460,PlayerPlay,PlayerNext,PlayerShuffle,PlayerLoop,PlayerSync,PlayerPane,PlayerVolume,
     PlayerSignInMusic,PlayerSignInVideo,PlayerShowCached,PlayerRetry,PlayerGetBrave,PlayerQuitBrowser,
-    PlayerOpenBrowser,PlayerCancelSignIn,PlayerRowFirst=4700 };
+    PlayerOpenBrowser,PlayerCancelSignIn,PlayerSeek,PlayerRowFirst=4700 };
 enum class CapturePick { None,Screenshot,Record };
 CapturePick capturePick{CapturePick::None};
 std::wstring captureDevice;
@@ -72,9 +72,7 @@ void readCardPreferences(){
     for(int i=0;i<6;++i){GetPrivateProfileStringW(L"Shortcuts",std::to_wstring(i).c_str(),L"",buf,32768,ini.c_str());slots[i]=buf;}
 }
 void saveCardValue(const wchar_t* section,const std::wstring& key,const std::wstring& value){
-    std::error_code ec;std::filesystem::create_directories(std::filesystem::path(ini).parent_path(),ec);
-    if(ini.empty() || !WritePrivateProfileStringW(section,key.c_str(),value.c_str(),ini.c_str()))
-        reportSettingsSaveFailure();
+    writePreference(section,key.c_str(),value.c_str());
 }
 void updateCardTimer(){
     // A full-screen app on the primary must not stop a secondary island's cards.
@@ -195,6 +193,41 @@ int musicVolumeBase{-1},musicVolumePreview{-1};
 // The Music page's YouTube-volume drag. It never goes through the Windows
 // volume command; the page's own player is the target.
 int playerVolumePreview{-1};
+// The player page's time line. A press starts a local preview; the single seek
+// is sent to the pane's own player when the button comes up.
+bool playerSeekDrag{};
+double playerSeekPreview{-1};
+bool playerSeekEnabled(const music::ui::State& p){
+    return p.paneAlive && p.track.has && p.track.duration>0.05;
+}
+float playerSeekFractionAt(float x,float width){
+    return std::clamp((x-(width-music::ui::PageWidth)*.5f-music::ui::ProgressX)/music::ui::ProgressW,0.f,1.f);
+}
+bool beginPlayerSeek(float x){
+    auto p=music::ui::state();
+    if(!playerSeekEnabled(p))return false;
+    playerSeekDrag=true;
+    playerSeekPreview=playerSeekFractionAt(x,activeIsland->width);
+    render(*activeIsland);
+    return true;
+}
+void updatePlayerSeek(float x){
+    if(!playerSeekDrag)return;
+    if(!playerSeekEnabled(music::ui::state())){playerSeekDrag=false;playerSeekPreview=-1;return;}
+    playerSeekPreview=playerSeekFractionAt(x,activeIsland->width);
+    render(*activeIsland);
+}
+void finishPlayerSeek(bool cancel){
+    if(!playerSeekDrag)return;
+    playerSeekDrag=false;
+    const double target=playerSeekPreview;playerSeekPreview=-1;
+    if(GetCapture()==activeIsland->hwnd)ReleaseCapture();
+    // The page layer claims the target position before it returns, so the
+    // card and the time never snap back to the old spot first.
+    if(!cancel && target>=0)music::ui::seek(target);
+    render(*activeIsland);
+}
+void cancelPlayerSeek(){finishPlayerSeek(true);}
 int playerVolumeValueAt(float x){
     return std::clamp(int(std::lround((x-music::ui::VolumeX)/music::ui::VolumeW*100.f)),0,100);
 }
@@ -309,6 +342,13 @@ void drawCard(Canvas& c){
     auto icon=[&](int id,wchar_t glyph,float x,float y,float w,float h,int size=15,Ink color=white){
         c.glyph(glyph,x,y,w,h,float(size),color);hit(id,x,y,w,h);
     };
+    // One skip shape for both transports: a solid triangle against a thin bar.
+    auto skipIcon=[&](float cx,float cy,bool next,Ink ink){
+        const float dir=next?1.f:-1.f;
+        PointF tri[]={{cx-7*dir,cy-7},{cx-7*dir,cy+7},{cx+4*dir,cy}};
+        SolidBrush b{Color(ink)};c.g.FillPolygon(&b,tri,3);
+        c.box(next?cx+6.5f:cx-9,cy-7,2.5f,14,1.25f,ink);
+    };
     switch(page){
     case Page::Music:{
         auto& m=state.media;drawCover(c,25,36,65);
@@ -318,10 +358,16 @@ void drawCard(Canvas& c){
         c.text(m.active?m.title:L"No media playing",109,39,144,25,16,white,true);
         c.text(m.active?m.artist:L"Waiting for a player",109,65,144,21,13,0xffded9d5);
         c.box(77,86,23,23,7,tile);if(sourceIcon)c.g.DrawImage(sourceIcon.get(),81,89,17,17);else c.glyph(0xe8d6,78,86,22,22,12,muted);
-        auto triangle=[&](float x,float y,float size,bool reverse){float d=reverse?-size:size;PointF pts[]={{x,y-size*.65f},{x+d,y},{x,y+size*.65f}};SolidBrush b{Color(white)};c.g.FillPolygon(&b,pts,3);};
-        triangle(268,66,8,true);triangle(276,66,8,true);hit(Previous,250,45,39,42);
-        if(m.playing){c.box(302,54,6,23,1,white);c.box(313,54,6,23,1,white);}else triangle(302,66,18,false);hit(Toggle,290,43,45,47);
-        triangle(348,66,8,false);triangle(356,66,8,false);hit(Next,339,45,37,42);
+        // The same skip shape and circled play as the player page. Each skip
+        // group sits 17 px from the circle, so the row is even.
+        skipIcon(268,66,false,white);
+        skipIcon(354,66,true,white);
+        hit(Previous,250,45,39,42);
+        c.box(292,47,38,38,19,white);
+        if(m.playing){c.box(304,57,5,18,1,black);c.box(313,57,5,18,1,black);}
+        else{PointF playShape[]={{305,58},{305,74},{318,66}};SolidBrush playInk{Color(black)};c.g.FillPolygon(&playInk,playShape,3);}
+        hit(Toggle,290,43,45,47);
+        hit(Next,339,45,37,42);
         auto dur=std::max(0.,m.duration);
         bool seekOn=musicSeekEnabled();
         double pos=musicDrag==MusicDrag::Progress&&seekOn?musicSeekPreviewFraction*dur:
@@ -511,24 +557,28 @@ void drawCard(Canvas& c){
         };
         playerIcon(PlayerSync,0xe72c,music::ui::SyncX,player.syncing?0xffcba8ff:0xffe8e5df);
         playerIcon(PlayerPane,player.paneAlive&&player.paneVisible?0xed1a:0xe7b3,music::ui::PaneX);
-        // Quit is deliberately a labelled text control, not another title-bar
-        // glyph: it ends the browser process, while the strip's dash only hides
-        // the panel. It exists exactly while a pane process exists.
-        if(player.paneAlive){
-            if(v.hot==PlayerQuitBrowser)c.box(300,150,80,15,7,0xff2a2a2d);
-            c.text(L"Quit browser",302,151,76,14,8.0f,0xffcba8ff,false,true);
-            hit(PlayerQuitBrowser,298,149,82,17);
-        }
+        // Closing the browser is an icon, not a footer phrase: the power button
+        // sits left of Sync exactly while a pane process exists. The strip's own
+        // dash still only hides the pane.
+        if(player.paneAlive)playerIcon(PlayerQuitBrowser,0xe7e8,music::ui::PowerX);
+
+        // The progress bar is an interactive time line: press and drag preview a
+        // position, and the card's time follows the drag before one seek is sent.
+        const bool seekable=playerSeekEnabled(player);
+        const double shownPosition=seekable && playerSeekDrag && playerSeekPreview>=0
+            ? playerSeekPreview*player.track.duration : player.track.position;
+        const float ratio=player.track.duration>0?float(std::clamp(shownPosition/player.track.duration,0.0,1.0)):0.f;
 
         if(player.track.has){
-            c.text(player.track.title,music::ui::TextX,32,200,22,13.5f,white,true);
+            // The text column stops 2 px before the power icon.
+            c.text(player.track.title,music::ui::TextX,32,music::ui::TextW,22,13.5f,white,true);
             if(!player.notice.empty()){
-                c.text(player.notice,music::ui::TextX,55,200,32,9.5f,0xffcba8ff);
+                c.text(player.notice,music::ui::TextX,55,music::ui::TextW,32,9.5f,0xffcba8ff);
             }else{
                 c.text(player.track.artist.empty()?L"Unknown artist":player.track.artist,
-                       music::ui::TextX,54,200,17,10.5f,0xffded9d5);
-                c.text(elapsed(player.track.position)+L" / "+elapsed(player.track.duration),
-                       music::ui::TextX,72,200,15,9.5f,0xffb9b5af);
+                       music::ui::TextX,54,music::ui::TextW,17,10.5f,0xffded9d5);
+                c.text(elapsed(shownPosition)+L" / "+elapsed(player.track.duration),
+                       music::ui::TextX,72,music::ui::TextW,15,9.5f,0xffb9b5af);
             }
         }else{
             c.text(L"Nothing playing",30,34,320,24,15,white,true);
@@ -539,53 +589,70 @@ void drawCard(Canvas& c){
                    30,60,340,40,10.5f,0xffb9b5af);
         }
 
-        const float ratio=player.track.duration>0?float(std::clamp(player.track.position/player.track.duration,0.0,1.0)):0.f;
-        c.box(music::ui::ProgressX,music::ui::ProgressY,music::ui::ProgressW,3,1.5f,0x45ffffff);
+        const bool seekHot=v.hot==PlayerSeek||playerSeekDrag;
+        c.box(music::ui::ProgressX,music::ui::ProgressY,music::ui::ProgressW,3,1.5f,seekHot?0x65ffffff:0x45ffffff);
         if(ratio>0)c.box(music::ui::ProgressX,music::ui::ProgressY,music::ui::ProgressW*ratio,3,1.5f,0xfff0ede7);
+        // A handle appears on hover and during the drag, so the bar reads as a
+        // control and not only as a picture.
+        if(seekable && seekHot)c.box(music::ui::ProgressX+music::ui::ProgressW*ratio-3,music::ui::ProgressY-5,6,13,3,white);
 
-        // YouTube Music's own transport shapes: filled shuffle arrows, skip
-        // bars/triangles, a filled play/pause in a white circle, and a repeat
-        // loop with the one-track marker. Pen weight matches YTM's 24 px bar.
+        // The reference transport: crossed-arrow shuffle, bar-and-triangle
+        // skips, a filled play/pause in a white circle, and a single-arrow
+        // repeat loop with the one-track marker.
         const float cy=music::ui::TransportY;
         auto fill=[&](Ink ink,PointF* points,int count){SolidBrush b{Color(ink)};c.g.FillPolygon(&b,points,count);};
         auto shuffleIcon=[&](float cx,Ink ink){
-            Pen p{Color(ink),1.8f};p.SetStartCap(LineCapRound);p.SetEndCap(LineCapRound);p.SetLineJoin(LineJoinRound);
+            // The reference glyph: two S-curves leave the left edge, cross near
+            // the middle and stop short of two open arrowheads. Drawn at 90% of
+            // the reference size, closer to the skip and repeat icons.
+            const float k=0.9f;
+            Pen p{Color(ink),1.7f*k};p.SetStartCap(LineCapRound);p.SetEndCap(LineCapRound);p.SetLineJoin(LineJoinRound);
             GraphicsPath path;
-            path.AddLine(cx-9,cy-6,cx-4,cy-6);path.AddLine(cx-4,cy-6,cx+5,cy+6);path.AddLine(cx+5,cy+6,cx+9,cy+6);
-            path.AddLine(cx-9,cy+6,cx-4,cy+6);path.AddLine(cx-4,cy+6,cx+5,cy-6);path.AddLine(cx+5,cy-6,cx+9,cy-6);
+            path.StartFigure();
+            path.AddBezier(cx-12*k,cy-7*k,cx-7*k,cy-7*k,cx+3*k,cy+2.4f*k,cx+7*k,cy+6*k);
+            path.StartFigure();
+            path.AddBezier(cx-12*k,cy+7*k,cx-7*k,cy+7*k,cx+3*k,cy-2.4f*k,cx+7*k,cy-6*k);
+            // Each head is an open > chevron; the curve ends inside its mouth.
+            path.StartFigure();
+            path.AddLine(cx+13.5f*k,cy-6.5f*k,cx+8.6f*k,cy-9.8f*k);
+            path.AddLine(cx+13.5f*k,cy-6.5f*k,cx+8.6f*k,cy-3.2f*k);
+            path.StartFigure();
+            path.AddLine(cx+13.5f*k,cy+6.5f*k,cx+8.6f*k,cy+9.8f*k);
+            path.AddLine(cx+13.5f*k,cy+6.5f*k,cx+8.6f*k,cy+3.2f*k);
             c.g.DrawPath(&p,&path);
-            PointF top[]={{cx+9,cy-6},{cx+5,cy-9},{cx+5,cy-3}};
-            PointF bottom[]={{cx+9,cy+6},{cx+5,cy+3},{cx+5,cy+9}};
-            fill(ink,top,3);fill(ink,bottom,3);
-        };
-        auto previousIcon=[&](float cx,Ink ink){
-            PointF tri[]={{cx+6,cy-7},{cx+6,cy+7},{cx-4,cy}};fill(ink,tri,3);
-            c.box(cx-8,cy-7,2.2f,14,1.1f,ink);
-        };
-        auto nextIcon=[&](float cx,Ink ink){
-            PointF tri[]={{cx-6,cy-7},{cx-6,cy+7},{cx+4,cy}};fill(ink,tri,3);
-            c.box(cx+6,cy-7,2.2f,14,1.1f,ink);
         };
         auto playIcon=[&](float cx,Ink ink){PointF tri[]={{cx-4.5f,cy-7},{cx-4.5f,cy+7},{cx+6,cy}};fill(ink,tri,3);};
         auto pauseIcon=[&](float cx,Ink ink){c.box(cx-6,cy-7,3.6f,14,1.2f,ink);c.box(cx+2.4f,cy-7,3.6f,14,1.2f,ink);};
         auto repeatIcon=[&](float cx,Ink ink,bool one){
-            Pen p{Color(ink),1.8f};p.SetStartCap(LineCapRound);p.SetEndCap(LineCapRound);p.SetLineJoin(LineJoinRound);
-            GraphicsPath loop;roundPath(loop,cx-8,cy-6,16,12,3);c.g.DrawPath(&p,&loop);
-            PointF top[]={{cx+7,cy-8},{cx+7,cy-4},{cx+10,cy-6}};
-            PointF bottom[]={{cx-7,cy+8},{cx-7,cy+4},{cx-10,cy+6}};
-            fill(ink,top,3);fill(ink,bottom,3);
-            if(one)c.text(L"1",cx-3.5f,cy-6.5f,9,13,7.5f,ink,true,true);
+            Pen p{Color(ink),1.6f};p.SetStartCap(LineCapRound);p.SetEndCap(LineCapRound);p.SetLineJoin(LineJoinRound);
+            // One clockwise arrow enters a gap in the top-right corner. A closed
+            // box with two arrowheads read as a stray bracket at this size.
+            GraphicsPath loop;
+            loop.AddLine(cx+4,cy-6,cx-5,cy-6);
+            loop.AddArc(cx-8,cy-6,6.f,6.f,270.f,-90.f);
+            loop.AddLine(cx-8,cy-3,cx-8,cy+3);
+            loop.AddArc(cx-8,cy,6.f,6.f,180.f,-90.f);
+            loop.AddLine(cx-5,cy+6,cx+5,cy+6);
+            loop.AddArc(cx+2,cy,6.f,6.f,90.f,-90.f);
+            loop.AddLine(cx+8,cy+3,cx+8,cy-2);
+            c.g.DrawPath(&p,&loop);
+            PointF arrow[]={{cx+9,cy-6},{cx+4,cy-9},{cx+4,cy-3}};
+            fill(ink,arrow,3);
+            if(one)c.text(L"1",cx-3.6f,cy-6.4f,8,13,7.5f,ink,true,true);
         };
         auto hitAround=[&](int id,float cx,float half){if(v.hot==id)c.box(cx-half,cy-half,half*2,half*2,14,0xff2a2a2d);hit(id,cx-half,cy-half,half*2,half*2);};
         const Ink on=0xfff0ede7,off=0xff7f7d84;
         hitAround(PlayerShuffle,112,16);shuffleIcon(112,player.flags.valid&&player.flags.shuffle?on:off);
-        hitAround(PlayerPrevious,154,16);previousIcon(154,on);
+        hitAround(PlayerPrevious,154,16);skipIcon(154,cy,false,on);
         if(v.hot==PlayerPlay)c.box(181,106,38,38,19,0xfff7f5f0);
         c.box(181,107,38,38,19,v.hot==PlayerPlay?0xfff7f5f0:white);
         if(player.track.playing)pauseIcon(200,black);else playIcon(200,black);
         hit(PlayerPlay,181,107,38,38);
-        hitAround(PlayerNext,246,16);nextIcon(246,on);
+        hitAround(PlayerNext,246,16);skipIcon(246,cy,true,on);
         hitAround(PlayerLoop,288,16);repeatIcon(288,player.flags.valid&&player.flags.loop!=0?on:off,player.flags.valid&&player.flags.loop==2);
+        // Added after the transport targets: the time line's band starts below
+        // their hit boxes, and the last target wins any shared edge.
+        if(seekable)hit(PlayerSeek,music::ui::ProgressX-8,music::ui::ProgressY-4,music::ui::ProgressW+16,15);
 
         // YouTube volume. This is the page's own player volume, not the Windows
         // endpoint and not the per-app mixer. The number is the page's readback.

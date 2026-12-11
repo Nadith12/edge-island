@@ -278,11 +278,13 @@ std::wstring findPath(const std::wstring& text){
         size_t end=candidate.size();
         for(int attempt=0;attempt<32;++attempt){
             auto remainder=trimmed(candidate.substr(end));
-            if(!remainder.empty() && pathSeparator(remainder.front()))break;
+            // Never shorten a missing path inside a directory name containing
+            // spaces to an unrelated, existing sibling (e.g. "Work files\x").
+            if(remainder.find_first_of(L"\\/")!=std::wstring::npos)break;
             auto raw=trimPath(candidate.substr(0,end));
             auto p=trimPath(stripClosingQuote(raw,opener));
             std::wstring checked;bool dir{};
-            if(safePath(p,checked,dir))return checked;
+            if(safePath(p,checked,dir) && (remainder.empty() || !dir))return checked;
             if(!end)break;
             size_t cut=candidate.rfind(L' ',end-1);
             if(cut==std::wstring::npos || cut==0)break;

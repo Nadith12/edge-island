@@ -26,11 +26,14 @@ constexpr float ArtX = 30.f;
 constexpr float ArtY = 36.f;
 constexpr float ArtSize = 64.f;
 constexpr float TextX = 108.f;
+constexpr float PowerX = 290.f;
+// The text column stops 2 px before the power icon.
+constexpr float TextW = PowerX - TextX - 2.f;
 constexpr float SyncX = 320.f;
 constexpr float PaneX = 350.f;
 constexpr float HeaderY = 30.f;
 constexpr float HeaderSize = 26.f;
-constexpr float ProgressX = 108.f;
+constexpr float ProgressX = 76.f;
 constexpr float ProgressY = 148.f;
 constexpr float ProgressW = 248.f;
 constexpr float TransportY = 126.f;
@@ -104,6 +107,9 @@ bool checkTimedOut(bool active, ULONGLONG started, ULONGLONG now);
 void showCached();
 void playIndex(int index);
 void transport(Transport command);
+// Seeks the pane's own player to a fraction of the current track. The page
+// paints the target time during the drag; this sends the one seek on release.
+void seek(double fraction);
 void toggleShuffle();
 void cycleLoop();
 void togglePane();
@@ -143,6 +149,8 @@ int testOpenCount();
 int testPlayIndex();
 int testSelectedIndex();
 int testTransportAction();
+int testSeekCount();
+double testSeekFraction();
 int testShuffleCount();
 int testLoopCount();
 int testSyncCount();

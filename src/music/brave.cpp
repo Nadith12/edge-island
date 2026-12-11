@@ -2,6 +2,7 @@
 // list report. This module never modifies Brave: it launches the installed
 // executable with its own user-data-dir and reads files Brave already wrote.
 #include "music.h"
+#include "../profile.h"
 
 #include <audiopolicy.h>
 #include <mmdeviceapi.h>
@@ -629,20 +630,16 @@ Settings loadSettings() {
     value.paneLayout = GetPrivateProfileIntW(L"Music", L"PaneLayout", 0, ini.c_str());
     // A rect that does not overlap any display is a monitor change, not a place
     // to open a window: ignore it rather than putting the pane off-screen.
-    if (value.paneRect.right - value.paneRect.left >= 640 && value.paneRect.bottom - value.paneRect.top >= 480) {
-        RECT overlap{};
-        RECT virtualScreen{-32768, -32768, 32768, 32768};
-        if (IntersectRect(&overlap, &value.paneRect, &virtualScreen)) value.hasPaneRect = true;
-    }
+    value.hasPaneRect = LONGLONG(value.paneRect.right) - value.paneRect.left >= 640 &&
+                        LONGLONG(value.paneRect.bottom) - value.paneRect.top >= 480 &&
+                        MonitorFromRect(&value.paneRect, MONITOR_DEFAULTTONULL) != nullptr;
     if (value.profileDir.empty()) value.profileDir = defaultProfileDir();
     return value;
 }
 
 bool saveSettings(const Settings& value) {
     const std::wstring ini = joinPath(appDataDir(), L"music.ini");
-    std::error_code ec;
-    std::filesystem::create_directories(std::filesystem::path(ini).parent_path(), ec);
-    if(ec) return false;
+    if(!profile::prepare(ini)) return false;
     bool ok = true;
     auto put = [&](const wchar_t* key, const wchar_t* text) {
         if(!WritePrivateProfileStringW(L"Music", key, text, ini.c_str())) ok = false;
@@ -656,7 +653,7 @@ bool saveSettings(const Settings& value) {
     put(L"PanePid", panePid);
     put(L"GpuAccel", value.gpuAccel ? L"1" : L"0");
     put(L"Shuffle", value.shuffle ? L"1" : L"0");
-    wchar_t loop[8]{};
+    wchar_t loop[16]{};
     swprintf_s(loop, L"%d", value.loop);
     put(L"Loop", loop);
     if (value.volume >= 0) {

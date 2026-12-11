@@ -346,7 +346,7 @@ struct SessionImpl {
         ++dialogs;
     }
 
-    bool await(int id, Node* result, std::wstring& error, int timeoutMs, const std::wstring& sessionId) {
+    bool await(int id, Node* result, std::wstring& error, int timeoutMs) {
         ULONGLONG deadline = GetTickCount64() + ULONGLONG(timeoutMs);
         for (;;) {
             if (GetTickCount64() >= deadline) {
@@ -399,7 +399,7 @@ struct SessionImpl {
             error = L"DevTools send failed";
             return false;
         }
-        return await(id, result, error, timeoutMs, sessionId);
+        return await(id, result, error, timeoutMs);
     }
 };
 

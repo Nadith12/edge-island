@@ -1,6 +1,8 @@
+param([switch]$SkipBuild)
 $ErrorActionPreference='Stop'
 Set-Location -LiteralPath $PSScriptRoot
-if(!(Test-Path bin\EdgeIsland.exe)){& .\build.cmd;if($LASTEXITCODE){exit $LASTEXITCODE}}
+if(!$SkipBuild){& .\build.cmd;if($LASTEXITCODE){exit $LASTEXITCODE}}
+if(!(Test-Path -LiteralPath bin\EdgeIsland.exe -PathType Leaf)){throw 'Build EdgeIsland.exe first'}
 $kit=Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Directory | Where-Object {$_.Name -match '^10\.' -and (Test-Path "$($_.FullName)\x64\makeappx.exe")} | Sort-Object {[version]$_.Name} -Descending | Select-Object -First 1
 if(!$kit){throw 'Windows SDK tools required'}
 $build=Join-Path $PSScriptRoot 'build\desktop-setup'

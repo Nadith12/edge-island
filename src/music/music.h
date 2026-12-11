@@ -421,6 +421,10 @@ int freePort();
 Track paneTrack();
 // Transport drives the pane's own controls, the same ones a click reaches.
 bool transport(Transport command, std::wstring& note);
+// Moves the pane's own player to a fraction of the current track, clamped to
+// [0,1]. Uses the site player's seekTo when it exists, else the video's own
+// currentTime. Returns false with a note when the page has no seekable player.
+bool seek(double fraction, std::wstring& note);
 
 // The player's own shuffle and repeat state, read out of the page.
 struct PlayerFlags {

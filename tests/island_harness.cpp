@@ -1,9 +1,15 @@
 // Item 5 harness. It includes the real main.cpp so syncIslands, loadPreferences
 // and the brightness hit mapping are the production functions, not copies.
 #define EDGE_ISLAND_TEST_HOOKS
+#include "../src/apps.h"
+#include "private_desktop.h"
+static int centreCalls{};
+static NoticeRoute testCentre(){++centreCalls;return NoticeRoute::Shortcut;}
+#define openNotificationCentre testCentre
 #define wWinMain EdgeIslandProductionWinMain
 #include "../src/main.cpp"
 #undef wWinMain
+#undef openNotificationCentre
 #include "../src/monitor.h"
 
 #include <cstdio>
@@ -72,7 +78,10 @@ void setBrightnessTarget(const std::wstring& source) {
     harnessBrightnessTarget = source;
 }
 
-int main() {
+int main(int argc,char**) {
+    if(argc==1)return onPrivateDesktop();
+    if(!privateDesktop())return 2;
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     setvbuf(stdout, nullptr, _IONBF, 0);
     std::printf("start\n");
     GdiplusStartupInput gdiInput;
@@ -238,10 +247,24 @@ int main() {
     loadPreferences();
     check(!islandOnAllDisplays, "all-displays setting defaults off");
 
-    savePref(L"IslandAllDisplays", true);
+    { std::ofstream old(std::filesystem::path(iniPath),std::ios::binary);
+      old << "[Other]\r\nPreserved=1\r\n"; }
+    check(savePref(L"IslandAllDisplays", true),"first save succeeds when migrating existing ANSI settings");
     islandOnAllDisplays = false;
     loadPreferences();
     check(islandOnAllDisplays, "settings.ini round-trips the all-displays setting on restart");
+    check(GetPrivateProfileIntW(L"Other",L"Preserved",0,ini.c_str())==1,
+          "legacy INI conversion preserves unrelated sections");
+    saveCardValue(L"Widgets",L"City",L"東京 🏙");
+    readCardPreferences();
+    check(city==L"東京 🏙","city text survives a Unicode settings round trip");
+    city.clear();
+    check(std::abs(dock.scale-monitorScale(dock.monitor))<.001f,
+          "primary geometry reads the destination monitor scale");
+    check(!docksReady(1),"a window with no published frame cannot start taskbar replacement");
+    dock.frameReady=true;
+    check(docksReady(1) && !docksReady(2),"all attached monitors require a rendered dock");
+    dock.frameReady=false;
 
     // Real window creation/teardown. One extra island is expected for every
     // non-primary display; with a single-display machine the expected count is 0.
@@ -256,6 +279,8 @@ int main() {
     for (auto& extra : extraIslands) {
         extraHandles.push_back(extra->hwnd);
         check(IsWindow(extra->hwnd) != FALSE, "secondary island has a real window");
+        check(std::abs(extra->scale-monitorScale(extra->monitor))<.001f,
+              "secondary island scale belongs to its own display");
         check(!extra->device.empty(), "secondary island has a display device");
         check(!(extra->screen.dwFlags & MONITORINFOF_PRIMARY), "secondary island is not the primary display");
         check(extra->scale >= .75f, "secondary island has a usable DPI scale");
@@ -548,6 +573,7 @@ int main() {
     secondaryDock.device = L"\\\\?\\DISPLAY#ITEM5-NO-ISLAND";
     secondaryDock.screen = island.screen;
     invoke(secondaryDock, Bell, 0.f, 0.f);
+    check(centreCalls==1, "secondary bell requests the centre without sending live Windows keys");
     check(harnessCommands.empty(), "a secondary dock without an island does not leak a page action");
     check(page == Page::Network, "a secondary dock without an island leaves the current page alone");
 
@@ -555,10 +581,20 @@ int main() {
     // player page. The old close path only recognised the primary dock/island,
     // so an extra dock window ignored WM_CLOSE and left the process running.
     View extraDockView(Surface::Dock);
-    HWND extraDockWindow = CreateWindowExW(0, L"EdgeIsland.Native", L"Edge Island Taskbar Test",
+    HWND extraDockWindow = CreateWindowExW(WS_EX_LAYERED, L"EdgeIsland.Native", L"Edge Island Taskbar Test",
                                            WS_POPUP, 0, 0, 1, 1, nullptr, nullptr, instance, &extraDockView);
     check(extraDockWindow != nullptr, "a secondary dock window is created for the close check");
     if (extraDockWindow) {
+        extraDockView.visible=true;
+        extraDockView.screen=dock.screen;
+        extraDockView.scale=1.25f;
+        const bool previousFullscreen=fullscreen;
+        fullscreen=true;
+        render(extraDockView);
+        fullscreen=previousFullscreen;
+        RECT rendered{};GetWindowRect(extraDockWindow,&rendered);
+        check(extraDockView.width>1 && rendered.bottom-rendered.top==LONG(std::ceil(DockHeight*extraDockView.scale)),
+              "primary full screen does not block secondary dock rendering");
         MSG stale{};
         while (PeekMessageW(&stale, nullptr, WM_QUIT, WM_QUIT, PM_REMOVE)) {}
         proc(extraDockWindow, WM_CLOSE, 0, 0);
@@ -629,7 +665,8 @@ int main() {
     // Notification targets are validated before an executor can see them. The
     // hostile table includes the exact bare separator that reached Explorer.
     std::error_code tempError;
-    auto tempFolder=std::filesystem::temp_directory_path(tempError)/L"edge-island-item5-notice";
+    auto tempFolder=std::filesystem::temp_directory_path(tempError)/
+        (L"edge-island-notice-"+std::to_wstring(GetCurrentProcessId()));
     std::filesystem::create_directories(tempFolder,tempError);
     auto existingFile=tempFolder/L"existing target.txt";
     { std::ofstream out(existingFile,std::ios::binary|std::ios::trunc); out << "target"; }
@@ -662,6 +699,9 @@ int main() {
     rejectNotice(L"","empty notification is not launchable");
     rejectNotice(L"   \t  ","whitespace notification is not launchable");
     rejectNotice(missingPath,"non-existent notification path is not launchable");
+    std::filesystem::create_directory(tempFolder/L"Work",tempError);
+    rejectNotice((tempFolder/L"Work files"/L"missing.txt").wstring(),
+                 "missing path with spaces does not launch an existing sibling folder");
     rejectNotice(L"https://","truncated URL notification is not launchable");
     rejectNotice(L"https://www.","truncated www URL notification is not launchable");
     rejectNotice(L"https://example.com:80:90","multi-colon URL notification is not launchable");
@@ -1084,9 +1124,16 @@ int main() {
             Canvas canvas{graphics};
             drawCard(canvas);
         }
-        bool coverHit = false;
-        for (auto& hit : island.hits) if (hit.action == Music) coverHit = true;
+        bool coverHit = false, musicPrevious = false, musicToggle = false, musicNext = false;
+        for (auto& hit : island.hits) {
+            if (hit.action == Music) coverHit = true;
+            if (hit.action == Previous) musicPrevious = true;
+            if (hit.action == Toggle) musicToggle = true;
+            if (hit.action == Next) musicNext = true;
+        }
         check(coverHit, "the island's Music-page cover is a hit-testable Music entry point");
+        check(musicPrevious && musicToggle && musicNext,
+              "the Music tab's bar-and-triangle transport is hit-testable");
         page = Page::Network;
         check(fullHeight() == music::ui::PageHeight, "the Music page grows to the player's measured height");
         check(music::ui::PageHeight == 376.f, "the player page is the measured 376 px, down from 430");
@@ -1152,12 +1199,39 @@ int main() {
         island.height = music::ui::PageHeight;
         island.hot = 0;
         island.hits.clear();
+        int onLit = 0;
         {
             Bitmap surface(416, int(music::ui::PageHeight), PixelFormat32bppPARGB);
             Graphics graphics(&surface);
             Canvas canvas{graphics};
             drawCard(canvas);
+            for (int y = 114; y < 138; ++y)
+                for (int x = 105; x < 136; ++x) {
+                    Color px;
+                    surface.GetPixel(x, y, &px);
+                    if (px.GetRed() >= 200) ++onLit;
+                }
         }
+        int offLit = 0, offMid = 0;
+        {
+            auto offPlayer = player;
+            offPlayer.flags.shuffle = false;
+            music::ui::testSetState(offPlayer);
+            Bitmap surface(416, int(music::ui::PageHeight), PixelFormat32bppPARGB);
+            Graphics graphics(&surface);
+            Canvas canvas{graphics};
+            drawCard(canvas);
+            for (int y = 114; y < 138; ++y)
+                for (int x = 105; x < 136; ++x) {
+                    Color px;
+                    surface.GetPixel(x, y, &px);
+                    if (px.GetRed() >= 200) ++offLit;
+                    if (px.GetRed() >= 90) ++offMid;
+                }
+            music::ui::testSetState(player);
+        }
+        check(onLit > 30 && offLit < 5 && offMid > 30,
+              "the shuffle icon keeps its shape in both states and is brighter when on");
         auto playerHit = [&](int action) {
             for (auto& hit : island.hits) if (hit.action == action) return true;
             return false;
@@ -1175,10 +1249,14 @@ int main() {
         check(playerHit(PlayerSync) && playerHit(PlayerPane),
               "Sync and the pane button are hit-testable on the Music page");
         check(playerHit(PlayerVolume), "the YouTube volume control is hit-testable on the Music page");
+        check(playerHit(PlayerSeek), "the player's progress bar is a hit-testable time line");
         check(playerHit(PlayerSignInMusic) && playerHit(PlayerSignInVideo),
               "each origin's sign-in row is hit-testable on the Music page");
-        check(playerHit(PlayerQuitBrowser),
-              "the Quit browser control is present while a pane exists");
+        bool powerInHeader = false;
+        for (auto& hit : island.hits)
+            if (hit.action == PlayerQuitBrowser && hit.rect.Y > 20 && hit.rect.Y < 60) powerInHeader = true;
+        check(playerHit(PlayerQuitBrowser) && powerInHeader,
+              "the power control sits in the header while a pane exists");
         check(playerHit(PlayerRowFirst + 1) && playerHit(PlayerRowFirst + 3),
               "a signed-out page keeps three roller rows around its sign-in rows");
         check(!playerHit(PlayerRowFirst + 4), "the roller does not paint through the sign-in rows");
@@ -1251,6 +1329,37 @@ int main() {
         player.selected = 0;
         music::ui::testReset();
         music::ui::testSetState(player);
+        music::ui::seek(0.42);
+        check(music::ui::testSeekCount() == 1 &&
+                  std::abs(music::ui::testSeekFraction() - 0.42) < 1e-9 &&
+                  std::abs(music::ui::state().track.position - 0.42 * 120) < 1e-6,
+              "the time line claims the target at once and seeks the pane player");
+        {
+            const float barX = (island.width - music::ui::PageWidth) * .5f + music::ui::ProgressX;
+            const float half = barX + music::ui::ProgressW * .5f;
+            check(std::abs(playerSeekFractionAt(barX, island.width)) < 1e-6f &&
+                      std::abs(playerSeekFractionAt(half, island.width) - .5f) < 1e-4f &&
+                      playerSeekFractionAt(barX - 40.f, island.width) == 0.f &&
+                      playerSeekFractionAt(barX + music::ui::ProgressW + 40.f, island.width) == 1.f,
+                  "the time line maps the bar to a clamped fraction");
+            music::ui::testReset();
+            music::ui::testSetState(player);
+            check(beginPlayerSeek(barX + music::ui::ProgressW * .25f),
+                  "a press on the time line starts a seek drag");
+            updatePlayerSeek(barX + music::ui::ProgressW * .7f);
+            finishPlayerSeek(false);
+            check(music::ui::testSeekCount() == 1 &&
+                      std::abs(music::ui::testSeekFraction() - .7) < 1e-4,
+                  "one seek is sent on release at the dragged fraction");
+            beginPlayerSeek(half);
+            cancelPlayerSeek();
+            check(music::ui::testSeekCount() == 1, "cancelling a seek drag sends no seek");
+            music::ui::State closedPane = player;
+            closedPane.paneAlive = false;
+            music::ui::testSetState(closedPane);
+            check(!beginPlayerSeek(barX), "a closed pane cannot start a seek drag");
+            music::ui::testSetState(player);
+        }
         cardAction(PlayerPrevious);
         check(music::ui::testTransportAction() == int(music::Transport::Previous), "the page's previous control drives the previous transport command");
         cardAction(PlayerPlay);
@@ -1284,7 +1393,7 @@ int main() {
               "the volume control sets YouTube's volume, not the Windows endpoint");
         cardAction(PlayerQuitBrowser);
         check(music::ui::testQuitBrowserCount() == 1 && !music::ui::state().paneAlive,
-              "the Quit browser control ends the pane and then disappears");
+              "the power control ends the pane and then disappears");
         music::ui::testSetState(player);
 
         // The first-run state is a sign-in card, never a fake empty roller.
@@ -1301,7 +1410,9 @@ int main() {
         noPane.paneVisible = false;
         drawPlayer(noPane);
         check(!playerHit(PlayerQuitBrowser),
-              "the Quit browser control disappears when no pane exists");
+              "the power control disappears when no pane exists");
+        check(!playerHit(PlayerSeek),
+              "a closed pane leaves the time line as a picture, not a control");
         drawPlayer(player);
 
         // Anchor math: right first, then left, then below, all inside the work
@@ -1394,7 +1505,7 @@ int main() {
         unknown.library.busy = false;
         unknown.syncing = false;
         auto savedBrave = music::runtime::install();
-        music::runtime::install().exe = L"C:\test\brave.exe";
+        music::runtime::install().exe = LR"(C:\test\brave.exe)";
         drawPlayer(unknown);
         check(playerCardHit(PlayerSync) && playerCardHit(PlayerSignInMusic),
               "an unproven session offers a check and a sign-in instead of claiming signed out");
@@ -1489,8 +1600,10 @@ int main() {
             check(body.find("PlayerPlay") != std::string::npos, "the player transport is in the Network page body");
             check(body.find("L\"Both\"") != std::string::npos, "the playlist list paints its Both tag");
             check(body.find("L\"YouTube Music\"") != std::string::npos, "the playlist list paints its YouTube Music tag");
-            check(body.find("L\"Quit browser\"") != std::string::npos,
-                  "the pane control says Quit browser, not an ambiguous icon");
+            check(body.find("L\"Quit browser\"") == std::string::npos,
+                  "the pane closes with an icon, not a Quit browser text button");
+            check(body.find("0xe7e8") != std::string::npos,
+                  "the close control uses the Windows power glyph");
             check(body.find("YouTube is not signed in here") != std::string::npos, "the YouTube sign-in row is in the page body");
             check(body.find("L\"Sign in to YouTube Music\"") != std::string::npos,
                   "the first-run card asks for YouTube Music sign-in");
@@ -1562,6 +1675,14 @@ int main() {
                   runtimeText.find("SilentVolume") != std::string::npos &&
                   pageText.find("settlePlayerVolume()") != std::string::npos,
               "a silent remembered page volume settles to an audible one");
+        {
+            const size_t unmuteAt = runtimeText.find("if(want>0&&p.isMuted&&p.isMuted()&&p.unMute)p.unMute();");
+            const size_t setAt = runtimeText.find("p.setVolume(want);");
+            check(unmuteAt != std::string::npos && setAt != std::string::npos && unmuteAt < setAt &&
+                      runtimeText.find("if(vol>0&&p.isMuted&&p.isMuted()&&p.unMute)p.unMute();") !=
+                          std::string::npos,
+                  "a low page volume is set after unmute, because unmute restores the old level");
+        }
         check(runtimeText.find("ensurePane(request.mute, error, false)") != std::string::npos,
               "the playlist switch starts the one hidden pane when it is missing");
         check(runtimeText.find("beginMediaWarmUp") != std::string::npos &&
@@ -1618,13 +1739,20 @@ int main() {
         SetEnvironmentVariableW(L"EDGEISLAND_MUSIC_APPDATA", dir.c_str());
         music::Settings saved;
         saved.volume = 37;
+        saved.profileDir=dir+L"\\音楽";
+        saved.hasPaneRect=true;
+        saved.paneRect={28000,28000,29000,28700};
         music::saveSettings(saved);
         check(music::loadSettings().volume == 37, "the YouTube volume round-trips through music.ini");
+        check(music::loadSettings().profileDir==saved.profileDir,"Unicode player profile survives restart");
+        check(!music::loadSettings().hasPaneRect,"pane cannot restore onto an absent display");
+        saved.paneRect={0,0,800,600};
         saved.volume = -1;
         saved.paneLayout = 2;
         saved.paneOffsetX = 17;
         saved.paneOffsetY = -9;
         music::saveSettings(saved);
+        check(music::loadSettings().hasPaneRect,"visible player bounds survive restart");
         check(music::loadSettings().volume == -1, "an unset YouTube volume stays unset on disk");
         check(music::loadSettings().paneLayout == 2 && music::loadSettings().paneOffsetX == 17 &&
                   music::loadSettings().paneOffsetY == -9,
@@ -1632,6 +1760,58 @@ int main() {
         SetEnvironmentVariableW(L"EDGEISLAND_MUSIC_APPDATA", nullptr);
         std::error_code ec;
         std::filesystem::remove_all(dir, ec);
+    }
+
+    // Live taskbar previews: one card per window, a bounded strip, a separate
+    // close target, and placement that follows the button and the work area.
+    {
+        RECT work{0,0,1920,1040};
+        RECT anchor{500,1000,560,1056};
+        auto layout=preview::layoutFor(anchor,work,3,1.f);
+        check(layout.shown==3 && layout.hidden==0 && layout.cards.size()==3,
+              "one preview card per window of the hovered app");
+        check(layout.window.top+layout.height<=anchor.top,
+              "the preview sits above the taskbar button");
+        check(std::abs((layout.window.left+layout.window.right)/2-(anchor.left+anchor.right)/2)<=1,
+              "the preview is centred on its button");
+        check(layout.cards.front().left>=0 && layout.cards.back().right<=layout.width &&
+                  layout.cards.front().top>=0 && layout.cards.back().bottom<=layout.height,
+              "every preview card is inside its popup");
+        POINT close{(layout.closes[1].left+layout.closes[1].right)/2,(layout.closes[1].top+layout.closes[1].bottom)/2};
+        check(preview::closeAt(layout,close)==1,"a preview x belongs to its own card");
+        check(preview::cardAt(layout,close)==-1,"the preview x never activates the window");
+        check(layout.closes[1].right-layout.closes[1].left>=28 &&
+                  layout.closes[1].bottom-layout.closes[1].top>=24,
+              "the preview x hit area is comfortably larger than its glyph");
+        POINT body{layout.cards[1].left+24,layout.cards[1].top+12};
+        check(preview::cardAt(layout,body)==1,"the card body activates its own window");
+        auto many=preview::layoutFor(anchor,work,8,1.f);
+        check(many.shown==5 && many.hidden==3 && many.cards.size()==5 && many.height>layout.height,
+              "a grouped button shows five cards and summarises the rest as +N more");
+        auto top=preview::layoutFor({500,0,560,56},work,2,1.f);
+        check(top.below && top.window.top>=56,
+              "a button at the top edge puts the preview below it");
+        auto edge=preview::layoutFor({1890,1000,1920,1056},work,3,1.f);
+        check(edge.window.right<=work.right && edge.window.left>=work.left,
+              "the preview is clamped inside the work area at the screen edge");
+        auto scaled=preview::layoutFor(anchor,{0,0,2560,1400},3,1.5f);
+        check(scaled.height>=int(layout.height*1.45f) && scaled.height<=int(layout.height*1.55f) &&
+                  scaled.window.bottom<=anchor.top,
+              "the preview follows the display dpi and still clears the button");
+        auto empty=preview::layoutFor(anchor,work,0,1.f);
+        check(empty.shown==0 && empty.cards.empty() && empty.width>0 && empty.height>0,
+              "a hover with no windows can never produce an empty or stuck popup");
+        std::ifstream previewSource("src/preview.cpp",std::ios::binary);
+        std::string previewText((std::istreambuf_iterator<char>(previewSource)),std::istreambuf_iterator<char>());
+        check(previewText.find("DwmRegisterThumbnail")!=std::string::npos &&
+                  previewText.find("DWM_TNP_SOURCECLIENTAREAONLY")!=std::string::npos,
+              "live previews are DWM thumbnails, not screenshots");
+        check(previewText.find("PostMessageW(window,WM_CLOSE,0,0)")!=std::string::npos &&
+                  previewText.find("TerminateProcess")==std::string::npos,
+              "the preview x posts a normal WM_CLOSE and never kills the app");
+        check(previewText.find("HoverDelay=350")!=std::string::npos &&
+                  previewText.find("LeaveGrace=240")!=std::string::npos,
+              "the preview waits for a deliberate hover and forgives the travel to it");
     }
 
     ini.clear();

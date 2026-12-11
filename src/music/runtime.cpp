@@ -102,12 +102,15 @@ std::wstring documentScriptSource() {
               L"var p=document.querySelector('#movie_player');"
               L"var state=(p&&p.getPlayerState)?p.getPlayerState():99;"
               L"var vol=typeof window.__eimVolume==='number'?window.__eimVolume:-1;"
-              L"if(vol>=0&&p&&p.setVolume&&!window.__eimVolumeApplied){try{p.setVolume(vol);"
-              L"if(vol>0&&p.unMute)p.unMute();"
+              L"if(vol>=0&&p&&p.setVolume&&!window.__eimVolumeApplied){try{"
+              // Unmute first: on this player unmute restores its old 5 percent,
+              // so calling it after the set would undo a lower saved volume.
+              L"if(vol>0&&p.isMuted&&p.isMuted()&&p.unMute)p.unMute();"
+              L"p.setVolume(vol);"
               L"if(typeof p.getVolume!=='function'||Math.abs(p.getVolume()-vol)<1)window.__eimVolumeApplied=1;}catch(e){}}"
               L"if(vol>=0&&!window.__eimVolumeApplied&&!window.__eimVolumeFallback&&attempts>=8){"
               L"try{var slider=document.querySelector('ytmusic-player-bar #volume-slider,ytmusic-player-bar .volume-slider,#volume-slider');"
-              L"if(slider){slider.value=vol;slider.dispatchEvent(new Event('input',{bubbles:true}));"
+              L"if(slider){if(vol>0&&p&&p.isMuted&&p.isMuted()&&p.unMute)p.unMute();slider.value=vol;slider.dispatchEvent(new Event('input',{bubbles:true}));"
               L"slider.dispatchEvent(new Event('change',{bubbles:true}));window.__eimVolumeFallback=1;}}catch(e){}}"
               // Do not begin playback at YouTube's default volume while a saved
               // page volume is still being applied. After a bounded wait, leave
@@ -140,6 +143,27 @@ std::atomic<unsigned long long> operationStarted{};
 std::atomic<DWORD> audioClearedPid{};
 constexpr unsigned long long OperationDeadlineMs = 35000;
 
+// The full setup script is for a document that is still loading. Running it in
+// a page that is already playing would also press play, shuffle and repeat,
+// and that can move the person to a different track. A live page gets only its
+// variables and the beforeunload guard, neither of which changes playback.
+std::wstring liveDocumentScript() {
+    wchar_t prefs[192]{};
+    // Only the number, never __eimVolumeApplied: a document that loaded between
+    // the volume change and this write still has to apply the saved volume in
+    // its own setup interval.
+    swprintf_s(prefs, L"window.__eimPrefs={shuffle:%d,loop:%d};window.__eimVolume=%d;",
+               currentSettings.shuffle ? 1 : 0, currentSettings.loop, currentSettings.volume);
+    std::wstring source = prefs;
+    source += L"try{var add=EventTarget.prototype.addEventListener;"
+              L"EventTarget.prototype.addEventListener=function(t,f,o){"
+              L"if(t==='beforeunload')return;return add.call(this,t,f,o);};"
+              L"try{Object.defineProperty(window,'onbeforeunload',{configurable:true,"
+              L"get:function(){return null;},set:function(){}});}catch(e){}"
+              L"}catch(e){}";
+    return source;
+}
+
 bool armDocumentScript(bool force) {
     if (!currentSession.isOpen()) return false;
     if (documentArmed && !force) return true;
@@ -154,7 +178,7 @@ bool armDocumentScript(bool force) {
         documentScriptId.clear();
     }
     const std::string params =
-        "{\"source\":" + cdp::jsonString(documentScriptSource()) + ",\"runImmediately\":true}";
+        "{\"source\":" + cdp::jsonString(documentScriptSource()) + "}";
     // The script is plain ASCII, so widening byte by byte is exact.
     const std::wstring wide(params.begin(), params.end());
     std::string result;
@@ -168,6 +192,9 @@ bool armDocumentScript(bool force) {
             documentScriptId.assign(result.begin() + at + key.size(), result.begin() + end);
     }
     documentArmed = true;
+    // The page that is already open must never run the setup script.
+    std::wstring live, liveError;
+    currentSession.evaluate(liveDocumentScript(), &live, liveError, 2000);
     return true;
 }
 
@@ -798,14 +825,18 @@ bool setPlayerVolume(int percent, int& actual, std::wstring& note) {
     const std::wstring script =
         L"(function(){var want=" + std::to_wstring(percent) + L";"
         L"var p=document.querySelector('#movie_player');var path='none',got=-1;"
-        L"if(p&&p.setVolume&&p.getVolume){try{p.setVolume(want);"
-        L"if(want>0&&p.unMute)p.unMute();got=Math.round(p.getVolume());"
-        L"if(Math.abs(got-want)<=2)path='api';}catch(e){}}"
+        L"if(p&&p.setVolume&&p.getVolume){try{"
+        // Unmute first: on this player unmute restores its old 5 percent, so
+        // calling it after the set makes every value below 5 read back as 5.
+        L"if(want>0&&p.isMuted&&p.isMuted()&&p.unMute)p.unMute();"
+        L"p.setVolume(want);got=Math.round(p.getVolume());"
+        L"if(got===want)path='api';}catch(e){}}"
         L"if(path==='none'){var s=document.querySelector('ytmusic-player-bar #volume-slider,"
         L"ytmusic-player-bar tp-yt-paper-slider#volume-slider,#volume-slider,tp-yt-paper-slider#volume-slider');"
-        L"if(s){try{s.value=want;"
+        L"if(s){try{"
+        L"if(want>0){var v=document.querySelector('video');if(v)v.muted=false;if(p&&p.isMuted&&p.isMuted()&&p.unMute)p.unMute();}"
+        L"s.value=want;"
         L"['value-change','change','input'].forEach(function(n){s.dispatchEvent(new CustomEvent(n,{bubbles:true,detail:{value:want}}));});"
-        L"if(want>0){var v=document.querySelector('video');if(v)v.muted=false;if(p&&p.unMute)p.unMute();}"
         L"path='slider';got=(p&&p.getVolume)?Math.round(p.getVolume()):Math.round(Number(s.value));}catch(e){}}}"
         L"return path+'|'+got;})()";
     std::wstring result, error;
@@ -820,10 +851,12 @@ bool setPlayerVolume(int percent, int& actual, std::wstring& note) {
     }
     const int path = fields[0] == L"slider" ? 1 : 0;
     actual = _wtoi(fields[1].c_str());
-    // The site can apply a slider change on its own tick. Read the player again
-    // after a short settle so the number shown is the page's, not our request.
-    if (std::abs(actual - percent) > 2) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    // The site can apply a slider change on its own tick, and a busy page can
+    // answer with the old value once. Read the player a few times, then require
+    // the page's own number: a two-level tolerance used to accept an old 5
+    // percent reading for a 3 or 4 percent request, which looked like a floor.
+    for (int tries = 0; tries < 3 && actual != percent; ++tries) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
         std::wstring read;
         if (currentSession.evaluate(
                 L"(function(){var p=document.querySelector('#movie_player');"
@@ -836,7 +869,7 @@ bool setPlayerVolume(int percent, int& actual, std::wstring& note) {
     swprintf_s(step, L"volume.set path=%ls want=%d read=%d",
                path ? L"slider" : L"api", percent, actual);
     trace(step);
-    if (actual < 0 || std::abs(actual - percent) > 2) {
+    if (actual != percent) {
         note = path ? L"YouTube Music's volume slider did not move." : L"YouTube refused the player volume change.";
         return false;
     }
@@ -885,6 +918,8 @@ bool settlePlayerVolume() {
 
 void rearmDocumentScript() {
     std::lock_guard<std::recursive_mutex> operation(operationGate);
+    // New documents get the volume through their setup script. The page that is
+    // already open gets only its variables: the volume itself was applied above.
     armDocumentScript(true);
 }
 
@@ -974,6 +1009,30 @@ bool transport(Transport command, std::wstring& note) {
     }
     note = result == L"none" ? stale(L"no player") : L"pane player";
     return result != L"none";
+}
+
+bool seek(double fraction, std::wstring& note) {
+    const double target = std::clamp(fraction, 0.0, 1.0);
+    // The site player's seekTo is the same path a click on the time line takes;
+    // the raw video is the fallback for a plain YouTube watch page.
+    const std::wstring script =
+        L"(function(){var v=document.querySelector('video');"
+        L"if(!v||!isFinite(v.duration)||v.duration<=0)return 'none';"
+        L"var t=v.duration*" + std::to_wstring(target) + L";"
+        L"var p=document.querySelector('#movie_player');"
+        L"if(p&&p.seekTo)p.seekTo(t,true);else v.currentTime=t;"
+        L"return 'seek';})()";
+    std::wstring result;
+    if (!paneScript(script, result)) {
+        note = stale(L"pane not connected");
+        return false;
+    }
+    if (result != L"seek") {
+        note = stale(L"no player");
+        return false;
+    }
+    note = L"pane player";
+    return true;
 }
 
 namespace {

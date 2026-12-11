@@ -8,6 +8,7 @@
 #include <windowsx.h>
 #include <commctrl.h>
 #include <shlwapi.h>
+#include <shellapi.h>
 #include "paint.h"
 #include "os.h"
 using Microsoft::WRL::ComPtr;
@@ -15,26 +16,35 @@ namespace {
 HANDLE guard{},stop{};
 std::wstring stopName(DWORD pid){return L"Local\\EdgeIsland.Taskbar."+std::to_wstring(pid);}
 std::wstring crashName(DWORD pid){return L"Local\\EdgeIsland.Crashed."+std::to_wstring(pid);}
-struct Hidden {HWND window;DWORD pid;};
-std::vector<Hidden> hidden;
+std::wstring readyName(DWORD pid){return L"Local\\EdgeIsland.Ready."+std::to_wstring(pid);}
+// Both processes can recover this marker, even if one dies between hide and
+// cleanup. A new window reusing the same HWND does not inherit properties.
+constexpr wchar_t ownerProperty[]=L"EdgeIsland.Taskbar.Owner";
+DWORD guardParent{};
+bool takeoverFailed{};
 bool isBar(HWND w){
     wchar_t cls[64]{};GetClassNameW(w,cls,64);
     return !wcscmp(cls,L"Shell_TrayWnd") || !wcscmp(cls,L"Shell_SecondaryTrayWnd");
 }
-BOOL CALLBACK hideBar(HWND w,LPARAM){
-    // Edge Island draws a custom dock on every display, so hide both Windows bars.
-    if(!isBar(w) || !IsWindowVisible(w)) return TRUE;
+bool shellBar(HWND w){
+    if(!isBar(w))return false;
     DWORD pid{},shell{};GetWindowThreadProcessId(w,&pid);GetWindowThreadProcessId(GetShellWindow(),&shell);
-    if(!shell || pid!=shell) return TRUE;
-    if(std::none_of(hidden.begin(),hidden.end(),[&](auto& h){return h.window==w && h.pid==pid;}))
-        hidden.push_back({w,pid});
-    ShowWindowAsync(w,SW_HIDE);return TRUE;
+    return shell && pid==shell;
 }
-BOOL CALLBACK showBar(HWND w,LPARAM){
-    if(!isBar(w) || IsWindowVisible(w)) return TRUE;
-    DWORD pid{},shell{};GetWindowThreadProcessId(w,&pid);GetWindowThreadProcessId(GetShellWindow(),&shell);
-    if(!shell || pid!=shell) return TRUE;
-    ShowWindowAsync(w,SW_SHOWNOACTIVATE);return TRUE;
+BOOL CALLBACK hideBar(HWND w,LPARAM){
+    if(!guardParent || !IsWindowVisible(w) || !shellBar(w))return TRUE;
+    auto owner=HANDLE(ULONG_PTR(guardParent));
+    if(!SetPropW(w,ownerProperty,owner) || !ShowWindowAsync(w,SW_HIDE)){
+        if(IsWindow(w))takeoverFailed=true;
+        return FALSE;
+    }
+    return TRUE;
+}
+BOOL CALLBACK showBar(HWND w,LPARAM parent){
+    // Queue a show even if an earlier async hide is still pending.
+    if(isBar(w) && GetPropW(w,ownerProperty)==HANDLE(parent) &&
+       ShowWindowAsync(w,SW_SHOWNOACTIVATE))RemovePropW(w,ownerProperty);
+    return TRUE;
 }
 void CALLBACK onShow(HWINEVENTHOOK,DWORD,HWND w,LONG object,LONG child,DWORD,DWORD){
     if(object==OBJID_WINDOW && child==CHILDID_SELF) hideBar(w,0);
@@ -187,12 +197,19 @@ LRESULT CALLBACK trayButtonProc(HWND w,UINT msg,WPARAM wp,LPARAM lp,UINT_PTR,DWO
         HDC dc=msg==WM_PAINT?BeginPaint(w,&ps):reinterpret_cast<HDC>(wp);
         {Graphics g(dc);g.SetSmoothingMode(SmoothingModeAntiAlias);g.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
          g.SetInterpolationMode(InterpolationModeHighQualityBicubic);g.SetPixelOffsetMode(PixelOffsetModeHalf);g.Clear(Color(black));Canvas c{g};float u=float(unit);
-         if(hovered==int(index))c.box(2,2,u-4,u-4,9,tile);
-         auto& b=buttons[index];if(b.image)g.DrawImage(b.image.get(),u*.26f,u*.26f,u*.48f,u*.48f);
+         float pad=u/18.f;
+         if(hovered==int(index))c.box(pad,pad,u-2*pad,u-2*pad,u/4,tile);
+         auto& b=buttons[index];if(b.image){
+             int side=MulDiv(16,unit,36),offset=(unit-side)/2;
+             int width=int(b.image->GetWidth()),height=int(b.image->GetHeight());
+             if(width==side && height==side)g.SetInterpolationMode(InterpolationModeNearestNeighbor);
+             g.DrawImage(b.image.get(),Rect(offset,offset,side,side),0,0,width,height,UnitPixel);
+         }
          else if(StrStrIW(b.name.c_str(),L"Bluetooth")){c.box(u*.30f,u*.26f,u*.40f,u*.48f,6,0xff2479ce);c.glyph(0xe702,0,0,u,u,u*.32f);}
-         else c.text(b.name.substr(0,2),0,0,u,u,13,white,true,true);
+         else if(b.name.starts_with(L"Tray icon "))c.glyph(0xe71d,0,0,u,u,u*.45f,muted);
+         else c.text(b.name.substr(0,2),0,0,u,u,u*.36f,white,true,true);
          if(GetFocus()==w && hovered<0){
-             GraphicsPath path;roundPath(path,2,2,u-4,u-4,9);Pen pen(Color(0x9affffff),1.f);g.DrawPath(&pen,&path);
+             GraphicsPath path;roundPath(path,pad,pad,u-2*pad,u-2*pad,u/4);Pen pen(Color(0x9affffff),u/36.f);g.DrawPath(&pen,&path);
          }}
         if(msg==WM_PAINT)EndPaint(w,&ps);return 0;
     }
@@ -213,6 +230,7 @@ LRESULT CALLBACK trayButtonProc(HWND w,UINT msg,WPARAM wp,LPARAM lp,UINT_PTR,DWO
         return 0;
     }
     if(msg==WM_KEYDOWN && wp==VK_ESCAPE){hideDrawer();return 0;}
+    if(msg==WM_KEYDOWN && wp==VK_RETURN){activateTrayButton(int(index),false);return 0;}
     return DefSubclassProc(w,msg,wp,lp);
 }
 LRESULT CALLBACK drawerProc(HWND w,UINT msg,WPARAM wp,LPARAM lp){
@@ -268,7 +286,7 @@ LRESULT CALLBACK drawerProc(HWND w,UINT msg,WPARAM wp,LPARAM lp){
         return 0;
     }
     case WM_KEYDOWN:if(wp==VK_ESCAPE)hideDrawer();else if(wp==VK_RETURN)activateTrayButton(hovered,false);
-        else if(!buttons.empty()){
+        else if(!buttons.empty() && (wp==VK_UP || wp==VK_DOWN || wp==VK_LEFT || wp==VK_RIGHT || wp==VK_TAB)){
             int current=-1;HWND focus=GetFocus();
             for(int n=0;n<int(trayControls.size());++n)if(trayControls[n]==focus){current=n;break;}
             int step=wp==VK_UP?-columns:wp==VK_DOWN?columns:wp==VK_LEFT?-1:1;
@@ -279,7 +297,7 @@ LRESULT CALLBACK drawerProc(HWND w,UINT msg,WPARAM wp,LPARAM lp){
     }
     return DefWindowProcW(w,msg,wp,lp);
 }
-struct IconRecord {std::wstring key,tip,exe,guid;};
+struct IconRecord {std::wstring key,tip,exe,guid;FILETIME updated{};};
 std::wstring regText(HKEY key,const wchar_t* name){
     DWORD bytes{};if(RegGetValueW(key,nullptr,name,RRF_RT_REG_SZ,nullptr,nullptr,&bytes)!=ERROR_SUCCESS || bytes<2 || bytes>65536)return {};
     std::wstring value(bytes/2,0);
@@ -295,20 +313,18 @@ std::vector<IconRecord> iconIndex(){
     HKEY base{};
     if(RegOpenKeyExW(HKEY_CURRENT_USER,L"Control Panel\\NotifyIconSettings",0,KEY_READ,&base)!=ERROR_SUCCESS)return index;
     for(DWORD i=0;;++i){
-        wchar_t name[100]{};DWORD len=100;auto result=RegEnumKeyExW(base,i,name,&len,nullptr,nullptr,nullptr,nullptr);
+        wchar_t name[100]{};DWORD len=100;FILETIME updated{};
+        auto result=RegEnumKeyExW(base,i,name,&len,nullptr,nullptr,nullptr,&updated);
         if(result==ERROR_NO_MORE_ITEMS)break;if(result!=ERROR_SUCCESS)break;
         HKEY item{};if(RegOpenKeyExW(base,name,0,KEY_QUERY_VALUE,&item)!=ERROR_SUCCESS)continue;
         auto exe=regText(item,L"ExecutablePath");auto pos=exe.find_last_of(L"\\/");
         if(pos!=exe.npos)exe.erase(0,pos+1);pos=exe.find_last_of(L'.');if(pos!=exe.npos)exe.resize(pos);
-        index.push_back({name,regText(item,L"InitialTooltip"),exe,regText(item,L"IconGuid")});RegCloseKey(item);
+        index.push_back({name,regText(item,L"InitialTooltip"),exe,regText(item,L"IconGuid"),updated});RegCloseKey(item);
     }
     RegCloseKey(base);return index;
 }
-std::unique_ptr<Gdiplus::Bitmap> savedImage(const std::vector<IconRecord>& index,std::wstring& name,const std::wstring& automationId){
-    // The NotifyIconSettings snapshot store is a Windows 11 addition. On 10,
-    // keep using the live UIA rect and screen capture instead of reading a
-    // registry key that cannot exist.
-    if(!os::supportsNotifyIconSnapshots())return {};
+const IconRecord* matchIcon(const std::vector<IconRecord>& index,const std::wstring& name,
+                            const std::wstring& automationId,const RECT& bounds){
     const IconRecord* best{};int score=0;
     for(auto& item:index){
         int n=0;
@@ -317,17 +333,38 @@ std::unique_ptr<Gdiplus::Bitmap> savedImage(const std::vector<IconRecord>& index
         else if(item.tip.size()>=3 && name.size()>=3 && (StrStrIW(name.c_str(),item.tip.c_str()) || StrStrIW(item.tip.c_str(),name.c_str())))n=70;
         else if(item.exe.size()>=3 && StrStrIW(name.c_str(),item.exe.c_str()))n=50;
         else if(!_wcsicmp(item.exe.c_str(),L"SecurityHealthSystray") && StrStrIW(name.c_str(),L"Windows Security"))n=85;
-        if(n>score){score=n;best=&item;}
+        else if(!_wcsicmp(item.exe.c_str(),L"lghub_system_tray") && StrStrIW(name.c_str(),L"G HUB"))n=85;
+        else if(!_wcsicmp(item.exe.c_str(),L"EdgeIsland") && StrStrIW(name.c_str(),L"Edge Island"))n=85;
+        if(n>score || (best && n==score && CompareFileTime(&item.updated,&best->updated)>0)){
+            score=n;best=&item;
+        }
     }
+    // Anonymous buttons sometimes expose no usable tooltip or automation ID.
+    // Only accept a cached GUID that Explorer locates inside this live button.
+    if(!best && !IsRectEmpty(&bounds)){
+        for(auto& item:index){
+            NOTIFYICONIDENTIFIER id{sizeof(id)};RECT icon{};
+            if(item.guid.empty() || FAILED(CLSIDFromString(item.guid.c_str(),&id.guidItem)) ||
+               IsEqualGUID(id.guidItem,GUID_NULL))continue;
+            if(SUCCEEDED(Shell_NotifyIconGetRect(&id,&icon)) && !IsRectEmpty(&icon) &&
+               PtInRect(&bounds,{(icon.left+icon.right)/2,(icon.top+icon.bottom)/2}))return &item;
+        }
+    }
+    return best;
+}
+std::unique_ptr<Gdiplus::Bitmap> savedImage(const std::vector<IconRecord>& index,std::wstring& name,
+                                           const std::wstring& automationId,const RECT& bounds){
+    auto best=matchIcon(index,name,automationId,bounds);
     if(!best)return {};
     auto sub=L"Control Panel\\NotifyIconSettings\\"+best->key;DWORD n{};
     if(RegGetValueW(HKEY_CURRENT_USER,sub.c_str(),L"IconSnapshot",RRF_RT_REG_BINARY,nullptr,nullptr,&n)!=ERROR_SUCCESS || n<8 || n>1048576)return {};
     std::vector<BYTE> bytes(n);
     if(RegGetValueW(HKEY_CURRENT_USER,sub.c_str(),L"IconSnapshot",RRF_RT_REG_BINARY,nullptr,bytes.data(),&n)!=ERROR_SUCCESS)return {};
     ComPtr<IStream> stream;stream.Attach(SHCreateMemStream(bytes.data(),n));if(!stream)return {};
-    Gdiplus::Bitmap raw(stream.Get());if(raw.GetLastStatus()!=Gdiplus::Ok || !raw.GetWidth() || raw.GetWidth()>1024 || raw.GetHeight()>1024)return {};
-    auto image=std::make_unique<Gdiplus::Bitmap>(32,32,PixelFormat32bppPARGB);
-    Gdiplus::Graphics g(image.get());g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);g.DrawImage(&raw,0,0,32,32);
+    Gdiplus::Bitmap raw(stream.Get());
+    if(raw.GetLastStatus()!=Gdiplus::Ok || !raw.GetWidth() || raw.GetWidth()>1024 || raw.GetWidth()!=raw.GetHeight())return {};
+    auto image=std::unique_ptr<Gdiplus::Bitmap>(raw.Clone(0,0,int(raw.GetWidth()),int(raw.GetHeight()),PixelFormat32bppPARGB));
+    if(!image || image->GetLastStatus()!=Gdiplus::Ok)return {};
     if(name.empty())name=best->tip.empty()?best->exe:best->tip;return image;
 }
 // Explorer can expose its XAML accessibility tree only through a child HWND.
@@ -357,7 +394,7 @@ bool collectTray(HWND fly){
     }
     if(!els || !count)return false;
     RECT fr{};GetWindowRect(fly,&fr);
-    auto index=iconIndex();HDC desktop=GetDC(nullptr);
+    auto index=iconIndex();HDC desktop=os::supportsNotifyIconSnapshots()?nullptr:GetDC(nullptr);
     for(int i=0;i<count;++i){
         TrayButton b;if(FAILED(els->GetElement(i,&b.element)))continue;
         BSTR name{};b.element->get_CurrentName(&name);if(name)b.name=name;SysFreeString(name);
@@ -367,18 +404,21 @@ bool collectTray(HWND fly){
         // Explorer's own icon snapshot is square and settled; screen-capturing the
         // flyout while its open animation is staggered put some icons off-centre.
         BSTR id{};b.element->get_CurrentAutomationId(&id);
-        b.image=savedImage(index,b.name,id?id:L"");SysFreeString(id);
-        if(!b.image){
-            int side=std::max(1,std::min({int(b.rect.right-b.rect.left),int(b.rect.bottom-b.rect.top),int(GetDpiForWindow(fly)*30/96)}));
+        b.image=savedImage(index,b.name,id?id:L"",b.rect);SysFreeString(id);
+        if(!b.image && desktop && !IsRectEmpty(&b.rect)){
+            int side=std::min({int(b.rect.right-b.rect.left),int(b.rect.bottom-b.rect.top),MulDiv(16,GetDpiForWindow(fly),96)});
             if(PtInRect(&fr,{cx,cy}) && GetAncestor(WindowFromPoint({cx,cy}),GA_ROOT)==fly){
-                b.image=std::make_unique<Gdiplus::Bitmap>(side,side,PixelFormat32bppRGB);
-                Gdiplus::Graphics g(b.image.get());HDC dc=g.GetHDC();BitBlt(dc,0,0,side,side,desktop,cx-side/2,cy-side/2,SRCCOPY);g.ReleaseHDC(dc);
+                auto image=std::make_unique<Gdiplus::Bitmap>(side,side,PixelFormat32bppRGB);
+                Gdiplus::Graphics g(image.get());HDC dc=g.GetHDC();
+                if(dc && BitBlt(dc,0,0,side,side,desktop,cx-side/2,cy-side/2,SRCCOPY))b.image=std::move(image);
+                if(dc)g.ReleaseHDC(dc);
             }
         }
         if(b.name.empty())b.name=L"Tray icon "+std::to_wstring(i+1);
         buttons.push_back(std::move(b));
     }
-    ReleaseDC(nullptr,desktop);return !buttons.empty();
+    if(desktop)ReleaseDC(nullptr,desktop);
+    return !buttons.empty();
 }
 }
 bool replaceTaskbars(int recoveryAttempt){
@@ -386,50 +426,68 @@ bool replaceTaskbars(int recoveryAttempt){
     restoreTaskbars();
     auto pid=GetCurrentProcessId();
     stop=CreateEventW(nullptr,TRUE,FALSE,stopName(pid).c_str());
-    if(!stop) return false;
+    if(!stop)return false;
+    if(GetLastError()==ERROR_ALREADY_EXISTS){CloseHandle(stop);stop=nullptr;return false;}
+    HANDLE ready=CreateEventW(nullptr,TRUE,FALSE,readyName(pid).c_str());
+    if(!ready || GetLastError()==ERROR_ALREADY_EXISTS){
+        if(ready)CloseHandle(ready);
+        CloseHandle(stop);stop=nullptr;return false;
+    }
     wchar_t path[32768]{};GetModuleFileNameW(nullptr,path,ARRAYSIZE(path));
     std::wstring command=L"\""+std::wstring(path)+L"\" --taskbar-guard "+std::to_wstring(pid)+L" "+std::to_wstring(recoveryAttempt);
     STARTUPINFOW si{sizeof(si)};PROCESS_INFORMATION pi{};
     if(!CreateProcessW(path,command.data(),nullptr,nullptr,FALSE,CREATE_NO_WINDOW,nullptr,nullptr,&si,&pi)){
-        CloseHandle(stop);stop=nullptr;return false;
+        CloseHandle(ready);CloseHandle(stop);stop=nullptr;return false;
     }
-    CloseHandle(pi.hThread);guard=pi.hProcess;return true;
+    CloseHandle(pi.hThread);guard=pi.hProcess;
+    HANDLE startup[]={guard,ready};
+    DWORD result=WaitForMultipleObjects(2,startup,FALSE,3000);
+    CloseHandle(ready);
+    if(result==WAIT_OBJECT_0+1 && taskbarGuardRunning())return true;
+    restoreTaskbars();return false;
 }
 bool taskbarGuardRunning(){
     return guard && WaitForSingleObject(guard,0)==WAIT_TIMEOUT;
 }
 void restoreTaskbars(){
+    if(!guard && !stop)return;
     if(stop) SetEvent(stop);
     if(guard){WaitForSingleObject(guard,3000);CloseHandle(guard);guard=nullptr;}
     if(stop){CloseHandle(stop);stop=nullptr;}
     // The guard restores bars it hid, but it may already be gone (closed or killed)
     // when the app exits or taskbar replacement is turned off. Never leave the stock
     // taskbar hidden in that case.
-    EnumWindows(showBar,0);
+    EnumWindows(showBar,GetCurrentProcessId());
 }
 int guardTaskbars(DWORD parent,int recoveryAttempt){
     HANDLE signals[]={OpenProcess(SYNCHRONIZE|PROCESS_QUERY_LIMITED_INFORMATION,FALSE,parent),
                       OpenEventW(SYNCHRONIZE,FALSE,stopName(parent).c_str())};
-    if(!signals[0] || !signals[1]) return 1;
+    auto ready=OpenEventW(EVENT_MODIFY_STATE,FALSE,readyName(parent).c_str());
+    auto reject=[&]{
+        if(ready)CloseHandle(ready);
+        for(auto signal:signals)if(signal)CloseHandle(signal);
+        return 1;
+    };
+    if(!signals[0] || !signals[1] || !ready)return reject();
     wchar_t ours[32768]{},theirs[32768]{};DWORD n=ARRAYSIZE(theirs);
     GetModuleFileNameW(nullptr,ours,ARRAYSIZE(ours));
-    if(!QueryFullProcessImageNameW(signals[0],0,theirs,&n) || _wcsicmp(ours,theirs)) return 1;
+    if(!QueryFullProcessImageNameW(signals[0],0,theirs,&n) || _wcsicmp(ours,theirs) ||
+       WaitForMultipleObjects(2,signals,FALSE,0)!=WAIT_TIMEOUT)return reject();
+    guardParent=parent;
     auto crash=OpenEventW(SYNCHRONIZE,FALSE,crashName(parent).c_str());
     auto hook=SetWinEventHook(EVENT_OBJECT_SHOW,EVENT_OBJECT_SHOW,nullptr,onShow,0,0,WINEVENT_OUTOFCONTEXT|WINEVENT_SKIPOWNPROCESS);
-    EnumWindows(hideBar,0);
+    if(!EnumWindows(hideBar,0) || !SetEvent(ready))takeoverFailed=true;
+    CloseHandle(ready);
     // Explorer can present its taskbar shortly after sign-in or after a restart. Sweep
     // periodically so a missed show notification cannot leave the stock bar exposed.
-    for(;;){
+    while(!takeoverFailed){
         auto wait=MsgWaitForMultipleObjects(2,signals,FALSE,1000,QS_ALLINPUT);
         if(wait==WAIT_TIMEOUT){EnumWindows(hideBar,0);continue;}
         if(wait!=WAIT_OBJECT_0+2)break;
         MSG msg;while(PeekMessageW(&msg,nullptr,0,0,PM_REMOVE)){TranslateMessage(&msg);DispatchMessageW(&msg);}
     }
     if(hook) UnhookWinEvent(hook);
-    for(auto h:hidden){
-        DWORD pid{};GetWindowThreadProcessId(h.window,&pid);
-        if(pid==h.pid && isBar(h.window)) ShowWindowAsync(h.window,SW_SHOWNOACTIVATE);
-    }
+    EnumWindows(showBar,parent);
     // A crash filter marks the event, so a normal Exit or Task Manager kill does not
     // come back. Cap rapid relaunches to avoid a crash loop; a five-minute run resets
     // the count so an occasional crash keeps recovering.
@@ -452,7 +510,7 @@ int guardTaskbars(DWORD parent,int recoveryAttempt){
         }
     }
     if(crash)CloseHandle(crash);
-    CloseHandle(signals[0]);CloseHandle(signals[1]);return 0;
+    CloseHandle(signals[0]);CloseHandle(signals[1]);return takeoverFailed?1:0;
 }
 void prepareTrayOverflow(){
     chevron.Reset();
@@ -491,48 +549,31 @@ void hideTrayOverflow(){
 }
 void closeTrayOverflow(){
     hideDrawer();resetTrayControls();buttons.clear();
-    if(opened && opened==overflow()){
-        ShowWindowAsync(opened,SW_HIDE);
-        SetWindowPos(opened,nullptr,original.left,original.top,0,0,SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE);
-    }
     opened=nullptr;
 }
-void showTrayOverflow(HWND owner,POINT anchor,bool below){
+void showTrayOverflow(HWND owner,POINT anchor,bool below,float scale){
     if(drawer && IsWindowVisible(drawer)){closeTrayOverflow();return;}
     closeTrayOverflow();
     trayProblem=L"No tray icons available";
     HWND w=overflow();
     if(!w || !IsWindowVisible(w)){
-        if(!openChevron()){prepareTrayOverflow();openChevron();}
-        for(int i=0;i<24;++i){w=overflow();if(w && IsWindowVisible(w))break;Sleep(15);}
+        bool invoked=openChevron();
+        if(!invoked){prepareTrayOverflow();invoked=openChevron();}
+        for(int i=0;invoked && i<24;++i){w=overflow();if(w && IsWindowVisible(w))break;Sleep(15);}
         if(!w || !IsWindowVisible(w))trayProblem=L"Could not open the Windows tray";
     }
     MONITORINFO mi{sizeof(mi)};GetMonitorInfoW(MonitorFromPoint(anchor,MONITOR_DEFAULTTONEAREST),&mi);
     auto& r=mi.rcMonitor;
-    if(w){
+    if(w && IsWindowVisible(w)){
         opened=w;GetWindowRect(w,&original);
         // Windows 11 has registry snapshots, so its flyout can be parked while the
         // UIA tree is read. Windows 10 has no snapshots and captures pixels from
         // the live flyout, so leave it on-screen or every icon would be blank.
         const bool snapshots=os::supportsNotifyIconSnapshots();
-        if(snapshots)
-            SetWindowPos(w,nullptr,-32000,-32000,0,0,SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE);
+        bool parked=snapshots && SetWindowPos(w,nullptr,-32000,-32000,0,0,SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE);
         bool collected=false;
         for(int n=0;n<3 && !(collected=collectTray(w));++n)Sleep(40);
-        // A snapshot can be absent for an individual icon even on Windows 11. If
-        // any button has no bitmap, put the flyout back on-screen and collect again
-        // so its live-pixel fallback runs instead of drawing initials/placeholder.
-        auto missingImage=[&]{
-            for(auto& b:buttons)if(!b.image)return true;
-            return false;
-        };
-        if(snapshots && collected && missingImage()){
-            SetWindowPos(w,nullptr,original.left,original.top,0,0,SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE);
-            Sleep(120);
-            collected=false;
-            for(int n=0;n<3 && !(collected=collectTray(w));++n)Sleep(50);
-        }
-        if(!collected){
+        if(!collected && parked){
             // A shell that only exposes its tree on the monitor gets the old path.
             SetWindowPos(w,nullptr,original.left,original.top,0,0,SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE);
             Sleep(120);
@@ -540,6 +581,8 @@ void showTrayOverflow(HWND owner,POINT anchor,bool below){
         }
         if(!collected)trayProblem=L"Could not read the Windows tray";
         ShowWindow(w,SW_HIDE);
+        // Never leave Explorer's own flyout off-screen after collection.
+        if(parked)SetWindowPos(w,nullptr,original.left,original.top,0,0,SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE);
     }
     if(!drawer){
         WNDCLASSW cls{};cls.hInstance=GetModuleHandleW(nullptr);cls.lpszClassName=L"EdgeIsland.TrayDrawer";cls.lpfnWndProc=drawerProc;
@@ -548,7 +591,7 @@ void showTrayOverflow(HWND owner,POINT anchor,bool below){
     }
     if(!drawer)return;
     tooltips=CreateWindowExW(WS_EX_TOPMOST,TOOLTIPS_CLASSW,nullptr,WS_POPUP|TTS_ALWAYSTIP|TTS_NOPREFIX,0,0,0,0,drawer,nullptr,GetModuleHandleW(nullptr),nullptr);
-    unit=MulDiv(36,GetDpiForWindow(owner),96);columns=std::clamp(int(buttons.size()),1,5);
+    unit=std::max(1,int(36*scale+.5f));columns=std::clamp(int(buttons.size()),1,5);
     int rows=std::max(1,(int(buttons.size())+columns-1)/columns);int margin=unit/6;
     int dw=std::max(columns,4)*unit+2*margin,dh=rows*unit+2*margin;
     for(int i=0;i<int(buttons.size());++i){
@@ -559,7 +602,9 @@ void showTrayOverflow(HWND owner,POINT anchor,bool below){
     }
     int x=std::clamp(int(anchor.x-dw/2),int(r.left),std::max(int(r.left),int(r.right-dw)));
     int y=std::clamp(int(below?anchor.y:anchor.y-dh),int(r.top),std::max(int(r.top),int(r.bottom-dh)));
-    setTrayHover(-1);SetWindowRgn(drawer,CreateRoundRectRgn(0,0,dw+1,dh+1,18,18),FALSE);
+    setTrayHover(-1);
+    HRGN shape=CreateRoundRectRgn(0,0,dw+1,dh+1,unit/2,unit/2);
+    if(shape && !SetWindowRgn(drawer,shape,FALSE))DeleteObject(shape);
     SetWindowPos(drawer,HWND_TOPMOST,x,y,dw,dh,SWP_SHOWWINDOW);SetForegroundWindow(drawer);
     InvalidateRect(drawer,nullptr,FALSE);SetTimer(drawer,1,120,nullptr);
 }
