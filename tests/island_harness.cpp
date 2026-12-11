@@ -1812,6 +1812,12 @@ int main(int argc,char**) {
         check(previewText.find("HoverDelay=350")!=std::string::npos &&
                   previewText.find("LeaveGrace=240")!=std::string::npos,
               "the preview waits for a deliberate hover and forgives the travel to it");
+        check(previewText.find("BS_OWNERDRAW")!=std::string::npos &&
+                  previewText.find("BS_PUSHBUTTON")==std::string::npos,
+              "the preview x is owner-drawn so no button frame or focus edge can reach the card");
+        check(previewText.find("DWMWA_CLOAKED")!=std::string::npos &&
+                  previewText.find("PrintWindow")==std::string::npos,
+              "a cloaked window never gets a thumbnail and no still is faked from PrintWindow");
     }
 
     ini.clear();

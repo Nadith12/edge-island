@@ -41,17 +41,13 @@ float scale=1.f;
 std::wstring shownKey, pendingKey, appLabel;
 std::shared_ptr<Gdiplus::Bitmap> appIcon;
 std::vector<HWND> pendingWindows;
-ULONGLONG awaySince{}, lastTitleAt{};
+ULONGLONG awaySince{}, lastTitleAt{}, closeGraceUntil{};
 HWND foregroundAtShow{};
-int hotCard{-1};
+int hotCard{-1}, hotClose{-1};
 std::vector<HWND> closeButtons;
 
 void closePopup();
 void openPending();
-bool rectContains(HWND window){
-    POINT pt{};RECT rc{};GetCursorPos(&pt);
-    return GetWindowRect(window,&rc) && PtInRect(&rc,pt);
-}
 
 void trace(const wchar_t* format,...){
     static int enabled=-1;
@@ -85,6 +81,19 @@ bool usable(HWND window){
     return window && IsWindow(window) && IsWindowVisible(window) &&
            !(GetWindowLongPtrW(window,GWL_EXSTYLE)&WS_EX_LAYERED);
 }
+// Windows cloaks UWP frames and windows on another virtual desktop. A thumbnail
+// can be registered for a cloaked window and still draw nothing, so it must be
+// treated as "no live pixels", not as a live card.
+bool cloakedWindow(HWND window){
+    DWORD cloaked{};
+    return SUCCEEDED(DwmGetWindowAttribute(window,DWMWA_CLOAKED,&cloaked,sizeof(cloaked))) && cloaked;
+}
+// A minimised window still has DWM content: Windows keeps its last frame and a
+// thumbnail of it shows that frame. Only a cloaked window draws nothing, so only
+// that case must be kept away from DwmRegisterThumbnail.
+bool liveAllowed(HWND window){
+    return usable(window) && !cloakedWindow(window);
+}
 RECT workFor(RECT anchor){
     RECT work{};
     MONITORINFO info{sizeof(info)};
@@ -96,33 +105,39 @@ HRGN roundedRegion(int width,int height,float radius){
     return CreateRoundRectRgn(0,0,width+1,height+1,d,d);
 }
 
+// The close square is an owner-drawn button: the button class never paints a
+// frame or a focus edge, so the glyph sits directly on the card surface.
+void drawClose(const DRAWITEMSTRUCT& item,int index){
+    HDC dc=item.hDC;
+    int width=item.rcItem.right-item.rcItem.left,height=item.rcItem.bottom-item.rcItem.top;
+    if(width<=0 || height<=0)return;
+    bool hot=(item.itemState&(ODS_HOTLIGHT|ODS_SELECTED))!=0 || hotClose==index;
+    Graphics g(dc);
+    g.SetSmoothingMode(SmoothingModeAntiAlias);g.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
+    g.SetCompositingMode(CompositingModeSourceCopy);
+    g.Clear(Color(hotCard==index?HoverCard:tile));
+    g.SetCompositingMode(CompositingModeSourceOver);
+    if(hot){
+        float side=float(std::min(width,height));
+        GraphicsPath path;roundPath(path,1,1,float(width-2),float(height-2),side*.34f);
+        SolidBrush brush{Color(HoverClose)};g.FillPath(&brush,&path);
+    }
+    Canvas c{g};
+    c.glyph(0xe711,0,0,float(width),float(height),float(std::min(width,height))*.54f,hot?white:muted);
+}
 LRESULT CALLBACK closeProc(HWND window,UINT message,WPARAM wp,LPARAM lp,UINT_PTR,UINT_PTR){
+    int index=GetDlgCtrlID(window)-ButtonBase;
     switch(message){
     case WM_ERASEBKGND:return 1;
     case WM_MOUSEACTIVATE:return MA_NOACTIVATE;
     case WM_SETCURSOR:if(LOWORD(lp)==HTCLIENT){SetCursor(LoadCursorW(nullptr,IDC_HAND));return TRUE;}break;
-    case WM_PAINT:{
-        PAINTSTRUCT ps{};HDC dc=BeginPaint(window,&ps);
-        RECT rc{};GetClientRect(window,&rc);
-        bool hot=rectContains(window);
-        int index=GetDlgCtrlID(window)-ButtonBase;
-        {
-            Graphics g(dc);g.SetSmoothingMode(SmoothingModeAntiAlias);g.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
-            // The parent draws the card; the square must continue that colour, not
-            // the default Win32 button face underneath.
-            SolidBrush face(Color(hotCard==index?HoverCard:tile));
-            g.FillRectangle(&face,0,0,rc.right,rc.bottom);
-            if(hot){
-                GraphicsPath path;roundPath(path,1,1,float(rc.right-2),float(rc.bottom-2),float(rc.bottom)*.34f);
-                SolidBrush brush{Color(HoverClose)};g.FillPath(&brush,&path);
-            }
-            Canvas c{g};float side=float(std::min(rc.right,rc.bottom));
-            c.glyph(0xe711,0,0,float(rc.right),float(rc.bottom),side*.54f,hot?white:muted);
-        }
-        EndPaint(window,&ps);return 0;}
-    case WM_MOUSEMOVE:{TRACKMOUSEEVENT track{sizeof(track),TME_LEAVE,window,0};TrackMouseEvent(&track);
-        InvalidateRect(window,nullptr,FALSE);return 0;}
-    case WM_MOUSELEAVE:InvalidateRect(window,nullptr,FALSE);return 0;
+    case WM_MOUSEMOVE:{
+        TRACKMOUSEEVENT track{sizeof(track),TME_LEAVE,window,0};TrackMouseEvent(&track);
+        if(hotClose!=index){hotClose=index;InvalidateRect(window,nullptr,FALSE);}
+        return 0;}
+    case WM_MOUSELEAVE:
+        if(hotClose==index){hotClose=-1;InvalidateRect(window,nullptr,FALSE);}
+        return 0;
     }
     return DefSubclassProc(window,message,wp,lp);
 }
@@ -132,9 +147,9 @@ void detachThumb(Card& card){
 }
 bool attachThumb(Card& card,RECT destination){
     card.live=false;
-    if(!usable(card.window) || IsIconic(card.window)){
-        trace(L"thumb skipped win=%p iconic=%d layered=%d",(void*)card.window,IsIconic(card.window)?1:0,
-              (GetWindowLongPtrW(card.window,GWL_EXSTYLE)&WS_EX_LAYERED)?1:0);
+    if(!liveAllowed(card.window)){
+        trace(L"thumb not live win=%p iconic=%d cloaked=%d",(void*)card.window,
+              IsIconic(card.window)?1:0,cloakedWindow(card.window)?1:0);
         return false;
     }
     HRESULT registered=DwmRegisterThumbnail(popup,card.window,&card.thumb);
@@ -153,25 +168,35 @@ bool attachThumb(Card& card,RECT destination){
     return true;
 }
 void unregisterThumbs(){for(auto& card:cards)detachThumb(card);}
+// One owner for what a card shows: a live DWM thumbnail, or the icon + title
+// fallback when the window cannot give one. Both the initial layout and the poll
+// go through this, so the two states cannot drift apart.
+bool syncCard(Card& card,RECT destination){
+    bool wanted=liveAllowed(card.window);
+    if(wanted==card.live)return false;
+    detachThumb(card);
+    if(wanted)attachThumb(card,destination);
+    return true;
+}
 void registerThumbs(){
-    for(int i=0;i<layout.shown && i<int(cards.size());++i)attachThumb(cards[i],layout.thumbs[i]);
+    for(int i=0;i<layout.shown && i<int(cards.size());++i)syncCard(cards[i],layout.thumbs[i]);
     trace(L"thumbnail live=%d of %d %ls",[&]{int n=0;for(auto& c:cards)if(c.live)++n;return n;}(),layout.shown,
           cards.empty()?L"":cards.front().title.c_str());
 }
 void buildButtons(){
     for(HWND button:closeButtons)if(IsWindow(button))DestroyWindow(button);
-    closeButtons.clear();
+    closeButtons.clear();hotClose=-1;
     for(int i=0;i<layout.shown;++i){
         RECT rc=layout.closes[i];
         std::wstring name=L"Close "+cards[i].title;
-        HWND button=CreateWindowExW(0,L"BUTTON",name.c_str(),WS_CHILD|WS_VISIBLE|BS_PUSHBUTTON,
+        // BS_OWNERDRAW keeps the button class out of the painting: no themed
+        // frame, no 1 px highlight and no focus rectangle around the glyph.
+        HWND button=CreateWindowExW(0,L"BUTTON",name.c_str(),WS_CHILD|WS_VISIBLE|BS_OWNERDRAW,
             rc.left,rc.top,rc.right-rc.left,rc.bottom-rc.top,popup,
             reinterpret_cast<HMENU>(INT_PTR(ButtonBase+i)),GetModuleHandleW(nullptr),nullptr);
         if(!button)continue;
         SetWindowSubclass(button,closeProc,1,0);
-        // A button paints once while it is created, before the subclass exists.
-        // Repaint it now so no default face can survive under the glyph.
-        InvalidateRect(button,nullptr,TRUE);
+        InvalidateRect(button,nullptr,FALSE);
         closeButtons.push_back(button);
     }
 }
@@ -215,9 +240,11 @@ void closeCard(int index){
     trace(L"close %p remaining=%d",(void*)window,int(cards.size()));
     if(cards.empty()){closePopup();return;}
     applyLayout();
-    // Closing the foreground window moves the foreground. Adopt that change so
-    // the poll keeps the remaining cards instead of treating it as a stray click.
+    // Closing the foreground window moves the foreground, but only after the
+    // window is gone. A short grace adopts that late change instead of treating
+    // it as a stray click and dropping the cards that remain.
     foregroundAtShow=GetForegroundWindow();
+    closeGraceUntil=GetTickCount64()+1500;
     awaySince=0;
 }
 void dropDead(){
@@ -248,17 +275,11 @@ void refreshTitles(){
     InvalidateRect(popup,nullptr,FALSE);
 }
 // A window can be minimised or restored while its card is open. The card must
-// then switch between its live thumbnail and the icon + title fallback.
+// switch between its live thumbnail and the held frame, and never go blank.
 void refreshLive(){
     bool changed=false;
-    for(int i=0;i<layout.shown && i<int(cards.size());++i){
-        auto& card=cards[i];
-        bool wanted=usable(card.window) && !IsIconic(card.window);
-        if(wanted==card.live)continue;
-        detachThumb(card);
-        if(wanted)attachThumb(card,layout.thumbs[i]);
-        changed=true;
-    }
+    for(int i=0;i<layout.shown && i<int(cards.size());++i)
+        changed=syncCard(cards[i],layout.thumbs[i]) || changed;
     if(changed)InvalidateRect(popup,nullptr,FALSE);
 }
 
@@ -276,7 +297,11 @@ void watch(){
         if(!awaySince)awaySince=now;
         if(now-awaySince>LeaveGrace){closePopup();return;}
     }
-    if(GetForegroundWindow()!=foregroundAtShow){closePopup();return;}
+    HWND foregroundWindow=GetForegroundWindow();
+    if(foregroundWindow!=foregroundAtShow){
+        if(now<closeGraceUntil)foregroundAtShow=foregroundWindow;
+        else{closePopup();return;}
+    }
     dropDead();
     if(!popup)return;
     if(now-lastTitleAt>=500){lastTitleAt=now;refreshLive();refreshTitles();}
@@ -302,13 +327,21 @@ LRESULT CALLBACK popupProc(HWND window,UINT message,WPARAM wp,LPARAM lp){
             return TRUE;
         }
         break;
-    case WM_MOUSELEAVE:hotCard=-1;InvalidateRect(window,nullptr,FALSE);return 0;
+    case WM_MOUSELEAVE:
+        if(hotCard!=-1){
+            hotCard=-1;InvalidateRect(window,nullptr,FALSE);
+            for(HWND button:closeButtons)InvalidateRect(button,nullptr,FALSE);
+        }
+        return 0;
     case WM_MOUSEMOVE:{
         if(!popup)return 0;
         TRACKMOUSEEVENT track{sizeof(track),TME_LEAVE,window,0};TrackMouseEvent(&track);
         POINT pt{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)};
         int hot=cardAt(layout,pt);
-        if(hot!=hotCard){hotCard=hot;InvalidateRect(window,nullptr,FALSE);}
+        if(hot!=hotCard){
+            hotCard=hot;InvalidateRect(window,nullptr,FALSE);
+            for(HWND button:closeButtons)InvalidateRect(button,nullptr,FALSE);
+        }
         return 0;}
     case WM_LBUTTONUP:{
         if(!popup)return 0;
@@ -316,6 +349,13 @@ LRESULT CALLBACK popupProc(HWND window,UINT message,WPARAM wp,LPARAM lp){
         int index=cardAt(layout,pt);
         if(index>=0)activate(index);
         return 0;}
+    case WM_DRAWITEM:{
+        auto* item=reinterpret_cast<DRAWITEMSTRUCT*>(lp);
+        if(!item)return FALSE;
+        int index=int(item->CtlID)-ButtonBase;
+        if(index<0 || index>=int(cards.size()))return TRUE;
+        drawClose(*item,index);
+        return TRUE;}
     case WM_COMMAND:{
         if(HIWORD(wp)==BN_CLICKED && LOWORD(wp)>=ButtonBase)
             PostMessageW(window,CloseCardMessage,WPARAM(int(LOWORD(wp))-ButtonBase),0);
@@ -353,8 +393,8 @@ LRESULT CALLBACK popupProc(HWND window,UINT message,WPARAM wp,LPARAM lp){
                 float titleW=std::max(20.f,card.Width-10.f-icon-6.f-34.f);
                 c.text(text::truncate(cardState.title,titleW,11.5f),card.X+10+icon+6,card.Y+2,titleW,Header-4,11.5f,white);
                 if(!cardState.live){
-                    // No live thumbnail: the app icon and the window title still
-                    // identify the card, and nothing is left invisible.
+                    // DWM refused the thumbnail: the app icon and the window
+                    // title still identify the card, and nothing is left blank.
                     float cx=thumb.X+thumb.Width*.5f;
                     float bodyIcon=34.f;
                     if(appIcon)c.g.DrawImage(appIcon.get(),RectF(cx-bodyIcon*.5f,thumb.Y+thumb.Height*.5f-bodyIcon-8,bodyIcon,bodyIcon),
@@ -411,8 +451,9 @@ void openPending(){
     if(!popup)popup=createPopup();
     if(!popup){closePopup();return;}
     foregroundAtShow=GetForegroundWindow();
+    closeGraceUntil=0;
     lastTitleAt=GetTickCount64();
-    hotCard=-1;
+    hotCard=-1;hotClose=-1;
     applyLayout();
     if(host)SetTimer(host,PollTimer,80,nullptr);
     trace(L"open app=%ls windows=%d at %ld,%ld size %dx%d scale %.2f live=%d",appLabel.c_str(),
@@ -424,7 +465,7 @@ void closePopup(){
     if(host){KillTimer(host,DelayTimer);KillTimer(host,PollTimer);}
     if(!popup)return;
     unregisterThumbs();
-    cards.clear();closeButtons.clear();shownKey.clear();hotCard=-1;awaySince=0;
+    cards.clear();closeButtons.clear();shownKey.clear();hotCard=-1;hotClose=-1;awaySince=0;
     HWND window=popup;popup=nullptr;
     DestroyWindow(window);
     trace(L"dismiss");
@@ -486,7 +527,6 @@ int closeAt(const Layout& shape,POINT client){
         if(PtInRect(&shape.closes[i],client))return i;
     return -1;
 }
-
 void hover(HWND owner,const std::wstring& key,const std::wstring& app,
            const std::shared_ptr<Gdiplus::Bitmap>& icon,
            const std::vector<HWND>& windows,RECT anchor,float viewScale){
