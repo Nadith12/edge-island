@@ -298,6 +298,11 @@ void notice(std::wstring title,std::wstring detail,std::shared_ptr<Bitmap> logo,
     if(notices.size()>64)notices.pop_back();
     if(receiver)PostMessageW(receiver,NewNotice,serial,0);
 }
+void clipboardNotice(std::wstring title){
+    notices::Info action;
+    action.kind=notices::Kind::Clipboard;
+    notice(std::move(title),L"Available in clipboard history",{},std::move(action));
+}
 bool clipboardChanged(){
     if(!OpenClipboard(receiver))return false;
     DWORD seq=GetClipboardSequenceNumber();
@@ -331,7 +336,7 @@ bool clipboardChanged(){
     }
     if(c.kind==Kind::Image || (c.kind==Kind::Files && c.image))c.hash=imageHash(c.image.get());
     bool isImage=c.kind==Kind::Image;
-    if(remember(std::move(c)) && isImage)notice(L"Image copied to clipboard",L"Available in clipboard history");
+    if(remember(std::move(c)) && isImage)clipboardNotice(L"Image copied to clipboard");
     return true;
 }
 bool copyText(const std::wstring& text){return publish(CF_UNICODETEXT,makeGlobal(text.c_str(),(text.size()+1)*sizeof(wchar_t)));}

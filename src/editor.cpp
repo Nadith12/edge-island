@@ -171,7 +171,7 @@ std::shared_ptr<Bitmap> RenderCrop(){
 }
 void CopyShot(){
     auto shot=RenderCrop();if(!shot){SetStatus(L"Could not render the image");return;}
-    if(content::copyImage(shot)){content::notice(L"Screenshot copied to clipboard",L"Available in clipboard history");close();}
+    if(content::copyImage(shot)){content::clipboardNotice(L"Screenshot copied to clipboard");close();}
     else SetStatus(L"Could not copy to the clipboard");
 }
 void SaveShot(){

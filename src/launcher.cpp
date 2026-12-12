@@ -127,11 +127,11 @@ void runPower(int action){
 void paintWindow(HDC dc,int px,int py){
     Bitmap back(px,py,PixelFormat32bppPARGB);
     Graphics g(&back);g.ScaleTransform(scale,scale);g.SetSmoothingMode(SmoothingModeAntiAlias);
-    g.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);g.Clear(Color(black));Canvas c{g};
-    c.box(22,22,width-38,36,19,0xff121214);c.glyph(0xe721,28,22,34,36,15);
+    g.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);g.Clear(Color(shellBackground));Canvas c{g};
+    c.box(22,22,width-38,36,19,tile);c.glyph(0xe721,28,22,34,36,15);
 
     c.text(!query.empty()?L"Search results":all?L"All apps":L"Pinned",26,70,240,35,14,white,true);
-    c.box(width-97,75,77,28,14,line);c.box(width-96,76,75,26,13,black);
+    c.box(width-97,75,77,28,14,line);c.box(width-96,76,75,26,13,shellBackground);
     c.text(all || !query.empty()?L"Pinned":L"All apps",width-97,75,77,28,12,white,true,true);
     auto& list=all || !query.empty()?catalog:pins;
     if(matches.empty()){
@@ -169,13 +169,13 @@ void paintWindow(HDC dc,int px,int py){
     footerButton(PowerButton,0xe7e8);
     if(powerMenu){
         auto menu=powerMenuBounds();
-        c.box(menu.x,menu.y,menu.w,menu.h,14,0xff1b1b1e);
+        c.box(menu.x,menu.y,menu.w,menu.h,14,tile);
         GraphicsPath border;roundPath(border,menu.x+.5f,menu.y+.5f,menu.w-1,menu.h-1,14);
         Pen pen(Color(line),1);c.g.DrawPath(&pen,&border);
         const struct { wchar_t icon; const wchar_t* label; } options[]={{0xe708,L"Sleep"},{0xe72c,L"Restart"},{0xe7e8,L"Shut down"}};
         for(int i=0;i<3;++i){
             float row=menu.y+PowerMenuPad+i*PowerMenuRow;
-            if(hot==PowerSleep+i || powerSelected==i)c.box(menu.x+6,row+1,menu.w-12,PowerMenuRow-2,8,0xff2c2c30);
+            if(hot==PowerSleep+i || powerSelected==i)c.box(menu.x+6,row+1,menu.w-12,PowerMenuRow-2,8,hover);
             c.glyph(options[i].icon,menu.x+13,row,28,PowerMenuRow,16);
             c.text(options[i].label,menu.x+51,row,menu.w-64,PowerMenuRow,13);
         }
@@ -226,7 +226,7 @@ LRESULT CALLBACK procedure(HWND w,UINT msg,WPARAM wp,LPARAM lp){
     case WM_ERASEBKGND:return 1;
     case WM_PAINT:{PAINTSTRUCT ps;HDC dc=BeginPaint(w,&ps);RECT r;GetClientRect(w,&r);
         if(r.right && r.bottom)paintWindow(dc,r.right,r.bottom);EndPaint(w,&ps);return 0;}
-    case WM_CTLCOLOREDIT:SetTextColor(reinterpret_cast<HDC>(wp),RGB(240,240,240));SetBkColor(reinterpret_cast<HDC>(wp),RGB(18,18,20));return reinterpret_cast<LRESULT>(inputBrush);
+    case WM_CTLCOLOREDIT:SetTextColor(reinterpret_cast<HDC>(wp),RGB(240,240,240));SetBkColor(reinterpret_cast<HDC>(wp),Color(tile).ToCOLORREF());return reinterpret_cast<LRESULT>(inputBrush);
     case WM_COMMAND:if(reinterpret_cast<HWND>(lp)==edit && HIWORD(wp)==EN_CHANGE){
         if(powerMenu){powerMenu=false;powerSelected=-1;}
         std::wstring s(GetWindowTextLengthW(edit)+1,L'\0');GetWindowTextW(edit,s.data(),int(s.size()));s.resize(wcslen(s.c_str()));query=std::move(s);
@@ -293,7 +293,7 @@ void showLauncher(HWND owner,POINT anchor,bool below,const std::vector<DockApp>&
         WNDCLASSW cls{};cls.hInstance=GetModuleHandleW(nullptr);cls.lpfnWndProc=procedure;cls.lpszClassName=L"EdgeIsland.Launcher";
         cls.hCursor=LoadCursor(nullptr,IDC_ARROW);RegisterClassW(&cls);
         window=CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_TOPMOST,cls.lpszClassName,L"Edge Island Start",WS_POPUP|WS_CLIPCHILDREN,0,0,1,1,nullptr,nullptr,cls.hInstance,nullptr);
-        inputBrush=CreateSolidBrush(RGB(18,18,20));
+        inputBrush=CreateSolidBrush(Color(tile).ToCOLORREF());
         edit=CreateWindowExW(0,L"EDIT",L"",WS_CHILD|WS_VISIBLE|ES_AUTOHSCROLL,0,0,1,1,window,nullptr,cls.hInstance,nullptr);
         SetWindowSubclass(edit,editProc,1,0);
         wchar_t username[256]{};DWORD n=ARRAYSIZE(username);GetUserNameW(username,&n);account=username;

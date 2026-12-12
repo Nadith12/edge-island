@@ -24,6 +24,7 @@ constexpr UINT Changed=WM_APP+40, DragShelf=WM_APP+41, NewNotice=WM_APP+42;
 void init(HWND receiver);
 void shutdown();
 void notice(std::wstring title,std::wstring detail={},std::shared_ptr<Gdiplus::Bitmap> logo={},notices::Info action={});
+void clipboardNotice(std::wstring title);
 bool clipboardChanged();
 bool restoreClip(size_t i);
 bool copyText(const std::wstring& text);

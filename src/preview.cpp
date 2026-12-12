@@ -47,7 +47,7 @@ int hotCard{-1}, hotClose{-1};
 std::vector<HWND> closeButtons;
 
 void closePopup();
-void openPending();
+void openPendingAt(POINT pt);
 
 void trace(const wchar_t* format,...){
     static int enabled=-1;
@@ -309,7 +309,10 @@ void watch(){
 
 LRESULT CALLBACK hostProc(HWND window,UINT message,WPARAM wp,LPARAM lp){
     if(message==WM_TIMER){
-        if(wp==DelayTimer)openPending();
+        if(wp==DelayTimer){
+            POINT pt{};
+            if(GetCursorPos(&pt))openPendingAt(pt);else left();
+        }
         else if(wp==PollTimer)watch();
         return 0;
     }
@@ -357,10 +360,16 @@ LRESULT CALLBACK popupProc(HWND window,UINT message,WPARAM wp,LPARAM lp){
         drawClose(*item,index);
         return TRUE;}
     case WM_COMMAND:{
-        if(HIWORD(wp)==BN_CLICKED && LOWORD(wp)>=ButtonBase)
-            PostMessageW(window,CloseCardMessage,WPARAM(int(LOWORD(wp))-ButtonBase),0);
+        const int index=int(LOWORD(wp))-ButtonBase;
+        if(HIWORD(wp)==BN_CLICKED && index>=0 && index<layout.shown && index<int(cards.size()))
+            PostMessageW(window,CloseCardMessage,reinterpret_cast<WPARAM>(cards[index].window),0);
         return 0;}
-    case CloseCardMessage:closeCard(int(wp));return 0;
+    case CloseCardMessage:{
+        // A preceding close or poll may have shifted the cards since BN_CLICKED.
+        const HWND target=reinterpret_cast<HWND>(wp);
+        auto found=std::find_if(cards.begin(),cards.end(),[&](const Card& card){return card.window==target;});
+        if(found!=cards.end() && IsWindow(target))closeCard(int(found-cards.begin()));
+        return 0;}
     case WM_PAINT:{
         PAINTSTRUCT ps{};HDC dc=BeginPaint(window,&ps);
         RECT rc{};GetClientRect(window,&rc);
@@ -377,7 +386,7 @@ LRESULT CALLBACK popupProc(HWND window,UINT message,WPARAM wp,LPARAM lp){
             auto dip=[](RECT r){return RectF(float(r.left)/scale,float(r.top)/scale,
                                              float(r.right-r.left)/scale,float(r.bottom-r.top)/scale);};
             c.box(0,0,w,h,PopupRadius,line);
-            c.box(1,1,w-2,h-2,PopupRadius-1,black);
+            c.box(1,1,w-2,h-2,PopupRadius-1,shellBackground);
             for(int i=0;i<layout.shown && i<int(cards.size());++i){
                 RectF card=dip(layout.cards[i]);
                 c.box(card.X,card.Y,card.Width,card.Height,CardRadius,hotCard==i?HoverCard:tile);
@@ -435,15 +444,14 @@ HWND createPopup(){
     return window;
 }
 
-void openPending(){
+void openPendingAt(POINT pt){
     if(host)KillTimer(host,DelayTimer);
-    if(pendingKey.empty() || !IsWindow(ownerWindow))return;
-    POINT pt{};
+    if(pendingKey.empty() || !IsWindow(ownerWindow)){left();return;}
     RECT reach=anchorRect;
     // The dock magnifies around the pointer while the delay runs; a few pixels of
     // drift must not cancel a deliberate hover.
     InflateRect(&reach,int(std::lround(10*scale)),int(std::lround(10*scale)));
-    if(!GetCursorPos(&pt) || !PtInRect(&reach,pt))return;
+    if(!PtInRect(&reach,pt)){left();return;}
     shownKey=pendingKey;
     cards.clear();
     for(HWND window:pendingWindows)cards.push_back({window,windowTitle(window),nullptr,false});
@@ -462,6 +470,7 @@ void openPending(){
 }
 void closePopup(){
     pendingKey.clear();
+    pendingWindows.clear();appIcon.reset();appLabel.clear();
     if(host){KillTimer(host,DelayTimer);KillTimer(host,PollTimer);}
     if(!popup)return;
     unregisterThumbs();
@@ -480,8 +489,12 @@ Layout layoutFor(RECT anchor, RECT work, int total, float viewScale){
     int cardW=0,cardH=int(std::lround((Header+ThumbH)*s));
     if(l.shown>0){
         int available=std::max(1,int(work.right-work.left)-int(std::lround(16*s)));
+        int minimum=int(std::lround(130*s));
+        int capacity=std::max(1,(available-2*pad+gap)/(minimum+gap));
+        l.shown=std::min(l.shown,capacity);
+        l.hidden=l.total-l.shown;
         int fitting=(available-2*pad-gap*(l.shown-1))/l.shown;
-        cardW=std::max(int(std::lround(130*s)),std::min(int(std::lround(CardW*s)),fitting));
+        cardW=std::clamp(fitting,1,int(std::lround(CardW*s)));
     }
     int width=2*pad+l.shown*cardW+std::max(0,l.shown-1)*gap;
     int height=2*pad+(l.shown>0?cardH:0)+(l.hidden>0?int(std::lround(Footer*s)):0);
@@ -547,16 +560,26 @@ void hover(HWND owner,const std::wstring& key,const std::wstring& app,
     if(!host)return;
     if(popup && shownKey==key){moveToAnchor();return;}
     if(pendingKey!=key){
+        // Dismissing the old strip clears pendingKey. Do so before arming
+        // the next one, even when the pointer stops moving after the switch.
+        if(popup)closePopup();
         pendingKey=key;pendingWindows=windows;
         appIcon=icon;appLabel=app;
         KillTimer(host,DelayTimer);
-        if(popup)closePopup();
         SetTimer(host,DelayTimer,HoverDelay,nullptr);
     }else pendingWindows=windows;
 }
 void left(){
     pendingKey.clear();
+    pendingWindows.clear();
+    if(!popup){appIcon.reset();appLabel.clear();}
     if(host)KillTimer(host,DelayTimer);
 }
 void dismiss(){closePopup();}
+#ifdef EDGE_ISLAND_TEST_HOOKS
+std::wstring testOpenAt(POINT pt){
+    openPendingAt(pt);
+    return popup?shownKey:L"";
+}
+#endif
 } // namespace preview

@@ -15,7 +15,7 @@ enum CardAction { Palette=4000, MusicVolume, NoticeClear, NoticeAccess, NoticeBa
     // transport/sync/pane actions so a click maps to the playlist at hand.
     PlayerPrevious=4460,PlayerPlay,PlayerNext,PlayerShuffle,PlayerLoop,PlayerSync,PlayerPane,PlayerVolume,
     PlayerSignInMusic,PlayerSignInVideo,PlayerShowCached,PlayerRetry,PlayerGetBrave,PlayerQuitBrowser,
-    PlayerOpenBrowser,PlayerCancelSignIn,PlayerSeek,PlayerRowFirst=4700 };
+    PlayerOpenBrowser,PlayerCancelSignIn,PlayerSeek,PlayerScrollbar,PlayerRowFirst=4700 };
 enum class CapturePick { None,Screenshot,Record };
 CapturePick capturePick{CapturePick::None};
 std::wstring captureDevice;
@@ -120,6 +120,7 @@ void selectPage(Page next){
         SetWindowLongPtrW(activeIsland->hwnd,GWL_EXSTYLE,GetWindowLongPtrW(activeIsland->hwnd,GWL_EXSTYLE)&~WS_EX_NOACTIVATE);
     else
         SetWindowLongPtrW(activeIsland->hwnd,GWL_EXSTYLE,GetWindowLongPtrW(activeIsland->hwnd,GWL_EXSTYLE)|WS_EX_NOACTIVATE);
+    activeIsland->playerFocus=0;activeIsland->wheelRemainder=0;
     typingCity=false;capturePick=CapturePick::None;page=next;controlsTab=page==Page::Controls;
     activeIsland->pageIndex=int(next);activeIsland->controlsPage=controlsTab;
     dismiss();animate(*activeIsland,1);feedback.clear();messageUntil=0;
@@ -332,6 +333,27 @@ void pollMusicDrag(){
     if(page!=Page::Music || (GetAsyncKeyState(VK_ESCAPE)&0x8000))cancelMusicDrag();
     else if(musicDrag==MusicDrag::Progress?!musicSeekEnabled():!musicVolumeEnabled())cancelMusicDrag();
 }
+std::wstring playerControlLabel(int action,const music::ui::State& p){
+    switch(action){
+    case PlayerShuffle:return p.shufflePending?L"Changing shuffle…":!p.flags.shuffleKnown?L"Shuffle unavailable":p.flags.shuffle?L"Shuffle on":L"Shuffle off";
+    case PlayerLoop:return p.repeatPending?L"Changing repeat…":p.flags.loop==2?L"Repeat one":p.flags.loop==1?L"Repeat all":p.flags.loop==0?L"Repeat off":L"Repeat unavailable";
+    case PlayerPlay:return p.track.playing?L"Pause":L"Play";
+    case PlayerPrevious:return L"Previous track";
+    case PlayerNext:return L"Next track";
+    case PlayerPane:return p.paneVisible?L"Minimize Brave":L"Open Brave";
+    case PlayerSync:case PlayerRetry:return L"Refresh playlists";
+    case PlayerSeek:return L"Seek";
+    case PlayerVolume:return L"Volume";
+    case PlayerQuitBrowser:return L"Quit Brave";
+    case PlayerSignInMusic:return L"Sign in to YouTube Music";
+    case PlayerSignInVideo:return L"Sign in to YouTube";
+    case PlayerCancelSignIn:return L"Cancel sign-in";
+    case PlayerOpenBrowser:return L"Open browser";
+    case PlayerGetBrave:return L"Get Brave";
+    case PlayerShowCached:return L"Cached playlists";
+    default:return {};
+    }
+}
 void drawCard(Canvas& c){
     auto& v=*activeIsland;float dx=(v.width-music::ui::PageWidth)/2;
     auto save=c.g.Save();c.g.TranslateTransform(dx,0);
@@ -467,7 +489,7 @@ void drawCard(Canvas& c){
             float y=50;
             auto row=[&](int index,const wchar_t* name,const std::wstring& detail){
                 bool selected=index==chosen;
-                c.box(16,y,368,42,12,selected?0xff2b2b2f:tile);
+                c.box(16,y,368,42,12,selected?hover:tile);
                 c.glyph(0xe7f4,24,y,34,42,16,selected?white:muted);
                 c.text(name,64,y,184,42,12,white,true);
                 c.text(detail,248,y,126,42,10,selected?white:muted,false,true);
@@ -523,14 +545,14 @@ void drawCard(Canvas& c){
                 ImageAttributes reflected; reflected.SetWrapMode(WrapModeTileFlipXY);
                 c.g.DrawImage(backdrop.get(),RectF(music::ui::CardX,music::ui::CardY,music::ui::CardW,music::ui::CardH),
                               0.f,0.f,float(backdrop->GetWidth()),float(backdrop->GetHeight()),UnitPixel,&reflected);
-                SolidBrush veil{Color(115,6,6,8)};
+                SolidBrush veil{Color(115,8,8,8)};
                 c.g.FillRectangle(&veil,RectF(music::ui::CardX,music::ui::CardY,music::ui::CardW,music::ui::CardH));
                 LinearGradientBrush side{RectF(music::ui::CardX,music::ui::CardY,music::ui::CardW,music::ui::CardH),
-                                         Color(220,6,6,8),Color(45,6,6,8),LinearGradientModeHorizontal};
+                                         Color(220,8,8,8),Color(45,8,8,8),LinearGradientModeHorizontal};
                 c.g.FillRectangle(&side,RectF(music::ui::CardX,music::ui::CardY,music::ui::CardW,music::ui::CardH));
             }else{
                 LinearGradientBrush quiet{RectF(music::ui::CardX,music::ui::CardY,music::ui::CardW,music::ui::CardH),
-                                          Color(255,43,38,56),Color(255,18,18,23),LinearGradientModeVertical};
+                                          Color(hover),Color(tile),LinearGradientModeVertical};
                 c.g.FillRectangle(&quiet,RectF(music::ui::CardX,music::ui::CardY,music::ui::CardW,music::ui::CardH));
             }
             c.g.Restore(saved);
@@ -544,14 +566,14 @@ void drawCard(Canvas& c){
                 GraphicsPath artTile; roundPath(artTile,music::ui::ArtX,music::ui::ArtY,music::ui::ArtSize,music::ui::ArtSize,12);
                 c.g.SetClip(&artTile);
                 LinearGradientBrush art{RectF(music::ui::ArtX,music::ui::ArtY,music::ui::ArtSize,music::ui::ArtSize),
-                                        Color(255,52,46,66),Color(255,23,22,29),LinearGradientModeVertical};
+                                        Color(hover),Color(tile),LinearGradientModeVertical};
                 c.g.FillRectangle(&art,RectF(music::ui::ArtX,music::ui::ArtY,music::ui::ArtSize,music::ui::ArtSize));
                 c.g.Restore(saved);
             }
         }
 
         auto playerIcon=[&](int id,wchar_t glyph,float x,Ink ink=white){
-            if(v.hot==id)c.box(x,music::ui::HeaderY,music::ui::HeaderSize,music::ui::HeaderSize,13,0xff2a2a2d);
+            if(v.hot==id)c.box(x,music::ui::HeaderY,music::ui::HeaderSize,music::ui::HeaderSize,13,hover);
             c.glyph(glyph,x,music::ui::HeaderY,music::ui::HeaderSize,music::ui::HeaderSize,12,ink);
             hit(id,x,music::ui::HeaderY,music::ui::HeaderSize,music::ui::HeaderSize);
         };
@@ -572,12 +594,14 @@ void drawCard(Canvas& c){
         if(player.track.has){
             // The text column stops 2 px before the power icon.
             c.text(player.track.title,music::ui::TextX,32,music::ui::TextW,22,13.5f,white,true);
+            const int labelAction=v.playerFocus?v.playerFocus:v.hot;
+            const std::wstring control=playerControlLabel(labelAction,player);
             if(!player.notice.empty()){
                 c.text(player.notice,music::ui::TextX,55,music::ui::TextW,32,9.5f,0xffcba8ff);
             }else{
                 c.text(player.track.artist.empty()?L"Unknown artist":player.track.artist,
                        music::ui::TextX,54,music::ui::TextW,17,10.5f,0xffded9d5);
-                c.text(elapsed(shownPosition)+L" / "+elapsed(player.track.duration),
+                c.text(control.empty()?elapsed(shownPosition)+L" / "+elapsed(player.track.duration):control,
                        music::ui::TextX,72,music::ui::TextW,15,9.5f,0xffb9b5af);
             }
         }else{
@@ -602,24 +626,14 @@ void drawCard(Canvas& c){
         const float cy=music::ui::TransportY;
         auto fill=[&](Ink ink,PointF* points,int count){SolidBrush b{Color(ink)};c.g.FillPolygon(&b,points,count);};
         auto shuffleIcon=[&](float cx,Ink ink){
-            // The reference glyph: two S-curves leave the left edge, cross near
-            // the middle and stop short of two open arrowheads. Drawn at 90% of
-            // the reference size, closer to the skip and repeat icons.
-            const float k=0.9f;
-            Pen p{Color(ink),1.7f*k};p.SetStartCap(LineCapRound);p.SetEndCap(LineCapRound);p.SetLineJoin(LineJoinRound);
-            GraphicsPath path;
-            path.StartFigure();
-            path.AddBezier(cx-12*k,cy-7*k,cx-7*k,cy-7*k,cx+3*k,cy+2.4f*k,cx+7*k,cy+6*k);
-            path.StartFigure();
-            path.AddBezier(cx-12*k,cy+7*k,cx-7*k,cy+7*k,cx+3*k,cy-2.4f*k,cx+7*k,cy-6*k);
-            // Each head is an open > chevron; the curve ends inside its mouth.
-            path.StartFigure();
-            path.AddLine(cx+13.5f*k,cy-6.5f*k,cx+8.6f*k,cy-9.8f*k);
-            path.AddLine(cx+13.5f*k,cy-6.5f*k,cx+8.6f*k,cy-3.2f*k);
-            path.StartFigure();
-            path.AddLine(cx+13.5f*k,cy+6.5f*k,cx+8.6f*k,cy+9.8f*k);
-            path.AddLine(cx+13.5f*k,cy+6.5f*k,cx+8.6f*k,cy+3.2f*k);
-            c.g.DrawPath(&p,&path);
+            Pen p{Color(ink),1.6f};
+            p.SetStartCap(LineCapRound);p.SetEndCap(LineCapRound);
+            c.g.DrawBezier(&p,cx-9,cy+5,cx-2,cy+5,cx-3,cy-5,cx+5,cy-5);
+            c.g.DrawBezier(&p,cx-9,cy-5,cx-2,cy-5,cx-3,cy+5,cx+5,cy+5);
+            PointF upper[]={{cx+9,cy-5},{cx+4,cy-8},{cx+4,cy-2}};
+            PointF lower[]={{cx+9,cy+5},{cx+4,cy+2},{cx+4,cy+8}};
+            fill(ink,upper,3);
+            fill(ink,lower,3);
         };
         auto playIcon=[&](float cx,Ink ink){PointF tri[]={{cx-4.5f,cy-7},{cx-4.5f,cy+7},{cx+6,cy}};fill(ink,tri,3);};
         auto pauseIcon=[&](float cx,Ink ink){c.box(cx-6,cy-7,3.6f,14,1.2f,ink);c.box(cx+2.4f,cy-7,3.6f,14,1.2f,ink);};
@@ -640,16 +654,24 @@ void drawCard(Canvas& c){
             fill(ink,arrow,3);
             if(one)c.text(L"1",cx-3.6f,cy-6.4f,8,13,7.5f,ink,true,true);
         };
-        auto hitAround=[&](int id,float cx,float half){if(v.hot==id)c.box(cx-half,cy-half,half*2,half*2,14,0xff2a2a2d);hit(id,cx-half,cy-half,half*2,half*2);};
+        auto hitAround=[&](int id,float cx,float half){if(v.hot==id)c.box(cx-half,cy-half,half*2,half*2,14,hover);hit(id,cx-half,cy-half,half*2,half*2);};
         const Ink on=0xfff0ede7,off=0xff7f7d84;
-        hitAround(PlayerShuffle,112,16);shuffleIcon(112,player.flags.valid&&player.flags.shuffle?on:off);
-        hitAround(PlayerPrevious,154,16);skipIcon(154,cy,false,on);
+        const bool ready=player.paneAlive && player.track.has && !player.starting;
+        const bool canShuffle=ready && player.flags.shuffleKnown;
+        const bool canRepeat=ready && player.flags.loop>=0;
+        const Ink disabled=0xff626267,pending=0xffcba8ff;
+        if(canShuffle&&!player.shufflePending)hitAround(PlayerShuffle,112,16);
+        shuffleIcon(112,player.shufflePending?pending:!canShuffle?disabled:player.flags.shuffle?on:off);
+        if(ready)hitAround(PlayerPrevious,154,16);
+        skipIcon(154,cy,false,ready?on:disabled);
         if(v.hot==PlayerPlay)c.box(181,106,38,38,19,0xfff7f5f0);
-        c.box(181,107,38,38,19,v.hot==PlayerPlay?0xfff7f5f0:white);
+        c.box(181,107,38,38,19,!ready?disabled:v.hot==PlayerPlay?0xfff7f5f0:white);
         if(player.track.playing)pauseIcon(200,black);else playIcon(200,black);
-        hit(PlayerPlay,181,107,38,38);
-        hitAround(PlayerNext,246,16);skipIcon(246,cy,true,on);
-        hitAround(PlayerLoop,288,16);repeatIcon(288,player.flags.valid&&player.flags.loop!=0?on:off,player.flags.valid&&player.flags.loop==2);
+        if(ready)hit(PlayerPlay,181,107,38,38);
+        if(ready)hitAround(PlayerNext,246,16);
+        skipIcon(246,cy,true,ready?on:disabled);
+        if(canRepeat&&!player.repeatPending)hitAround(PlayerLoop,288,16);
+        repeatIcon(288,player.repeatPending?pending:!canRepeat?disabled:player.flags.loop>0?on:off,canRepeat&&player.flags.loop==2);
         // Added after the transport targets: the time line's band starts below
         // their hit boxes, and the last target wins any shared edge.
         if(seekable)hit(PlayerSeek,music::ui::ProgressX-8,music::ui::ProgressY-4,music::ui::ProgressW+16,15);
@@ -657,22 +679,22 @@ void drawCard(Canvas& c){
         // YouTube volume. This is the page's own player volume, not the Windows
         // endpoint and not the per-app mixer. The number is the page's readback.
         if(v.hot==PlayerVolume)c.box(music::ui::VolumeHitX,music::ui::VolumeHitY,music::ui::VolumeHitW,music::ui::VolumeHitH,12,0x18ffffff);
+        const int volume=playerVolumePreview>=0?playerVolumePreview:player.flags.volume;
         {
             Pen p{Color(0xffd8d4ce),1.7f};p.SetStartCap(LineCapRound);p.SetEndCap(LineCapRound);
             SolidBrush b{Color(0xffd8d4ce)};
             PointF speaker[]={{24,176},{29,176},{35,171},{35,189},{29,184},{24,184}};
             c.g.FillPolygon(&b,speaker,6);
             c.g.DrawArc(&p,33,174,10,12,-55,110);
-            if(player.flags.volume>50)c.g.DrawArc(&p,37,171,14,18,-50,100);
+            if(volume>50)c.g.DrawArc(&p,37,171,14,18,-50,100);
         }
-        const int volume=playerVolumePreview>=0?playerVolumePreview:player.flags.volume;
         const bool volumeOn=volume>=0;
         const float volumeFraction=volumeOn?float(volume)/100.f:0.f;
         c.box(music::ui::VolumeX,music::ui::VolumeY,music::ui::VolumeW,4,2,0x45ffffff);
         if(volumeFraction>0)c.box(music::ui::VolumeX,music::ui::VolumeY,music::ui::VolumeW*volumeFraction,4,2,0xfff0ede7);
         if(volumeOn)c.box(music::ui::VolumeX+music::ui::VolumeW*volumeFraction-4,music::ui::VolumeY-4,8,12,4,white);
         c.text(volumeOn?percent(volume):L"—",336,171,48,20,9.5f,volumeOn?0xffd8d4ce:0xff6e6e73,false,true);
-        hit(PlayerVolume,music::ui::VolumeHitX,music::ui::VolumeHitY,music::ui::VolumeHitW,music::ui::VolumeHitH);
+        if(player.paneAlive&&volumeOn)hit(PlayerVolume,music::ui::VolumeHitX,music::ui::VolumeHitY,music::ui::VolumeHitW,music::ui::VolumeHitH);
 
         // Sign-in is a page state, not an empty playlist. A cached list is not
         // shown until this launch's page has proved LOGGED_IN.
@@ -681,7 +703,7 @@ void drawCard(Canvas& c){
         const bool signedIn=auth==music::library::AuthState::SignedIn;
         const bool authUnknown=auth==music::library::AuthState::Unknown;
         const bool brave=music::runtime::install().found();
-        const bool cacheAvailable=!player.library.lists.empty()&&player.library.everSynced;
+        const bool cacheAvailable=!player.library.lists().empty();
         // A proven signed-out session must not hide playlists already on disk.
         const bool showCachedList=(authUnknown||signedIn||signedOut)&&player.showCached&&cacheAvailable;
         int attention=0;
@@ -695,20 +717,21 @@ void drawCard(Canvas& c){
             const int action=signIn?(std::wstring(origin)==L"video"?PlayerSignInVideo:PlayerSignInMusic):PlayerRetry;
             const wchar_t* tag=signIn?L"Sign in":L"Retry";
             float y=music::ui::RollerTop+attention*(music::ui::SignInRowHeight+2);
-            if(v.hot==action)c.box(16,y,368,music::ui::SignInRowHeight,11,0xff232326);
+            if(v.hot==action)c.box(16,y,368,music::ui::SignInRowHeight,11,hover);
             c.text(label,30,y+3,270,18,10.5f,0xffe0a33a,true);
             c.text(tag,330,y+4,46,16,9.5f,0xffcba8ff,false,true);
             hit(action,16,y,368,music::ui::SignInRowHeight);
             ++attention;
         };
-        if(signedIn){
+        if(signedIn&&!player.signingIn){
             attentionRow(L"video");
             attentionRow(L"music");
         }
 
-        const int total=(signedIn&&player.library.everSynced)||showCachedList?int(player.library.lists.size()):0;
+        const int total=!player.signingIn&&((signedIn&&player.library.everSynced)||showCachedList)?int(player.library.lists().size()):0;
+        v.playlistCount=total;
         const float listTop=music::ui::RollerTop+attention*(music::ui::SignInRowHeight+2)+4.f;
-        if((!signedIn||!player.library.everSynced)&&!showCachedList){
+        if(player.signingIn||((!signedIn||!player.library.everSynced)&&!showCachedList)){
             const float titleY=listTop+22.f, textY=listTop+48.f, actionY=listTop+88.f;
             if(player.signingIn){
                 c.text(L"Sign-in in progress",30,titleY,340,24,13,white,true);
@@ -762,6 +785,7 @@ void drawCard(Canvas& c){
                     if(brave){
                         button(PlayerSync,L"Check again",24,actionY,160,28);
                         button(PlayerOpenBrowser,L"Open browser",208,actionY,160,28);
+                        if(cacheAvailable)button(PlayerShowCached,L"Cached playlists",70,actionY+34,260,24);
                     }else{
                         button(PlayerGetBrave,L"Get Brave",70,actionY,260,28);
                     }
@@ -784,6 +808,18 @@ void drawCard(Canvas& c){
             }
             const bool shortRoller=attention>0;
             const int count=shortRoller?3:5;
+            const bool scrollable=total>count;
+            v.rollerSlots=count;
+            v.rollerTop=listTop;
+            v.rollerHeight=shortRoller?102.f:146.f;
+            if(scrollable){
+                v.thumbHeight=std::max(18.f,v.rollerHeight*count/total);
+                v.thumbTop=listTop+(v.rollerHeight-v.thumbHeight)*selected/(total-1);
+                c.box(379,listTop,4,v.rollerHeight,2,0xff343437);
+                const bool hot=v.hot==PlayerScrollbar || v.pressed==PlayerScrollbar;
+                c.box(hot?377.f:378.f,v.thumbTop,hot?8.f:6.f,v.thumbHeight,3,hot?white:0xff99999f);
+                hit(PlayerScrollbar,370,listTop,22,v.rollerHeight);
+            }
             const float tops5[]={0.f,24.f,54.f,92.f,122.f};
             const float tops3[]={0.f,32.f,72.f};
             for(int offset=-count/2;offset<=count/2;++offset){
@@ -791,27 +827,30 @@ void drawCard(Canvas& c){
                 if(index<0||index>=total)continue;
                 const int distance=std::abs(offset);
                 const float h=distance==0?38.f:(distance==1?30.f:24.f);
-                const float w=distance==0?368.f:(distance==1?332.f:300.f);
-                const float x=(music::ui::PageWidth-w)*.5f;
+                const float w=(distance==0?368.f:(distance==1?332.f:300.f))-(scrollable?18.f:0.f);
+                const float x=(music::ui::PageWidth-w-(scrollable?18.f:0.f))*.5f;
                 const float top=listTop+(shortRoller?tops3[offset+1]:tops5[offset+2]);
-                const auto& playlist=player.library.lists[index];
-                if(v.hot==PlayerRowFirst+index)c.box(x,top,w,h,13,0xff232326);
-                else if(distance==0)c.box(x,top,w,h,14,0xff202024);
+                const auto& playlist=player.library.lists()[index];
+                if(v.hot==PlayerRowFirst+index)c.box(x,top,w,h,13,hover);
+                else if(distance==0)c.box(x,top,w,h,14,tile);
                 const Ink ink=distance==0?white:(distance==1?0xffc8c4be:0xff918e96);
                 const float size=distance==0?12.5f:(distance==1?11.f:10.f);
                 const float titleW=w-126.f;
                 c.text(playlist.title,x+18,top+(h-19)*.5f,titleW,19,size,ink,distance==0);
                 std::wstring tag=playlist.both?L"Both":playlist.origin==L"video"?L"YouTube":L"YouTube Music";
                 c.text(tag,x+w-102,top+(h-16)*.5f,88,16,distance==0?9.f:8.f,
-                       distance==0?0xffa8a4ad:0xff77747c,false,true);
+                       distance==0?0xffa8a4ad:0xffa09ca6,false,true);
                 hit(PlayerRowFirst+index,x,top,w,h);
             }
         }
-        if(signedIn&&total>0&&attention==0){
-            // Persistent, compact statement of the one browser-only job. It
-            // sits below the outermost roller row and never covers a control.
-            c.text(L"Create, edit or add to playlists in the pane; everything else plays here.",
-                   30,359,340,14,7.8f,0xff918e96,false,true);
+        if(v.playerFocus){
+            const int focused=v.playerFocus==PlayerRowFirst?PlayerRowFirst+player.selected:v.playerFocus;
+            const auto found=std::find_if(v.hits.begin(),v.hits.end(),[&](const Hit& h){return h.action==focused;});
+            if(found!=v.hits.end()){
+                const auto& r=found->rect;
+                GraphicsPath ring;roundPath(ring,r.X-dx+1,r.Y+1,r.Width-2,r.Height-2,8);
+                Pen pen(Color(0xffcfb9ef),1.5f);c.g.DrawPath(&pen,&ring);
+            }
         }
         break;}
     case Page::Settings:{

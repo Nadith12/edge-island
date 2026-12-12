@@ -9,6 +9,9 @@
 #include <algorithm>
 #include <filesystem>
 #include <map>
+#include <fstream>
+#include <iomanip>
+#include <sstream>
 using Microsoft::WRL::ComPtr;
 namespace fs = std::filesystem;
 std::shared_ptr<Gdiplus::Bitmap> copyAppIcon(HICON icon) {
@@ -125,18 +128,17 @@ BOOL CALLBACK collect(HWND w, LPARAM data) {
     reinterpret_cast<std::vector<WindowInfo>*>(data)->push_back({w,path,title}); return TRUE;
 }
 }
-std::vector<DockApp> listApps(std::vector<DockApp> const& previous) {
+namespace {
+std::vector<DockApp> readExplorerPins(const fs::path& dir, std::error_code& error) {
     std::vector<DockApp> apps;
-    PWSTR roaming{};
-    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_RoamingAppData,0,nullptr,&roaming))) {
-        fs::path dir = fs::path(roaming)/L"Microsoft/Internet Explorer/Quick Launch/User Pinned/TaskBar";
-        CoTaskMemFree(roaming); std::error_code error;
+    if (fs::exists(dir,error)) {
         for (fs::directory_iterator it(dir,error),end; !error && it != end; it.increment(error)) {
             auto p = it->path(); if (lower(p.extension()) != L".lnk") continue;
             ComPtr<IShellLinkW> link; ComPtr<IPersistFile> file; wchar_t target[32768]{};
             if (SUCCEEDED(CoCreateInstance(CLSID_ShellLink,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&link))) &&
-                SUCCEEDED(link.As(&file)) && SUCCEEDED(file->Load(p.c_str(),STGM_READ)))
+                SUCCEEDED(link.As(&file)) && SUCCEEDED(file->Load(p.c_str(),STGM_READ))) {
                 link->GetPath(target,ARRAYSIZE(target),nullptr,0);
+            } else continue;
             // Explorer's pin points to a shell namespace folder and has no executable path.
             if(!*target && link){
                 wchar_t iconPath[MAX_PATH]{}, expanded[MAX_PATH]{};int index{};
@@ -149,6 +151,101 @@ std::vector<DockApp> listApps(std::vector<DockApp> const& previous) {
         }
     }
     std::sort(apps.begin(),apps.end(),[](auto const& a,auto const& b){return a.shortcut < b.shortcut;});
+    return apps;
+}
+
+bool writePins(const fs::path& storage, const std::vector<DockApp>& pins) {
+    std::error_code error;
+    fs::create_directories(storage.parent_path(),error);
+    if (error) return false;
+    std::wostringstream output;
+    output << L"EdgeIsland.TaskbarPins.1\n";
+    for (const auto& app : pins)
+        output << std::quoted(app.key) << L' ' << std::quoted(app.label) << L' ' << std::quoted(app.shortcut)
+               << L' ' << std::quoted(app.exe) << L' ' << std::quoted(app.aumid) << L'\n';
+    const auto text = output.str();
+    const auto staged = fs::path(storage.wstring() + L".tmp");
+    std::ofstream file(staged, std::ios::binary | std::ios::trunc);
+    file.write(reinterpret_cast<const char*>(text.data()), std::streamsize(text.size() * sizeof(wchar_t)));
+    file.close();
+    return file && MoveFileExW(staged.c_str(), storage.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+}
+
+bool readPins(const fs::path& storage, std::vector<DockApp>& pins) {
+    std::ifstream file(storage, std::ios::binary | std::ios::ate);
+    if (!file) return false;
+    const std::streamoff size = file.tellg();
+    if (size <= 0 || size > 4 * 1024 * 1024 || size % std::streamoff(sizeof(wchar_t))) return false;
+    std::wstring text(size_t(size) / sizeof(wchar_t), L'\0');
+    file.seekg(0);
+    if (!file.read(reinterpret_cast<char*>(text.data()), size)) return false;
+    std::wistringstream input(text);
+    std::wstring header;
+    if (!std::getline(input, header) || header != L"EdgeIsland.TaskbarPins.1") return false;
+    std::vector<DockApp> loaded;
+    while (input >> std::ws && !input.eof()) {
+        DockApp app;
+        if (!(input >> std::quoted(app.key) >> std::quoted(app.label) >> std::quoted(app.shortcut) >>
+              std::quoted(app.exe) >> std::quoted(app.aumid)) || app.key.empty()) return false;
+        app.pinned = true;
+        loaded.push_back(std::move(app));
+    }
+    pins = std::move(loaded);
+    return true;
+}
+}
+
+fs::path windowsTaskbarShortcuts() {
+    PWSTR roaming{};
+    if (FAILED(SHGetKnownFolderPath(FOLDERID_RoamingAppData,0,nullptr,&roaming))) return {};
+    auto dir = fs::path(roaming)/L"Microsoft/Internet Explorer/Quick Launch/User Pinned/TaskBar";
+    CoTaskMemFree(roaming);
+    return dir;
+}
+
+bool initializeDockPins(const fs::path& storage, const fs::path& shortcuts, std::vector<DockApp>& pins) {
+    std::error_code error;
+    if (fs::exists(storage,error)) return readPins(storage,pins);
+    if (error || shortcuts.empty()) return false;
+    auto imported = readExplorerPins(shortcuts,error);
+    if (error) return false;
+    const auto folder = storage.parent_path() / L"Imported taskbar shortcuts";
+    if (!imported.empty()) fs::create_directories(folder,error);
+    if (error) return false;
+    std::vector<DockApp> unique;
+    for (auto& app : imported) {
+        if (std::any_of(unique.begin(),unique.end(),[&](const DockApp& pin){return pin.key==app.key;})) continue;
+        const auto copy = folder / fs::path(app.shortcut).filename();
+        fs::copy_file(app.shortcut,copy,fs::copy_options::overwrite_existing,error);
+        if (error) return false;
+        app.shortcut = copy.wstring();
+        app.pinned = true;
+        unique.push_back(std::move(app));
+    }
+    if (!writePins(storage,unique)) return false;
+    pins = std::move(unique);
+    return true;
+}
+
+bool toggleDockPin(const fs::path& storage, std::vector<DockApp>& pins, const DockApp& app) {
+    auto next = pins;
+    const auto found = std::find_if(next.begin(),next.end(),[&](const DockApp& pin){return pin.key==app.key;});
+    if (found != next.end()) next.erase(found);
+    else {
+        if (app.key.empty() || (app.exe.empty() && app.shortcut.empty() && app.aumid.empty())) return false;
+        auto pin = app;
+        pin.windows.clear();
+        pin.pinned = true;
+        if (pin.shortcut.empty() && !pin.exe.empty()) pin.label = fs::path(pin.exe).stem().wstring();
+        next.push_back(std::move(pin));
+    }
+    if (!writePins(storage,next)) return false;
+    pins = std::move(next);
+    return true;
+}
+
+std::vector<DockApp> listApps(const std::vector<DockApp>& previous, const std::vector<DockApp>& pins) {
+    auto apps = pins;
     std::vector<WindowInfo> windows;
     EnumWindows(collect,reinterpret_cast<LPARAM>(&windows));
     for (auto& w : windows) {
@@ -162,7 +259,7 @@ std::vector<DockApp> listApps(std::vector<DockApp> const& previous) {
         return old-previous.begin();
     };
     std::stable_sort(apps.begin(),apps.end(),[&](auto& a,auto& b){
-        if (a.shortcut.empty() != b.shortcut.empty()) return !a.shortcut.empty();
+        if (a.pinned || b.pinned) return a.pinned && !b.pinned;
         return rank(a) < rank(b);
     });
     for (auto& app : apps) {
@@ -178,7 +275,13 @@ bool openApp(DockApp const& app,HWND active) {
         // There is no live window to focus. A launcher target must either start or
         // report a real failure; returning the shell result lets the click handler
         // say so instead of looking pressed for no reason.
-        return (INT_PTR)ShellExecuteW(nullptr,L"open",app.shortcut.c_str(),nullptr,nullptr,SW_SHOWNORMAL)>32;
+        if (!app.shortcut.empty() &&
+            (INT_PTR)ShellExecuteW(nullptr,L"open",app.shortcut.c_str(),nullptr,nullptr,SW_SHOWNORMAL)>32) return true;
+        if (!app.aumid.empty()) {
+            const auto target = L"shell:AppsFolder\\" + app.aumid;
+            if ((INT_PTR)ShellExecuteW(nullptr,L"open",target.c_str(),nullptr,nullptr,SW_SHOWNORMAL)>32) return true;
+        }
+        return !app.exe.empty() && (INT_PTR)ShellExecuteW(nullptr,L"open",app.exe.c_str(),nullptr,nullptr,SW_SHOWNORMAL)>32;
     }
     auto current = std::find(app.windows.begin(),app.windows.end(),active);
     HWND w = app.windows.front();

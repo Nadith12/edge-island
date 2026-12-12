@@ -528,9 +528,20 @@ Info resolve(const std::wstring& title,const std::wstring& body,const std::wstri
     }
     return validated(std::move(result));
 }
+Info windowsToast(const std::wstring& bodyProtocol, const std::wstring& appName) {
+    Info info;
+    info.appName = appName;
+    info.external = info.nativeToast = true;
+    if (safeUrl(bodyProtocol)) {
+        info.kind = Kind::Link;
+        info.target = bodyProtocol;
+    }
+    return info;
+}
+
 bool execute(const Info& info,const Executor& run,std::wstring* error){
     auto checked=validated(info);
-    if(!checked.actionable()){
+    if(checked.kind==Kind::None || checked.target.empty()){
         if(error)*error=checked.external?L"Nothing to open in this notification":L"";
         return false;
     }

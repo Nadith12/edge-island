@@ -1,6 +1,7 @@
 // Item 5 harness. It includes the real main.cpp so syncIslands, loadPreferences
 // and the brightness hit mapping are the production functions, not copies.
 #define EDGE_ISLAND_TEST_HOOKS
+#include <winrt/base.h>
 #include "../src/apps.h"
 #include "private_desktop.h"
 static int centreCalls{};
@@ -13,6 +14,8 @@ static NoticeRoute testCentre(){++centreCalls;return NoticeRoute::Shortcut;}
 #include "../src/monitor.h"
 
 #include <cstdio>
+#include <shobjidl.h>
+#include <wrl/client.h>
 #include <cwctype>
 #include <filesystem>
 #include <fstream>
@@ -78,7 +81,30 @@ void setBrightnessTarget(const std::wstring& source) {
     harnessBrightnessTarget = source;
 }
 
-int main(int argc,char**) {
+#include "music_bridge_fixture.h"
+
+int main(int argc,char** argv) {
+    if(argc==2 && std::string(argv[1])=="--native-toast-fixture"){
+        winrt::init_apartment(winrt::apartment_type::single_threaded);
+        toasts::start(nullptr);
+        bool invoked=false;
+        for(int attempts=0;attempts<150 && !invoked;++attempts){
+            for(const auto& event:toasts::take()){
+                if(event.title!=L"Edge Island UI test title" || event.body!=L"Edge Island UI test body")continue;
+                if(!notificationCentreVisible())openNotificationCentre();
+                Sleep(350);
+                invoked=toasts::invokeNativeCard({event.order,event.fileTime,event.title,event.body});
+                std::printf("Fixture native Invoke: %s\n",invoked?"accepted":"unavailable");
+                attempts=150;
+                break;
+            }
+            if(attempts<150)Sleep(100);
+        }
+        toasts::stop();
+        winrt::uninit_apartment();
+        return invoked?0:1;
+    }
+    if(argc==4 && std::string(argv[1])=="--music-fixture")return runMusicBridgeFixture(atoi(argv[2]),argv[3]);
     if(argc==1)return onPrivateDesktop();
     if(!privateDesktop())return 2;
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -265,6 +291,16 @@ int main(int argc,char**) {
     dock.frameReady=true;
     check(docksReady(1) && !docksReady(2),"all attached monitors require a rendered dock");
     dock.frameReady=false;
+    {
+        View testDock(Surface::Dock);
+        testDock.frame={-920,900,-120,980};testDock.scale=1.25f;
+        testDock.hit(Tray,300,0,24,44);
+        check(trayAnchorX(testDock,-920,301)==-530,
+              "drawer follows the painted chevron on a scaled left-hand screen");
+        testDock.hits.clear();
+        check(trayAnchorX(testDock,-920,100)==-795,
+              "a missing tray hit rectangle falls back to the source pointer");
+    }
 
     // Real window creation/teardown. One extra island is expected for every
     // non-primary display; with a single-display machine the expected count is 0.
@@ -948,6 +984,63 @@ int main(int argc,char**) {
     check(!instruments::noticeStatus().empty(),"the notification status is never blank");
     check(!instruments::suppressionStatus().empty(),"the suppression status is never blank");
 
+    {
+        winrt::init_apartment(winrt::apartment_type::single_threaded);
+        const auto parse=[](const char* xml){return toasts::bodyProtocol(xml);};
+        const std::wstring declared=L"https://example.com/message?id=123&view=thread#reply";
+        const auto toastTarget=parse(R"(<toast launch='https://example.com/message?id=123&amp;view=thread#reply' activationType='protocol'><visual><binding><text>https://example.com/different</text></binding></visual><actions><action activationType='protocol' arguments='https://example.com/button'/></actions></toast>)");
+        check(toastTarget==declared,"toast body protocol preserves the exact decoded destination");
+        check(parse(R"(<toast launch='https://example.com/app' activationType='foreground'/>)").empty(),
+              "a foreground app argument is never treated as a URL");
+        check(parse(R"(<toast><actions><action activationType='protocol' arguments='https://example.com/button'/></actions></toast>)").empty(),
+              "a button destination is not used for a notification body click");
+        check(parse(R"(<toast activationType='protocol' launch='https://example.com/app' protocolActivationTargetApplicationPfn='Example_App'/>)").empty(),
+              "Windows handles a protocol bound to a specific app");
+        check(parse(R"(<!DOCTYPE toast [<!ENTITY x SYSTEM 'file:///unreadable'>]><toast activationType='protocol' launch='&x;'/>)").empty(),
+              "a DTD cannot supply notification launch data");
+        check(parse("<toast activationType='protocol' launch='https://example.com/app'").empty(),
+              "a malformed toast cannot declare a destination");
+        winrt::uninit_apartment();
+
+        auto browser=[](const notices::Info& info,std::wstring*){
+            return info.target==L"https://example.com/message?id=123&view=thread#reply";
+        };
+        auto failOpen=[](const notices::Info&,std::wstring*){return false;};
+        auto center=[](){return true;};
+        auto failCenter=[](){return false;};
+        const notices::Info::NativeCard card{42,100,L"Fixture title",L"Fixture body"};
+        check(toasts::nativeCardLabelMatches(card,L"Fixture title. Fixture body. . Received at 8:44 PM",L"8:44 PM"),
+              "matches the full native row label observed on Windows");
+        check(!toasts::nativeCardLabelMatches(card,L"Fixture title. Wrong body. . Received at 8:44 PM",L"8:44 PM") &&
+              !toasts::nativeCardLabelMatches(card,L"Fixture title. Fixture body. . Received at 8:45 PM",L"8:44 PM"),
+              "rejects the wrong message or time");
+        auto native=[](const notices::Info::NativeCard& value){return value.order==42;};
+        const auto web=notices::windowsToast(toastTarget,L"Source");
+        check(activateNotice(web,browser,failCenter)==NoticeClick::Opened,
+              "a toast click opens the declared URL including query and fragment");
+        check(activateNotice(web,failOpen,center)==NoticeClick::WindowsCenter,
+              "a browser failure defers to the original toast");
+        auto opaque=notices::windowsToast(L"example-app:private-argument",L"Source");
+        check(opaque.actionable() && opaque.kind==notices::Kind::None &&
+              activateNotice(opaque,browser,center)==NoticeClick::WindowsCenter,
+              "app-specific activation is handed to Windows without trying an inferred app or URL");
+        check(activateNotice(opaque,browser,failCenter)==NoticeClick::Failed,
+              "a failed Windows handoff cannot be reported as a successful launch");
+        content::notices.clear();
+        opaque.card=card;
+        check(activateNotice(opaque,failOpen,center,native)==NoticeClick::Opened,
+              "a confirmed native card invocation completes the Edge Island click");
+        content::notice(L"Fixture toast",L"",{},opaque);
+        const auto serial=content::notices.front().serial;
+        bannerQueue.push_back(content::notices.front());
+        bannerShowing=true;bannerOwner=&island;
+        finishNoticeClick(serial,NoticeClick::WindowsCenter);
+        finishBannerClick(serial,NoticeClick::WindowsCenter);
+        check(content::notices.size()==1 && bannerQueue.empty(),
+              "both handoff paths keep the notice available for a retry");
+        content::notices.clear();feedback.clear();messageUntil=0;
+    }
+
     std::wstring parsedTitle,parsedBody;
     check(toasts::parsePayload("<toast><visual><binding template=\"ToastGeneric\"><text>Hello</text></binding></visual></toast>",
                                parsedTitle,parsedBody) && parsedTitle==L"Hello",
@@ -999,6 +1092,32 @@ int main(int argc,char**) {
     check(content::notices.size()==1,"an invisible-only notification is dropped instead of shown blank");
     content::notices.clear();
 
+    {
+        View source(Surface::Island);
+        source.screen=island.screen;source.device=island.device;
+        source.pageIndex=int(Page::Notices);
+        focusIsland(source);
+        filterIndex=3;clipOffset=7;
+        content::clipboardNotice(L"Image copied to clipboard");
+        const auto copied=content::notices.front();
+        check(copied.action.actionable() && copied.action.kind==notices::Kind::Clipboard,
+              "a copied-image notification carries an explicit Clipboard action");
+        clickNotice(copied.serial);
+        check(page==Page::Clips && source.goal==1 && filterIndex==0 && clipOffset==0 && !findNotice(copied.serial),
+              "the copied-image notice opens Clipboard history at the newest items");
+
+        content::clipboardNotice(L"Screenshot copied to clipboard");
+        const auto screenshot=content::notices.front();
+        bannerQueue.push_back(screenshot);
+        bannerShowing=true;bannerOwner=&source;
+        focusIsland(island);
+        clickBanner(screenshot.serial);
+        check(activeIsland==&source && page==Page::Clips && bannerQueue.empty() && !findNotice(screenshot.serial),
+              "the screenshot banner opens Clipboard history on the island that showed it");
+        focusIsland(island);
+        content::notices.clear();
+    }
+
     // A notice with no target used to vanish as if it had opened something.
     content::notice(L"Notice with no link");
     const unsigned noLinkSerial=content::notices.front().serial;
@@ -1017,6 +1136,41 @@ int main(int argc,char**) {
           "a banner with no target closes and explains itself");
     feedback.clear();messageUntil=0;bannerFeedback=false;content::notices.clear();bannerQueue.clear();bannerShowing=false;
 
+    {
+        const auto root=std::filesystem::path(tempIni()+L".taskbar-pins");
+        const auto source=root/L"Explorer", storage=root/L"EdgeIsland"/L"TaskbarPins.dat";
+        std::filesystem::create_directories(source);
+        CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);
+        Microsoft::WRL::ComPtr<IShellLinkW> link;
+        Microsoft::WRL::ComPtr<IPersistFile> file;
+        wchar_t executable[MAX_PATH]{};
+        GetModuleFileNameW(nullptr,executable,ARRAYSIZE(executable));
+        const auto shortcut=source/L"Test pin.lnk";
+        const bool created=SUCCEEDED(CoCreateInstance(CLSID_ShellLink,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&link))) &&
+            SUCCEEDED(link->SetPath(executable)) && SUCCEEDED(link.As(&file)) && SUCCEEDED(file->Save(shortcut.c_str(),TRUE));
+        check(created,"created a real Explorer-format pin fixture");
+        std::vector<DockApp> pins;
+        check(initializeDockPins(storage,source,pins) && pins.size()==1 && pins[0].pinned &&
+              pins[0].shortcut!=shortcut.wstring() && std::filesystem::exists(pins[0].shortcut),
+              "first run imports the shortcut into independent storage");
+        if(!pins.empty()){
+            const DockApp imported=pins.front();
+            check(toggleDockPin(storage,pins,imported) && pins.empty(),"unpin commits an empty taskbar list");
+            check(initializeDockPins(storage,source,pins) && pins.empty(),"restart does not reimport an unpinned Explorer shortcut");
+            DockApp running{L"fixture-running",L"Fixture window",L"",executable};
+            check(toggleDockPin(storage,pins,running) && pins.size()==1 && pins[0].pinned,
+                  "a running app without an Explorer shortcut can be pinned");
+            std::vector<DockApp> reopened;
+            check(initializeDockPins(storage,source,reopened) && reopened.size()==1 &&
+                  reopened[0].exe==executable && reopened[0].shortcut.empty(),
+                  "local pins retain a launch target after restart");
+            check(!toggleDockPin(storage/L"blocked",pins,running) && pins.size()==1,
+                  "write failure preserves the current pins");
+        }
+        file.Reset();link.Reset();CoUninitialize();
+        std::error_code ignored;std::filesystem::remove_all(root,ignored);
+    }
+
     // Item 10: the menu's screen placement and keyboard mapping are pure functions
     // of the work area, so they are checked without a real right-click.
     {
@@ -1028,11 +1182,22 @@ int main(int argc,char**) {
         POINT bottom = appmenu::placedAt(POINT{600, 900}, SIZE{300, 400}, work);
         check(bottom.y + 400 <= work.bottom - 8, "the app menu never runs off the bottom edge");
         POINT top = appmenu::placedAt(POINT{600, 60}, SIZE{300, 400}, work);
-        check(top.y >= work.top + 8 && top.y >= 60, "a menu with no room above opens below the anchor");
+        check(top.y == work.top + 8, "placement clamps at the top instead of flipping below the anchor");
         int budget = appmenu::heightBudget(work, 1.f);
         POINT full = appmenu::placedAt(POINT{600, 900}, SIZE{300, budget}, work);
         check(budget > 0 && full.y >= work.top + 8 && full.y + budget <= work.bottom - 8,
               "a menu sized from the work-area budget stays inside every edge");
+        View local(Surface::Dock);
+        local.scale=1.5f;local.frame={-1100,824,-300,914};
+        local.pointer=23;
+        const POINT fixed=dockAppMenuAnchor(local,2);
+        local.pointer=180;
+        const POINT moved=dockAppMenuAnchor(local,2);
+        check(fixed.x==moved.x && fixed.y==moved.y && fixed.x<0,
+              "the app menu anchor stays fixed across pointer positions on a scaled secondary dock");
+        const RECT aboveDock{-1280,0,0,fixed.y};
+        const auto popup=appmenu::placedAt(fixed,{360,420},aboveDock,12);
+        check(popup.y+420==local.frame.top-12,"the menu bottom sits above the dock with the DPI-scaled gap");
         check(appmenu::keyCommand(VK_ESCAPE) == appmenu::Key::Close, "Escape closes the app menu");
         check(appmenu::keyCommand(VK_DOWN) == appmenu::Key::Next, "Down moves the app menu selection");
         check(appmenu::keyCommand(VK_UP) == appmenu::Key::Previous, "Up moves the app menu selection");
@@ -1178,6 +1343,8 @@ int main(int argc,char**) {
         player.track.position = 30;
         player.track.duration = 120;
         player.flags.valid = true;
+        player.flags.shuffleKnown = true;
+        player.flags.volume = 70;
         player.flags.shuffle = true;
         player.flags.loop = 2;
         player.paneAlive = true;
@@ -1185,13 +1352,157 @@ int main(int argc,char**) {
         player.selected = 2;
         player.library.auth = music::library::AuthState::SignedIn;
         player.library.everSynced = true;
-        player.library.lists = {{L"One", L"1", L"music", false}, {L"Two", L"2", L"video", false},
+        player.library.setLists({{L"One", L"1", L"music", false}, {L"Two", L"2", L"video", false},
                                 {L"Both", L"3", L"music", true}, {L"Four", L"4", L"video", false},
-                                {L"Five", L"5", L"music", false}};
+                                {L"Five", L"5", L"music", false}});
         player.library.reads = {{L"music", L"music.youtube.com", L"", L"", L"out", L"", 0, 0, false},
                                 {L"video", L"www.youtube.com", L"", L"", L"out", L"", 0, 0, false}};
         player.library.status = L"Test status";
         music::ui::testSetState(player);
+
+        {
+            auto view = std::make_unique<View>(Surface::Island);
+            auto& playerView = *view;
+            playerView.screen = island.screen;
+            playerView.pageIndex = int(Page::Network);
+            playerView.visible = true;
+            playerView.progress = playerView.goal = 1.f;
+            HWND playerWindow = CreateWindowExW(WS_EX_LAYERED, L"EdgeIsland.Native", L"Player hover test",
+                WS_POPUP, 0, 0, 1, 1, nullptr, nullptr, instance, &playerView);
+            check(playerWindow != nullptr, "created a layered player for the hover check");
+            if (playerWindow) {
+                render(playerView);
+                const int playerLeft = int((playerView.width - music::ui::PageWidth) / 2.f);
+                const int transportY = int(music::ui::TransportY);
+                auto movePointer = [&](int x) {
+                    playerView.frameReady = false;
+                    SendMessageW(playerWindow, WM_MOUSEMOVE, 0, MAKELPARAM(playerLeft + x, transportY));
+                    return playerView.frameReady;
+                };
+                check(movePointer(112) && playerView.hot == PlayerShuffle,
+                      "moving onto Shuffle paints a frame without waiting for the player timer");
+                check(!movePointer(113) && playerView.hot == PlayerShuffle,
+                      "moving within the same player control does not paint another frame");
+                check(movePointer(288) && playerView.hot == PlayerLoop,
+                      "moving to Repeat immediately paints the new highlight");
+                check(movePointer(340) && playerView.hot == None,
+                      "moving into empty space immediately clears the highlight");
+                movePointer(112);
+                playerView.frameReady = false;
+                SendMessageW(playerWindow, WM_MOUSELEAVE, 0, 0);
+                check(playerView.frameReady && playerView.hot == None,
+                      "leaving the island clears the highlight before collapse");
+
+                auto longList=player;
+                longList.library.reads.clear();
+                std::vector<music::Playlist> fixtures(620);
+                for(int i=0;i<620;++i)fixtures[i]={L"Fixture",std::to_wstring(i),L"music"};
+                longList.library.setLists(std::move(fixtures));
+                auto preview=longList;
+                auto previewRows=preview.library.lists();
+                previewRows[18].title=L"Night Drive";
+                previewRows[19].title=L"Piano Sessions";
+                previewRows[20].title=L"Evening Mix";
+                previewRows[21].title=L"A long playlist name that should stay inside its row without covering the origin";
+                previewRows[22].title=L"Sunday Morning";
+                preview.library.setLists(std::move(previewRows));
+                preview.selected=20;preview.track.title=L"Midnight";preview.track.artist=L"Fixture artist";
+                music::ui::testSetState(preview);focusIsland(playerView);
+                playerView.playerFocus=PlayerRowFirst;
+                for(float scale:{1.f,1.25f,1.5f,2.f}){
+                    Bitmap bitmap(int(416*scale),int(music::ui::PageHeight*scale),PixelFormat32bppPARGB);
+                    {
+                        Graphics graphics(&bitmap);graphics.Clear(Color(shellBackground));
+                        graphics.SetSmoothingMode(SmoothingModeAntiAlias);graphics.ScaleTransform(scale,scale);
+                        Canvas canvas{graphics};playerView.hits.clear();drawCard(canvas);
+                    }
+                    check(playerView.thumbTop>=playerView.rollerTop &&
+                          playerView.thumbTop+playerView.thumbHeight<=playerView.rollerTop+playerView.rollerHeight &&
+                          playerView.rollerTop+playerView.rollerHeight<=music::ui::PageHeight,
+                          "scaled long-list frame keeps the selected thumb and rows in the roller");
+                    if(scale==1.5f && GetEnvironmentVariableW(L"EDGEISLAND_PLAYER_PREVIEW",nullptr,0)){
+                        CLSID png{};CLSIDFromString(L"{557cf406-1a04-11d3-9a73-0000f81ef32e}",&png);
+                        check(bitmap.Save(L"player-preview.png",&png)==Ok,"saved the fixture player preview");
+                    }
+                }
+                playerView.playerFocus=0;
+                longList.selected=0;
+                music::ui::testSetState(longList);render(playerView);
+                const auto pointerAt=[&](float x,float y){
+                    return MAKELPARAM(int(std::lround(x*playerView.scale)),int(std::lround(y*playerView.scale)));
+                };
+                const float railX=(playerView.width-music::ui::PageWidth)*.5f+381;
+                const float top=playerView.rollerTop;
+                check(playerView.at(railX,top+4)==PlayerScrollbar && playerView.thumbHeight>=18,
+                      "long lists reserve a hit-testable scrollbar outside the rows");
+                POINT wheelPoint{int(railX*playerView.scale),int((top+5)*playerView.scale)};
+                ClientToScreen(playerWindow,&wheelPoint);
+                auto wheel=[&](short delta){SendMessageW(playerWindow,WM_MOUSEWHEEL,MAKEWPARAM(0,delta),MAKELPARAM(wheelPoint.x,wheelPoint.y));};
+                wheel(-30);wheel(-30);wheel(-30);
+                check(music::ui::state().selected==0,"precision-wheel fragments do not over-scroll");
+                wheel(-30);wheel(-240);
+                check(music::ui::state().selected==3,"wheel accumulates partial detents and honors multi-detent input");
+                SendMessageW(playerWindow,WM_LBUTTONDOWN,MK_LBUTTON,pointerAt(railX,playerView.thumbTop+5));
+                SendMessageW(playerWindow,WM_MOUSEMOVE,MK_LBUTTON,pointerAt(railX,top+500));
+                SendMessageW(playerWindow,WM_LBUTTONUP,0,pointerAt(railX,top+500));
+                check(music::ui::state().selected==619 && GetCapture()!=playerWindow,"dragging outside reaches the last playlist and releases capture");
+                cardAction(PlayerRowFirst+619);
+                check(music::ui::testPlayIndex()==619,"playlist actions work past row 500");
+                SendMessageW(playerWindow,WM_KEYDOWN,VK_HOME,0);SendMessageW(playerWindow,WM_KEYDOWN,VK_NEXT,0);
+                check(music::ui::state().selected==5,"Home and Page Down navigate one visible page");
+                auto locked=longList;locked.library.auth=music::library::AuthState::SignedOut;
+                locked.flags.shuffleKnown=false;locked.flags.loop=-1;
+                music::ui::testSetState(locked);render(playerView);
+                SendMessageW(playerWindow,WM_KEYDOWN,VK_RETURN,0);
+                check(music::ui::testPlayIndex()==619 && playerView.at(railX,top+4)!=PlayerScrollbar,
+                      "Enter on the sign-in card cannot play a hidden cached row");
+                check(playerView.at(float(playerLeft)+112,music::ui::TransportY)!=PlayerShuffle &&
+                      playerView.at(float(playerLeft)+288,music::ui::TransportY)!=PlayerLoop,
+                      "unknown modes have no hit targets");
+                SendMessageW(playerWindow,WM_KEYDOWN,VK_TAB,0);
+                check(playerView.playerFocus!=0,"Tab selects a visible player action");
+                auto pending=player;pending.shufflePending=pending.repeatPending=true;
+                music::ui::testSetState(pending);render(playerView);
+                check(playerView.at(float(playerLeft)+112,music::ui::TransportY)!=PlayerShuffle &&
+                      playerView.at(float(playerLeft)+288,music::ui::TransportY)!=PlayerLoop,
+                      "pending controls cannot enqueue a second click");
+                playerView.playerFocus=0;
+                music::ui::testSetState(player);render(playerView);
+
+                // Give the fixture its own display rectangle so the edge
+                // watcher selects it instead of the primary island.
+                const LONG offset = island.screen.rcMonitor.right - playerView.screen.rcMonitor.left + 1;
+                OffsetRect(&playerView.screen.rcMonitor,offset,0);
+                OffsetRect(&playerView.screen.rcWork,offset,0);
+                extraIslands.push_back(std::move(view));
+                focusIsland(playerView);
+                cardAction(PlayerPane);
+                check(playerView.playerPanePinned && !island.playerPanePinned,
+                      "opening the pane pins only the island that requested it");
+                auto paneState = player;
+                paneState.starting = true;
+                music::ui::testSetState(paneState);
+                SendMessageW(playerWindow, WM_TIMER, Collapse, 0);
+                check(playerView.goal == 1, "leaving the island keeps it open while Brave launches");
+                paneState.starting = false;
+                paneState.paneVisible = true;
+                music::ui::testSetState(paneState);
+                const POINT outside{centerX(playerView), playerView.screen.rcWork.bottom - 1};
+                playerView.openedFromEdge = true;
+                checkTopEdge(outside);
+                SendMessageW(playerWindow, WM_TIMER, Collapse, 0);
+                check(playerView.goal == 1, "both auto-collapse paths keep the island open while Brave is visible");
+                paneState.paneVisible = false;
+                music::ui::testSetState(paneState);
+                checkTopEdge(outside);
+                check(!playerView.playerPanePinned && playerView.goal == 0,
+                      "hiding Brave releases the pin and restores edge collapse even if playback remains alive");
+                DestroyWindow(playerWindow);
+                extraIslands.pop_back();
+                focusIsland(island);
+                music::ui::testSetState(player);
+            }
+        }
 
         page = Page::Network;
         island.pageIndex = int(Page::Network);
@@ -1366,10 +1677,18 @@ int main(int argc,char**) {
         check(music::ui::testTransportAction() == int(music::Transport::Toggle), "the page's play control drives the toggle transport command");
         cardAction(PlayerNext);
         check(music::ui::testTransportAction() == int(music::Transport::Next), "the page's next control drives the next transport command");
-        cardAction(PlayerShuffle);
-        cardAction(PlayerLoop);
+        const auto preClick=music::ui::testModeRevision();
+        cardAction(PlayerShuffle);cardAction(PlayerShuffle);
+        cardAction(PlayerLoop);cardAction(PlayerLoop);
         check(music::ui::testShuffleCount() == 1 && music::ui::testLoopCount() == 1,
               "the page's shuffle and repeat controls drive the page's own state");
+        music::ui::testFinishMode(true,1);music::ui::testFinishMode(false,2);
+        music::ui::testPublishModes(preClick);
+        check(music::ui::state().flags.shuffle && music::ui::state().flags.loop==2,
+              "a read started before rapid clicks cannot roll back either confirmed mode");
+        music::ui::testPublishModes(music::ui::testModeRevision());
+        check(!music::ui::state().flags.shuffle && music::ui::state().flags.loop==0,
+              "a later external mode change appears on the island");
         cardAction(PlayerSync);
         cardAction(PlayerPane);
         cardAction(PlayerOpenBrowser);
@@ -1388,9 +1707,35 @@ int main(int argc,char**) {
               "one click on a playlist row centres it and starts it");
         check(music::ui::testColdPlayCount() == 1,
               "the cold-play path issues one playlist start, not a second click");
+        const auto staleVolumeRead = music::ui::testVolumeRevision();
         music::ui::setVolume(37);
         check(music::ui::testVolumeCount() == 1 && music::ui::testVolumeValue() == 37,
               "the volume control sets YouTube's volume, not the Windows endpoint");
+        const auto firstVolumeRequest = music::ui::testVolumeRevision();
+        check(music::ui::state().flags.volume == 37,
+              "the released volume is visible before the browser confirms it");
+        music::ui::testPublishVolume(staleVolumeRead, 70);
+        check(music::ui::state().flags.volume == 37,
+              "a player read in flight does not snap the slider back after release");
+        music::ui::setVolume(62);
+        const auto secondVolumeRequest = music::ui::testVolumeRevision();
+        music::ui::testFinishVolume(firstVolumeRequest, 37);
+        check(music::ui::state().flags.volume == 62,
+              "the first command's confirmation cannot replace a newer slider position");
+        music::ui::testFinishVolume(secondVolumeRequest, 62);
+        music::ui::testPublishVolume(secondVolumeRequest, 37);
+        check(music::ui::state().flags.volume == 62,
+              "a stale browser read cannot undo the newly confirmed volume");
+        music::ui::testPublishVolume(music::ui::testVolumeRevision(), -1);
+        check(music::ui::state().flags.volume == 62,
+              "a busy browser still displays the last confirmed volume");
+        music::ui::setVolume(18);
+        music::ui::testFinishVolume(music::ui::testVolumeRevision(), -1);
+        check(music::ui::state().flags.volume == 62,
+              "a failed volume command returns to the last confirmed setting");
+        music::ui::testPublishVolume(music::ui::testVolumeRevision(), 52);
+        check(music::ui::state().flags.volume == 52,
+              "fresh browser volume changes still update the slider");
         cardAction(PlayerQuitBrowser);
         check(music::ui::testQuitBrowserCount() == 1 && !music::ui::state().paneAlive,
               "the power control ends the pane and then disappears");
@@ -1408,6 +1753,24 @@ int main(int argc,char**) {
         auto noPane = player;
         noPane.paneAlive = false;
         noPane.paneVisible = false;
+        {
+            auto idle = noPane;
+            idle.track = {};
+            music::ui::testSetState(idle);
+            Bitmap frame(416, int(music::ui::PageHeight), PixelFormat32bppPARGB);
+            Graphics graphics(&frame);
+            Canvas canvas{graphics};
+            drawCard(canvas);
+            Color upper{}, lower{};
+            frame.GetPixel(38, 31, &upper);
+            frame.GetPixel(38, 150, &lower);
+            const auto darkGray = [](Color pixel) {
+                return pixel.GetA() == 255 && pixel.GetR() == pixel.GetG() &&
+                       pixel.GetG() == pixel.GetB() && pixel.GetR() <= 0x24;
+            };
+            check(darkGray(upper) && darkGray(lower) && upper.GetR() > lower.GetR(),
+                  "the idle player fills the now-playing card with a dark, neutral gray gradient");
+        }
         drawPlayer(noPane);
         check(!playerHit(PlayerQuitBrowser),
               "the power control disappears when no pane exists");
@@ -1420,51 +1783,38 @@ int main(int argc,char**) {
         {
             RECT work{0, 0, 1920, 1040};
             RECT islandRect{752, 0, 1168, 400};
-            const auto right = music::placePane(islandRect, work, 0, 0, 8, 36, 8, 640, 480);
+            const auto right = music::placePane(islandRect, work, 610, 8, 36, 360);
             check(right.side == music::PaneSide::Right && right.body.left == 1176 &&
-                      right.body.top == 0 && right.body.right == 1920 && right.body.bottom == 1032 &&
-                      right.strip.top == 0 && right.strip.bottom == 36,
-                  "the pane anchors 8 px to the right of the island and fills the work height");
+                      right.body.top == 0 && right.body.right == 1912 && right.body.bottom == 610,
+                  "the pane fills the right-side slot with a gap at each edge and a fixed height");
+            check(right.strip.left == right.body.left && right.strip.right == right.body.right &&
+                      right.strip.top == right.body.top && right.strip.bottom == 36,
+                  "the header matches the browser's width and top edge");
             RECT rightIsland{1500, 0, 1916, 400};
-            const auto left = music::placePane(rightIsland, work, 0, 0, 8, 36, 8, 640, 480);
-            check(left.side == music::PaneSide::Left && left.body.right == 1492 && left.body.left >= 0,
-                  "no room on the right falls back to the left with the same 8 px gap");
-            RECT fullWidthIsland{0, 0, 1920, 400};
-            const auto below = music::placePane(fullWidthIsland, work, 0, 0, 8, 36, 8, 640, 480);
-            check(below.side == music::PaneSide::Below && below.body.top == 408 && below.body.bottom == 1032,
-                  "no room on either side falls back below the island");
-            const auto fullHeight = music::placePane(islandRect, work, 0, work.bottom, 8, 36, 8, 640, 480);
-            check(fullHeight.body.top == 0 && fullHeight.body.bottom == work.bottom,
-                  "a manually enlarged pane can use the full work-area height");
-            RECT edgeIsland{1800, 0, 1920, 400};
-            const auto clamped = music::placePane(edgeIsland, work, 0, 0, 8, 36, 8, 640, 480, 9999, -9999);
-            check(clamped.body.left >= work.left && clamped.body.top >= work.top &&
-                      clamped.body.right <= work.right && clamped.body.bottom <= work.bottom,
-                  "a dragged pane is clamped inside the work area on every edge");
-
-            // A monitor to the right of the primary has its own origin. The
-            // panel must hang off that island, not the primary's (0,0).
-            RECT secondWork{1920, 0, 3840, 1040};
-            RECT secondIsland{2600, 0, 3016, 400};
-            const auto second = music::placePane(secondIsland, secondWork, 0, 0, 8, 36, 8, 640, 480);
-            check(second.side == music::PaneSide::Right && second.body.left == 3024 &&
-                      second.body.right == 3840 && second.body.top == 0 && second.body.bottom == 1032,
-                  "a secondary-display island anchors the pane in that monitor's coordinates");
-
-            // 150% DPI: the 8/36/8 measurements and 640x480 minimum scale.
+            const auto below = music::placePane(rightIsland, work, 760, 8, 36, 360);
+            check(below.side == music::PaneSide::Below && below.body.top == 408 &&
+                      below.body.right == 1912 && below.body.bottom == 1032,
+                  "a narrow right-side slot falls back below without covering the island");
+            RECT narrowWork{1920, 3, 3456, 963};
+            RECT narrowIsland{2480, 3, 2896, 483};
+            const auto narrow = music::placePane(narrowIsland, narrowWork, 610, 8, 36, 360);
+            check(narrow.side == music::PaneSide::Right && narrow.body.left == 2904 &&
+                      narrow.body.right == 3448 && narrow.body.top == 3 && narrow.body.bottom == 613,
+                  "the narrower secondary display still fills the room beside its island");
             RECT scaledWork{0, 0, 2560, 1440};
             RECT scaledIsland{700, 0, 1400, 600};
-            const auto scaled = music::placePane(scaledIsland, scaledWork, 0, 0, 12, 54, 12, 960, 720);
+            const auto scaled = music::placePane(scaledIsland, scaledWork, 1140, 12, 54, 540);
             check(scaled.side == music::PaneSide::Right && scaled.body.left == 1412 &&
-                      scaled.body.top == 0 && scaled.body.right == 2560 && scaled.body.bottom == 1428 &&
+                      scaled.body.right == 2548 && scaled.body.top == 0 && scaled.body.bottom == 1140 &&
                       scaled.strip.bottom - scaled.strip.top == 54,
-                  "the anchor, strip and margins scale at 150% DPI");
+                  "the side gaps and header height scale at 150% DPI");
         }
+
 
         auto out = player;
         out.library.auth = music::library::AuthState::SignedOut;
         out.library.everSynced = false;
-        out.library.lists.clear();
+        out.library.setLists({});
         out.library.reads.clear();
         out.signingIn = false;
         drawPlayer(out);
@@ -1494,7 +1844,7 @@ int main(int argc,char**) {
         auto signedNotRead = player;
         signedNotRead.library.auth = music::library::AuthState::SignedIn;
         signedNotRead.library.everSynced = false;
-        signedNotRead.library.lists.clear();
+        signedNotRead.library.setLists({});
         signedNotRead.library.reads.clear();
         drawPlayer(signedNotRead);
         check(playerHit(PlayerSync) && !playerHit(PlayerSignInMusic),
@@ -1545,7 +1895,7 @@ int main(int argc,char**) {
 
         auto cached = timedOut;
         cached.library.everSynced = true;
-        cached.library.lists = player.library.lists;
+        cached.library.playlists = player.library.playlists;
         drawPlayer(cached);
         check(playerCardHit(PlayerShowCached), "a timed-out check offers its cached playlists");
         {
@@ -1609,8 +1959,8 @@ int main(int argc,char**) {
                   "the first-run card asks for YouTube Music sign-in");
             check(body.find("Create, edit or add to playlists in the pane") != std::string::npos,
                   "the page says playlist editing and adding are the browser-only steps");
-            check(body.find("everything else plays here") != std::string::npos,
-                  "the signed-in list also states that ordinary playback needs no browser");
+            check(body.find("everything else plays here") == std::string::npos,
+                  "the signed-in playlist list has no footer hint");
             check(body.find("player itself needs no browser") != std::string::npos,
                   "the page says ordinary playback needs no browser");
             check(body.find("L\"Network\"") == std::string::npos, "the page heading no longer says Network");
@@ -1714,8 +2064,8 @@ int main(int argc,char**) {
               "the strip is created on the island UI thread before any pane worker");
         check(braveText.find("IsWindowVisible(window) || mediaPrimed_") != std::string::npos,
               "media warm-up does not hide the strip of an already visible pane");
-        check(braveText.find("geometrySettledUntil_") != std::string::npos &&
-                  braveText.find("bodyApplied_ = RECT{}") != std::string::npos,
+        check(braveText.find("if (!EqualRect(&placement.body, &actual))") != std::string::npos &&
+                  braveText.find("lockPaneFrame(window)") != std::string::npos,
               "a restarted pane reapplies the anchor instead of accepting Chromium's old bounds");
         check(braveText.find("if (!layoutPanel())") != std::string::npos &&
                   braveText.find("// Fail closed: no island anchor") != std::string::npos,
@@ -1724,9 +2074,9 @@ int main(int argc,char**) {
                   pageText.find("foregroundChanged") != std::string::npos,
               "the island foreground hook raises the strip when the pane is activated");
         check(braveText.find("WM_LBUTTONDOWN") != std::string::npos &&
-                  braveText.find("dragBy") != std::string::npos &&
+                  braveText.find("overPaneCollapse(window, point)") != std::string::npos &&
                   braveText.find("pane->hide()") != std::string::npos,
-              "the strip has exactly the dash-collapse and drag gestures");
+              "the strip handles the dash-collapse gesture");
     }
 
     // The product's own Volume key round-trips through a temporary app-data
@@ -1757,6 +2107,24 @@ int main(int argc,char**) {
         check(music::loadSettings().paneLayout == 2 && music::loadSettings().paneOffsetX == 17 &&
                   music::loadSettings().paneOffsetY == -9,
               "the piece-3 pane layout version and manual offset round-trip through music.ini");
+        check(music::saveLastPlaylist(L"fixture-b") && music::loadSettings().lastPlaylist==L"fixture-b",
+              "the last started playlist ID survives restart");
+        music::ui::State centered;
+        centered.selectedId=music::loadSettings().lastPlaylist;
+        music::library::Store fresh;
+        fresh.setLists({{L"A",L"a",L"music"},{L"B",L"fixture-b",L"music",true}});
+        centered.refreshLibrary(fresh);
+        check(centered.selected==1,"restart centers the cached playlist by id");
+        fresh.setLists({{L"B",L"fixture-b",L"music",true},{L"A",L"a",L"music"}});
+        centered.refreshLibrary(fresh);
+        check(centered.selected==0,"changed library order preserves the centered identity");
+        music::library::store()=fresh;
+        music::library::save();
+        music::library::load();
+        auto cachedRows=music::library::snapshot();
+        check(cachedRows.lists().size()==2 && cachedRows.lists()[0].both &&
+              cachedRows.lists()[1].origin==L"music" && cachedRows.auth==music::library::AuthState::Unknown,
+              "both-origin and legacy rows survive a cache round-trip without proving sign-in");
         SetEnvironmentVariableW(L"EDGEISLAND_MUSIC_APPDATA", nullptr);
         std::error_code ec;
         std::filesystem::remove_all(dir, ec);
@@ -1788,6 +2156,34 @@ int main(int argc,char**) {
         auto many=preview::layoutFor(anchor,work,8,1.f);
         check(many.shown==5 && many.hidden==3 && many.cards.size()==5 && many.height>layout.height,
               "a grouped button shows five cards and summarises the rest as +N more");
+        auto narrow=preview::layoutFor({-480,1350,-408,1400},{-900,0,0,1400},8,1.5f);
+        check(narrow.shown==4 && narrow.hidden==4 && narrow.window.left>=-900 && narrow.window.right<=0,
+              "high-DPI portrait display keeps the preview inside its negative-coordinate work area");
+        HWND fixture=CreateWindowExW(0,L"STATIC",L"Preview fixture",WS_POPUP,
+                                      0,0,300,200,nullptr,nullptr,instance,nullptr);
+        if(!fixture)return 2;
+        preview::hover(fixture,L"first",L"First",nullptr,{fixture},anchor,1.f);
+        check(preview::testOpenAt({530,1020})==L"first","first hover opens the preview");
+        HWND sibling=CreateWindowExW(0,L"STATIC",L"Unrelated card",WS_POPUP,
+                                      0,0,300,200,nullptr,nullptr,instance,nullptr);
+        if(!sibling)return 2;
+        preview::hover(fixture,L"second",L"Second",nullptr,{fixture,sibling},{560,1000,620,1056},1.f);
+        check(preview::testOpenAt({590,1020})==L"second","one pointer move between app buttons arms the second preview");
+        HWND strip=FindWindowW(L"EdgeIsland.Preview",nullptr);
+        HWND firstClose=strip?FindWindowExW(strip,nullptr,L"Button",L"Close Preview fixture"):nullptr;
+        check(firstClose!=nullptr,"the private preview exposes the first window's close control");
+        if(firstClose){
+            for(int click=0;click<2;++click)SendMessageW(firstClose,BM_CLICK,0,0);
+            MSG pending{};
+            while(PeekMessageW(&pending,strip,WM_APP,0xbfff,PM_REMOVE))DispatchMessageW(&pending);
+            check(PeekMessageW(&pending,fixture,WM_CLOSE,WM_CLOSE,PM_REMOVE)!=FALSE,
+                  "a queued preview close reaches the original window");
+            check(!PeekMessageW(&pending,sibling,WM_CLOSE,WM_CLOSE,PM_REMOVE),
+                  "a duplicate queued close cannot hit the newly shifted card");
+        }
+        preview::dismiss();
+        DestroyWindow(sibling);
+        DestroyWindow(fixture);
         auto top=preview::layoutFor({500,0,560,56},work,2,1.f);
         check(top.below && top.window.top>=56,
               "a button at the top edge puts the preview below it");

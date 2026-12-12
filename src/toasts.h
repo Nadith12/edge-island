@@ -1,5 +1,6 @@
 #pragma once
 #include <windows.h>
+#include "notice-actions.h"
 #include <set>
 #include <string>
 #include <vector>
@@ -9,8 +10,9 @@
 // library, so notifications keep arriving without a package identity.
 namespace toasts {
 struct Event {
-    std::wstring title, body, appId, appName, tag, group;
+    std::wstring title, body, appId, appName, tag, group, bodyProtocol;
     ULONGLONG arrival{};
+    long long order{}, fileTime{};
 };
 struct App {
     std::wstring id, label;
@@ -29,5 +31,8 @@ void setFilter(bool silenceWindows, const std::set<std::wstring>& allowedApps);
 // Pure decisions used by the app and by the harness.
 bool shouldSuppress(bool silenceWindows, bool appAllowed, bool osAccepts);
 bool parsePayload(const std::string& utf8, std::wstring& title, std::wstring& body);
+std::wstring bodyProtocol(const std::string& utf8);
+bool invokeNativeCard(const notices::Info::NativeCard& card);
+bool nativeCardLabelMatches(const notices::Info::NativeCard& card, const std::wstring& name, const std::wstring& time);
 std::wstring appLabel(const std::wstring& aumid);
 }

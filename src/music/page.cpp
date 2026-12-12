@@ -23,6 +23,8 @@ std::atomic<bool> syncing{};
 std::atomic<bool> syncAgain{};
 std::atomic<bool> signingIn{};
 std::atomic<bool> signInPaneSeen{};
+std::atomic<bool> videoSignIn{};
+std::atomic<unsigned> signInAttempt{};
 std::atomic<bool> quitting{};
 std::atomic<ULONGLONG> syncStartedAt{};
 std::atomic<bool> syncFailed{};
@@ -32,12 +34,20 @@ ULONGLONG noticeUntil{};
 std::mutex workerGate;
 std::wstring workerNotice;
 std::mutex stateGate;
+// Protected by stateGate. A browser read that started before a request or
+// confirmation must not replace the confirmed value after the drag ends.
+unsigned long long volumeRevision{};
+int pendingVolume{-1};
+std::atomic<unsigned long long> modeRevision{};
 std::thread pollThread;
 std::atomic<bool> pollQuit{};
 std::atomic<ULONGLONG> pollActiveUntil{};
 // One serialized worker for the page's Brave/CDP commands. The UI thread only
 // queues a command; the worker owns the multi-second evaluate and settle work.
-std::thread actionThread;
+std::thread actionThread, libraryThread;
+std::mutex libraryWakeGate;
+std::condition_variable libraryWake;
+bool libraryRequested{};
 std::mutex actionGate;
 std::condition_variable actionWake;
 std::deque<std::function<void()>> actionQueue;
@@ -81,6 +91,43 @@ void setNotice(std::wstring text) {
     workerNotice = std::move(text);
 }
 
+unsigned long long beginVolumeRead() {
+    std::lock_guard<std::mutex> lock(stateGate);
+    return volumeRevision;
+}
+
+void publishPlayerFlags(State& state, runtime::PlayerFlags flags, unsigned long long readRevision,
+                        unsigned long long modeRead) {
+    // The caller holds stateGate.
+    if (pendingVolume >= 0 || readRevision != volumeRevision || (!flags.sampled && !flags.valid && state.paneAlive))
+        flags.volume = state.flags.volume;
+    if (state.paneAlive && !flags.sampled && !flags.valid) return;
+    if (modeRead != modeRevision || state.shufflePending) {
+        flags.shuffleKnown = state.flags.shuffleKnown;
+        flags.shuffle = state.flags.shuffle;
+    }
+    if (modeRead != modeRevision || state.repeatPending) flags.loop = state.flags.loop;
+    state.flags = flags;
+}
+
+unsigned long long requestVolume(int percent) {
+    std::lock_guard<std::mutex> lock(stateGate);
+    pendingVolume = percent;
+    return ++volumeRevision;
+}
+
+void finishVolume(State& state, unsigned long long request, int actual) {
+    std::lock_guard<std::mutex> lock(stateGate);
+    if (actual >= 0 && request == volumeRevision) {
+        state.flags.valid = true;
+        state.flags.volume = actual;
+    }
+    if (request == volumeRevision) {
+        pendingVolume = -1;
+        ++volumeRevision;
+    }
+}
+
 // The pane's CDP reads can take seconds. Keep them off the island's UI thread:
 // this poller copies the track and flags into the page state, and the island
 // only ever paints a snapshot. The engine's CDP gate keeps this safe alongside
@@ -117,7 +164,7 @@ void startPoll() {
             // volume mixer alone so a mute chosen there stays the person's own.
             const bool alive = runtime::paneAlive();
             if (alive) runtime::maintainMute(mutedByEnvironment());
-            if (alive && signingIn.load()) signInPaneSeen = true;
+
             // A closed sign-in window is a cancelled attempt, not a sign-in.
             // Keep the sign-in card so the person can try again. Wait until the
             // pane has existed once: the browser takes seconds to appear, and
@@ -126,8 +173,7 @@ void startPoll() {
                 SignInSignal::Cancelled) {
                 signingIn = false;
                 signInStartedAt = 0;
-                if (library::snapshot().auth == library::AuthState::Unknown)
-                    library::setAuth(library::AuthState::SignedOut);
+
                 {
                     std::lock_guard<std::mutex> lock(stateGate);
                     current.signingIn = false;
@@ -137,6 +183,10 @@ void startPoll() {
                 postChanged();
             }
             const bool active = GetTickCount64() < pollActiveUntil.load();
+            // Check a shown pane even when the user has switched island tabs.
+            // Publish its close before any DevTools work can delay the poll.
+            const bool visible = alive && (active || runtime::paneVisiblePublished()) &&
+                                 runtime::paneVisible();
             // A page that is not on screen still needs the pane's own state for
             // the hidden reload boundary; it just does not repaint the island.
             if (!alive && !active) continue;
@@ -153,8 +203,9 @@ void startPoll() {
                 continue;
             }
             const Track track = runtime::paneTrack();
+            const auto modeRead = modeRevision.load();
+            const auto flagsRevision = beginVolumeRead();
             const auto flags = runtime::playerFlags();
-            const bool visible = alive && runtime::paneVisible();
             const DWORD pid = alive ? runtime::pane().pid() : 0;
             if (pid != panePid) {
                 panePid = pid;
@@ -183,20 +234,25 @@ void startPoll() {
                     volumeTries = 0;
                     // Read before taking the page lock: this is a DevTools call
                     // and a slow page must not block the island while it paints.
+                    const auto settledModeRead = modeRevision.load();
+                    const auto settledRevision = beginVolumeRead();
                     const auto settledFlags = runtime::playerFlags();
                     std::lock_guard<std::mutex> lock(stateGate);
-                    current.flags = settledFlags;
+                    publishPlayerFlags(current, settledFlags, settledRevision, settledModeRead);
                 }
             }
             // While the sign-in pane is up, the page's own LOGGED_IN answer is
             // the only completion signal. A closed pane was handled above.
-            if (signingIn.load() && alive) {
-                const std::wstring marker = runtime::authMarker();
+            if (signingIn.load() && signInPaneSeen.load() && alive) {
+                const auto attempt = signInAttempt.load();
+                const bool video = videoSignIn.load();
+                const std::wstring marker = runtime::authMarker(video);
+                if (attempt != signInAttempt.load() || !signingIn.load()) continue;
                 if (signInSignal(true, signInPaneSeen.load(), alive, marker) == SignInSignal::Complete) {
                     signingIn = false;
                     signInPaneSeen = false;
                     signInStartedAt = 0;
-                    library::setAuth(library::AuthState::SignedIn);
+                    library::setAuth(video ? library::snapshot().auth : library::AuthState::SignedIn);
                     runtime::hidePane();
                     {
                         std::lock_guard<std::mutex> lock(stateGate);
@@ -211,8 +267,8 @@ void startPoll() {
             if (active) {
                 std::lock_guard<std::mutex> lock(stateGate);
                 current.track = track;
-                current.flags = flags;
                 current.paneAlive = alive;
+                publishPlayerFlags(current, flags, flagsRevision, modeRead);
                 current.paneVisible = visible;
                 current.starting = starting.load();
                 current.syncing = syncing.load();
@@ -337,7 +393,6 @@ void beginSync() {
         current.syncTimedOut = false;
     }
     postChanged();
-    syncAgain = false;
     if (!runtime::install().found()) {
         syncing = false;
         syncStartedAt = 0;
@@ -350,34 +405,33 @@ void beginSync() {
         current.notice = L"Reading both libraries…";
         noticeUntil = GetTickCount64() + 6000;
     }
-    enqueueAction([] {
-        // Starting Brave can wait up to 30 s. Do it on the page worker, never on
-        // the island's UI thread, then read both libraries in the same job.
-        std::wstring error;
-        if (!runtime::ensurePane(mutedByEnvironment(), error, false)) {
-            syncing = false;
-            syncStartedAt = 0;
-            syncFailed = true;
-            setNotice(error.empty() ? L"Brave did not start." : error);
-            if (syncAgain.exchange(false)) beginSync();
-            return;
-        }
-        // ensurePane(false) already hid the pane. Do not request another hide:
-        // a Show click that landed while the check ran would be overwritten.
-        std::wstring detail;
-        bool ok = false;
+    {
+        std::lock_guard<std::mutex> lock(libraryWakeGate);
+        libraryRequested = true;
+    }
+    libraryWake.notify_one();
+}
+
+void libraryWorker() {
+    for (;;) {
         {
-            std::lock_guard<std::mutex> gate(cdpGate());
-            if (runtime::session().isOpen()) ok = library::syncFromPane(runtime::session(), detail);
-            else detail = L"DevTools is not connected.";
+            std::unique_lock<std::mutex> lock(libraryWakeGate);
+            libraryWake.wait(lock, [] { return quitting || libraryRequested; });
+            if (quitting) return;
+            libraryRequested = false;
         }
-        if (ok) library::save();
+        std::wstring detail;
+        cdp::Session scrape;
+        const bool ok = runtime::openLibrarySession(scrape, mutedByEnvironment(), detail) &&
+                        library::syncFromPane(scrape, detail);
+        if (ok && library::snapshot().auth == library::AuthState::SignedIn) library::save();
         if (!detail.empty()) setNotice(detail);
         syncing = false;
         syncStartedAt = 0;
         syncFailed = !ok;
-        if (syncAgain.exchange(false)) beginSync();
-    });
+        if (!quitting && syncAgain.exchange(false)) beginSync();
+        postChanged();
+    }
 }
 
 void doTransport(Transport command) {
@@ -393,36 +447,55 @@ void doTransport(Transport command) {
     });
 }
 
-void doShuffle() {
-    enqueueAction([]() {
-        std::wstring note;
-        if (!runtime::toggleShuffle(note)) {
-            setNotice(note.empty() ? L"Shuffle is not available." : note);
-            return;
+void finishMode(State& page, bool shuffle, int confirmed) {
+    std::lock_guard<std::mutex> lock(stateGate);
+    if (shuffle) {
+        page.shufflePending = false;
+        if (confirmed >= 0) {
+            page.flags.shuffleKnown = true;
+            page.flags.shuffle = confirmed != 0;
         }
-        const auto flags = runtime::playerFlags();
-        std::lock_guard<std::mutex> lock(stateGate);
-        current.flags = flags;
-    });
+    } else {
+        page.repeatPending = false;
+        if (confirmed >= 0) page.flags.loop = confirmed;
+    }
+    ++modeRevision;
 }
 
-void doLoop() {
-    enqueueAction([]() {
-        std::wstring note;
-        if (!runtime::cycleLoop(note)) {
-            setNotice(note.empty() ? L"Repeat is not available." : note);
-            return;
-        }
-        const auto flags = runtime::playerFlags();
+void queueMode(bool shuffle) {
+    {
         std::lock_guard<std::mutex> lock(stateGate);
-        current.flags = flags;
+        State* page = &current;
+#ifdef EDGE_ISLAND_TEST_HOOKS
+        if (testMode) page = &testState;
+#endif
+        bool& pending = shuffle ? page->shufflePending : page->repeatPending;
+        if (pending) return;
+        pending = true;
+        ++modeRevision;
+    }
+#ifdef EDGE_ISLAND_TEST_HOOKS
+    if (testMode) {
+        if (shuffle) ++shufflesGenerated;
+        else ++loopsGenerated;
+        return;
+    }
+#endif
+    postChanged();
+    enqueueAction([shuffle] {
+        std::wstring note;
+        const int confirmed = runtime::changeMode(shuffle, note);
+        finishMode(current, shuffle, confirmed);
+        if (!note.empty()) setNotice(note);
     });
 }
 
 void doSignIn(const std::wstring& origin) {
     const std::wstring url = origin == L"video" ? L"https://www.youtube.com/"
                                                : L"https://music.youtube.com/";
-    signingIn = true;
+    if (signingIn.exchange(true)) return;
+    const auto attempt = ++signInAttempt;
+    videoSignIn = origin == L"video";
     signInPaneSeen = false;
     signInStartedAt = GetTickCount64();
     {
@@ -434,13 +507,16 @@ void doSignIn(const std::wstring& origin) {
     postChanged();
     // Do not put this behind the action queue: a slow library check must not
     // swallow a sign-in click. The operation still serializes on operationGate.
-    std::thread([url]() {
+    std::thread([url, attempt]() {
+        if (attempt != signInAttempt.load()) return;
         if (!signingIn.load() || quitting.load()) {
             signInStartedAt = 0;
             return;
         }
         std::wstring error;
-        if (!runtime::openUrl(url, mutedByEnvironment(), true, &error)) {
+        const bool openedPane = runtime::openUrl(url, mutedByEnvironment(), true, &error);
+        if (attempt != signInAttempt.load()) return;
+        if (!openedPane) {
             signingIn = false;
             signInPaneSeen = false;
             signInStartedAt = 0;
@@ -482,6 +558,17 @@ bool trackEndBoundary(const Track& nowTrack, const Track& wasTrack) {
            wasTrack.position >= wasTrack.duration - 2.5 && nowTrack.has && !nowTrack.playing;
 }
 
+void State::refreshLibrary(library::Store next) {
+    library = std::move(next);
+    const auto& rows = library.lists();
+    if (rows.empty()) { selected = 0; return; }
+    selected = std::clamp(selected, 0, int(rows.size()) - 1);
+    if (rows[selected].id == selectedId) return;
+    const auto found = std::find_if(rows.begin(), rows.end(), [&](const Playlist& row) { return row.id == selectedId; });
+    if (found != rows.end()) selected = int(found - rows.begin());
+    selectedId = rows[selected].id;
+}
+
 void initialize(HWND island) {
     if (initialized) return;
     islandWindow = island;
@@ -495,9 +582,11 @@ void initialize(HWND island) {
     runtime::refreshFilters();
     {
         std::lock_guard<std::mutex> lock(stateGate);
-        current.library = library::snapshot();
+        current.selectedId = runtime::settings().lastPlaylist;
+        current.refreshLibrary(library::snapshot());
         initialized = true;
     }
+    libraryThread = std::thread(libraryWorker);
     startActions();
     startPoll();
 }
@@ -510,11 +599,14 @@ void shutdown() {
         std::lock_guard<std::mutex> lock(actionGate);
         actionQueue.clear();
     }
+    { std::lock_guard<std::mutex> lock(libraryWakeGate); libraryRequested = false; }
+    libraryWake.notify_all();
     actionWake.notify_all();
     signingIn = false;
     signInStartedAt = 0;
     if (pollThread.joinable()) pollThread.join();
     if (actionThread.joinable()) actionThread.join();
+    if (libraryThread.joinable()) libraryThread.join();
     // Closing the island must not navigate the pane: its page keeps playing,
     // and the next island attaches to the same browser. Drop only the DevTools
     // socket; the pane lifecycle patch detaches the process group without
@@ -534,7 +626,7 @@ void open() {
         opened = true;
         {
             std::lock_guard<std::mutex> lock(stateGate);
-            current.library = library::snapshot();
+            current.refreshLibrary(library::snapshot());
         }
         // First visit: start the pane hidden and prove the session by reading
         // the page's own state before showing cached lists. The sync also fills
@@ -562,14 +654,14 @@ void tick() {
     current.paneVisible = runtime::paneVisiblePublished();
     current.starting = starting.load() || runtime::playbackPending();
     current.syncing = syncing.load();
-    current.library = library::snapshot();
+    current.refreshLibrary(library::snapshot());
     const ULONGLONG now = GetTickCount64();
     const bool activeSync = syncing.load();
     // library.busy can outlive its page worker (for example an exception while
     // reading a locked profile). It is still a check from the page's point of
     // view, so it needs the same finite deadline instead of an endless spinner.
     const bool activeCheck = activeSync || current.library.busy;
-    const bool timedOut = checkTimedOut(activeCheck, syncStartedAt.load(), now);
+    const bool timedOut = now >= current.library.readingUntil && checkTimedOut(activeCheck, syncStartedAt.load(), now);
     current.syncing = activeSync && !timedOut;
     current.syncTimedOut = timedOut || syncFailed.load();
     // Bound only the phase that opens the sign-in window. Once the window is
@@ -590,7 +682,7 @@ void tick() {
     current.starting = starting.load() || runtime::playbackPending();
     // A proven signed-in session has live rows; keep a signed-out cached view
     // open instead of dropping the person back to an empty sign-in card.
-    if (current.library.auth == library::AuthState::SignedIn) current.showCached = false;
+    if (current.library.auth == library::AuthState::SignedIn && !current.syncTimedOut && current.library.everSynced) current.showCached = false;
     std::wstring notice;
     {
         std::lock_guard<std::mutex> gate(workerGate);
@@ -611,24 +703,21 @@ void tick() {
         (current.notice == L"Starting player…" || current.notice.rfind(L"Opening ", 0) == 0))
         current.notice.clear();
     if (!current.notice.empty() && GetTickCount64() >= noticeUntil) current.notice.clear();
-    if (!current.library.lists.empty())
-        current.selected = std::clamp(current.selected, 0, int(current.library.lists.size()) - 1);
-    else current.selected = 0;
+
 }
 
-void scroll(int delta) {
-#ifdef EDGE_ISLAND_TEST_HOOKS
-    if (testMode) {
-        const int total = int(testState.library.lists.size());
-        testState.selected = std::clamp(testState.selected + (delta > 0 ? 1 : -1), 0,
-                                        (std::max)(0, total - 1));
-        return;
-    }
-#endif
+bool scroll(int delta) {
     std::lock_guard<std::mutex> lock(stateGate);
-    const int total = int(current.library.lists.size());
-    current.selected = std::clamp(current.selected + (delta > 0 ? 1 : -1), 0,
-                                  (std::max)(0, total - 1));
+    State* page = &current;
+#ifdef EDGE_ISLAND_TEST_HOOKS
+    if (testMode) page = &testState;
+#endif
+    const int last = (std::max)(0, int(page->library.lists().size()) - 1);
+    const int index = int(std::clamp(static_cast<long long>(page->selected) + delta, 0LL, static_cast<long long>(last)));
+    if (page->selected == index) return false;
+    page->selected = index;
+    page->selectedId = page->library.lists()[index].id;
+    return true;
 }
 
 void syncNow() {
@@ -652,12 +741,12 @@ void showCached() {
 #ifdef EDGE_ISLAND_TEST_HOOKS
     if (testMode) {
         std::lock_guard<std::mutex> lock(stateGate);
-        if (!testState.library.lists.empty()) testState.showCached = true;
+        if (!testState.library.lists().empty()) testState.showCached = true;
         return;
     }
 #endif
     std::lock_guard<std::mutex> lock(stateGate);
-    if (!current.library.lists.empty()) current.showCached = true;
+    if (!current.library.lists().empty()) current.showCached = true;
     postChanged();
 }
 
@@ -671,18 +760,20 @@ void playIndex(int index) {
         return;
     }
 #endif
-    const auto lists = library::snapshot().lists;
-    if (index < 0 || index >= int(lists.size())) return;
+    Playlist chosen;
     {
         std::lock_guard<std::mutex> lock(stateGate);
         // A row click is the click: centre it and start it. A second click is
         // not required just because the row was above or below the centre.
+        if (index < 0 || index >= int(current.library.lists().size())) return;
+        chosen = current.library.lists()[index];
         current.selected = index;
-        current.notice = runtime::paneAlivePublished() ? L"Opening " + lists[index].title
+        current.selectedId = chosen.id;
+        current.notice = runtime::paneAlivePublished() ? L"Opening " + chosen.title
                                                         : L"Starting player…";
         noticeUntil = GetTickCount64() + 30000;
     }
-    runtime::playPlaylistAsync(lists[index], mutedByEnvironment());
+    runtime::playPlaylistAsync(chosen, mutedByEnvironment());
 }
 
 void transport(Transport command) {
@@ -728,23 +819,11 @@ void seek(double fraction) {
 }
 
 void toggleShuffle() {
-#ifdef EDGE_ISLAND_TEST_HOOKS
-    if (testMode) {
-        ++shufflesGenerated;
-        return;
-    }
-#endif
-    doShuffle();
+    queueMode(true);
 }
 
 void cycleLoop() {
-#ifdef EDGE_ISLAND_TEST_HOOKS
-    if (testMode) {
-        ++loopsGenerated;
-        return;
-    }
-#endif
-    doLoop();
+    queueMode(false);
 }
 
 void togglePane() {
@@ -788,6 +867,14 @@ void openPane() {
         current.paneAlive = runtime::paneAlivePublished();
         current.paneVisible = runtime::paneVisiblePublished();
     }
+}
+
+bool paneKeepsIslandOpen() {
+#ifdef EDGE_ISLAND_TEST_HOOKS
+    if (testMode) return testState.paneVisible || testState.starting || testState.signingIn;
+#endif
+    return starting.load() || (signingIn.load() && !signInPaneSeen.load()) ||
+           runtime::paneVisiblePublished();
 }
 
 void cancelSignIn() {
@@ -873,16 +960,15 @@ void openBrave() {
 
 void setVolume(int percent) {
     percent = std::clamp(percent, 0, 100);
+    const auto request = requestVolume(percent);
 #ifdef EDGE_ISLAND_TEST_HOOKS
     if (testMode) {
         lastVolume = percent;
         ++volumeSets;
-        testState.flags.volume = percent;
-        testState.flags.valid = true;
         return;
     }
 #endif
-    enqueueAction([percent]() {
+    enqueueAction([percent, request]() {
         const int previous = runtime::settings().volume;
         // The person's choice wins over the one-time adoption: claim it before
         // the page call, so a poll tick cannot adopt a default on top of it.
@@ -891,26 +977,27 @@ void setVolume(int percent) {
         std::wstring note;
         if (!runtime::setPlayerVolume(percent, actual, note)) {
             runtime::settings().volume = previous;
+            finishVolume(current, request, -1);
             setNotice(note.empty() ? L"YouTube volume could not be changed." : note);
             return;
         }
         runtime::settings().volume = actual;
+        finishVolume(current, request, actual);
         Settings saved = loadSettings();
         saved.volume = actual;
         if(!saveSettings(saved)) setNotice(L"Player volume could not be saved");
         runtime::rearmDocumentScript();
-        std::lock_guard<std::mutex> lock(stateGate);
-        current.flags.valid = true;
-        current.flags.volume = actual;
     });
 }
 
 State state() {
-#ifdef EDGE_ISLAND_TEST_HOOKS
-    if (testMode) return testState;
-#endif
     std::lock_guard<std::mutex> lock(stateGate);
-    return current;
+    State snapshot = current;
+#ifdef EDGE_ISLAND_TEST_HOOKS
+    if (testMode) snapshot = testState;
+#endif
+    if (pendingVolume >= 0) snapshot.flags.volume = pendingVolume;
+    return snapshot;
 }
 
 #ifdef EDGE_ISLAND_TEST_HOOKS
@@ -919,6 +1006,8 @@ void testReset() {
     {
         std::lock_guard<std::mutex> lock(stateGate);
         testState = State{};
+        pendingVolume = -1;
+        volumeRevision = 0;
     }
     opensGenerated = 0;
     lastPlayIndex = -1;
@@ -950,6 +1039,16 @@ int testSeekCount() { return seeksGenerated; }
 double testSeekFraction() { return lastSeekFraction; }
 int testShuffleCount() { return shufflesGenerated; }
 int testLoopCount() { return loopsGenerated; }
+unsigned long long testModeRevision() { return modeRevision; }
+void testFinishMode(bool shuffle, int value) { finishMode(testState, shuffle, value); }
+void testPublishModes(unsigned long long read) {
+    std::lock_guard<std::mutex> lock(stateGate);
+    auto flags = testState.flags;
+    flags.sampled = true;
+    flags.shuffle = false;
+    flags.loop = 0;
+    publishPlayerFlags(testState, flags, volumeRevision, read);
+}
 int testSyncCount() { return syncsGenerated; }
 int testPaneCount() { return panesGenerated; }
 int testQuitBrowserCount() { return quitBrowsersGenerated; }
@@ -957,6 +1056,18 @@ int testSignInCount() { return signInsGenerated; }
 int testCancelSignInCount() { return signInsCancelled; }
 int testVolumeCount() { return volumeSets; }
 int testVolumeValue() { return lastVolume; }
+unsigned long long testVolumeRevision() { return beginVolumeRead(); }
+void testPublishVolume(unsigned long long readRevision, int percent) {
+    std::lock_guard<std::mutex> lock(stateGate);
+    auto flags = testState.flags;
+    flags.valid = percent >= 0;
+    flags.sampled = percent >= 0;
+    flags.volume = percent;
+    publishPlayerFlags(testState, flags, readRevision, modeRevision.load());
+}
+void testFinishVolume(unsigned long long request, int actual) {
+    finishVolume(testState, request, actual);
+}
 int testColdPlayCount() { return coldPlays; }
 #endif
 

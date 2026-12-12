@@ -20,7 +20,7 @@ namespace appmenu {
 namespace {
 constexpr UINT MenuKey = WM_APP + 62;
 constexpr UINT_PTR Watch = 1;
-constexpr float PadX = 10.f, HeaderH = 47.f, SectionH = 20.f, RowH = 30.f, CloseRowH = 32.f, NoteH = 32.f, BottomPad = 8.f;
+constexpr float PadX = 10.f, HeaderH = 47.f, SectionH = 20.f, RowH = 30.f, CloseRowH = 32.f, BottomPad = 8.f;
 constexpr int MaxRecent = 6, MaxWindowRows = 8;
 
 struct Recent {
@@ -28,14 +28,14 @@ struct Recent {
     std::vector<BYTE> id;
 };
 struct Row {
-    enum class Kind { Recent, Window, CloseAll } kind{Kind::Recent};
+    enum class Kind { Recent, Window, CloseAll, Pin } kind{Kind::Recent};
     std::wstring label, target;
     std::vector<BYTE> id;
     HWND window{};
     bool link{};
 };
 struct Elem {
-    enum class Kind { Header, Section, RecentRow, WindowRow, CloseRow, Note, Empty } kind{Kind::Header};
+    enum class Kind { Header, Section, RecentRow, WindowRow, CloseRow, PinRow } kind{Kind::Header};
     float y{}, h{};
     int row{-1};
     std::wstring text;
@@ -47,7 +47,9 @@ bool closing{};
 float width{300}, height{100}, scale{1}, widthLimit{4096};
 int hot{-1};
 std::shared_ptr<Bitmap> icon;
-std::wstring title, subtitle, note;
+std::wstring title, subtitle;
+DockApp pinTarget;
+void (*setPin)(const DockApp&){};
 std::vector<Recent> recent;
 std::vector<HWND> windows;
 std::vector<Row> rows;
@@ -132,6 +134,9 @@ void buildRows(int recentCap, int windowCap) {
         row.target = entry.full; row.link = isLink(entry.full);
         addRow(std::move(row));
     }
+    Row pin; pin.kind = Row::Kind::Pin;
+    pin.label = pinTarget.pinned ? L"Unpin from Edge Island" : L"Pin to Edge Island";
+    addRow(std::move(pin));
     if (windows.size() == 1) {
         Row row; row.kind = Row::Kind::CloseAll; row.label = L"Close window";
         addRow(std::move(row));
@@ -173,6 +178,7 @@ void layout() {
         addSection(L"RECENT");
         for (int i = 0; i < recentCount; ++i) addRowElem(Elem::Kind::RecentRow);
     }
+    addRowElem(Elem::Kind::PinRow);
     if (windows.size() == 1) {
         addRowElem(Elem::Kind::CloseRow);
     } else if (windows.size() > 1) {
@@ -186,13 +192,7 @@ void layout() {
         }
         addRowElem(Elem::Kind::CloseRow);
     }
-    if (rows.empty()) {
-        elems.push_back({Elem::Kind::Empty, y, 28.f, -1, L"No recent items in Windows' list"}); y += 28.f;
-    }
-    note = L"Windows doesn't expose pinning or app tasks to other apps.";
-    elems.push_back({Elem::Kind::Note, y + 2.f, NoteH, -1, note});
-    y += NoteH + BottomPad;
-    height = y;
+    height = y + BottomPad;
 }
 
 void paintSurface(HDC dc, int px, int py) {
@@ -211,7 +211,7 @@ void paintSurface(HDC dc, int px, int py) {
         g.SetPixelOffsetMode(PixelOffsetModeHalf);
         g.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
         Canvas c{g};
-        c.box(0, 0, width, height, 18.f, black);
+        c.box(0, 0, width, height, 18.f, shellBackground);
         GraphicsPath border;
         roundPath(border, .5f, .5f, width - 1.f, height - 1.f, 18.f);
         Pen pen(Color(line), 1.f);
@@ -230,29 +230,18 @@ void paintSurface(HDC dc, int px, int py) {
                 break;
             case Elem::Kind::RecentRow:
             case Elem::Kind::WindowRow:
+            case Elem::Kind::PinRow:
             case Elem::Kind::CloseRow: {
                 auto& row = rows[size_t(elem.row)];
                 bool selected = hot == elem.row;
                 if (selected) c.box(PadX - 2, y + 1.f, width - (PadX - 2) * 2, elem.h - 2.f, 9.f, 0xff232326);
-                wchar_t glyph = row.kind == Row::Kind::CloseAll ? 0xe711 : row.kind == Row::Kind::Window ? 0xe737 : 0xe8a5;
+                wchar_t glyph = row.kind == Row::Kind::CloseAll ? 0xe711 : row.kind == Row::Kind::Window ? 0xe737 : row.kind == Row::Kind::Pin ? (pinTarget.pinned ? 0xe77a : 0xe718) : 0xe8a5;
                 if (row.kind == Row::Kind::Recent && row.link) glyph = 0xe774;
                 c.glyph(glyph, PadX + 5, y + 1, 22.f, elem.h - 2.f, 12.5f, row.kind == Row::Kind::CloseAll ? 0xffe8b4b4 : muted);
                 float right = row.kind == Row::Kind::Window ? 30.f : 0.f;
                 auto label = text::truncate(row.label, width - 46.f - right, 12.4f);
                 c.text(label, PadX + 31, y + 1, width - 46.f - right, elem.h - 2.f, 12.4f, white);
                 if (row.kind == Row::Kind::Window) c.glyph(0xe711, width - PadX - 24, y + 1, 20.f, elem.h - 2.f, 10.f, muted);
-                break;
-            }
-            case Elem::Kind::Empty:
-                c.text(elem.text, PadX + 4, y + 4, width - PadX * 2 - 8, 20.f, 10.8f, muted);
-                break;
-            case Elem::Kind::Note: {
-                auto first = elem.text;
-                size_t split = first.rfind(L' ', first.size() * 2 / 3);
-                std::wstring second;
-                if (split != std::wstring::npos) { second = first.substr(split + 1); first = first.substr(0, split); }
-                c.text(first, PadX + 4, y + 2, width - PadX * 2 - 8, 14.f, 9.2f, 0xff77777c);
-                if (!second.empty()) c.text(second, PadX + 4, y + 14, width - PadX * 2 - 8, 14.f, 9.2f, 0xff77777c);
                 break;
             }
             }
@@ -343,6 +332,9 @@ void invoke(int index,bool closeWindow=false) {
             FLASHWINFO flash{sizeof(flash), row.window, FLASHW_ALL, 3, 0};
             FlashWindowEx(&flash);
         }
+        break;
+    case Row::Kind::Pin:
+        if (setPin) setPin(pinTarget);
         break;
     case Row::Kind::CloseAll:
         // WM_CLOSE is the graceful route: the app keeps the right to show its
@@ -498,8 +490,8 @@ bool hookHandles(int vk, bool ctrl, bool alt, bool win) {
 }
 
 int heightBudget(const RECT& work, float dpiScale, int gap) {
-    int available = int(work.bottom - work.top);
-    return std::max(0, int(available / std::max(.25f, dpiScale)) - gap * 2);
+    const int available = int(work.bottom - work.top) - gap * 2;
+    return std::max(0, int(available / std::max(.25f, dpiScale)));
 }
 
 POINT placedAt(POINT anchor, SIZE size, const RECT& work, int gap) {
@@ -508,30 +500,33 @@ POINT placedAt(POINT anchor, SIZE size, const RECT& work, int gap) {
     int right = int(work.right) - gap - size.cx, bottom = int(work.bottom) - gap - size.cy;
     place.x = anchor.x - size.cx / 2;
     place.y = anchor.y - size.cy - gap;
-    if (place.y < top) place.y = anchor.y + gap;
+
     place.x = LONG(std::clamp(int(place.x), left, std::max(left, right)));
     place.y = LONG(std::clamp(int(place.y), top, std::max(top, bottom)));
     return place;
 }
 
-bool show(HWND owner, POINT anchor, const DockApp& app) {
+bool show(HWND owner, POINT anchor, const DockApp& app, void (*togglePin)(const DockApp&)) {
     close();
+    pinTarget = app;
+    setPin = togglePin;
     ensureClass();
     ownerWindow = owner;
     icon = app.icon;
     HMONITOR monitor = MonitorFromPoint(anchor, MONITOR_DEFAULTTONEAREST);
     MONITORINFO info{sizeof(info)};
     if (!GetMonitorInfoW(monitor, &info)) return false;
-    // The menu is drawn on the pointer's display, not necessarily the dock's.
+    // The dock anchor identifies the display and bounds the menu above it.
+    info.rcWork.bottom = std::min(info.rcWork.bottom, anchor.y);
     UINT dpiX = 96, dpiY = 96;
     float dpiScale = 1.f;
     if (SUCCEEDED(GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &dpiX, &dpiY)) && dpiX) dpiScale = float(dpiX) / 96.f;
     scale = std::max(.75f, dpiScale);
     widthLimit = std::max(240.f, float(info.rcWork.right - info.rcWork.left) / scale - 16.f);
-    int budget = heightBudget(info.rcWork, scale);
+    const int gap = int(std::lround(8.f * scale));
+    int budget = heightBudget(info.rcWork, scale, gap);
     prepare(app);
-    // Drop window rows first, then recent rows, until the whole menu fits. The
-    // honesty note and Close all windows are the last things to go.
+    // Drop window rows first, then recent rows, until the whole menu fits.
     int recentCap = MaxRecent, windowCap = MaxWindowRows;
     for (;;) {
         buildRows(recentCap, windowCap);
@@ -542,13 +537,14 @@ bool show(HWND owner, POINT anchor, const DockApp& app) {
         break;
     }
     int px = int(std::ceil(width * scale)), py = int(std::ceil(height * scale));
+    if (py + 2 * gap > info.rcWork.bottom - info.rcWork.top) return false;
     if (!window) {
         window = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
                                  L"EdgeIsland.AppMenu", L"Edge Island app menu", WS_POPUP,
                                  0, 0, px, py, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
         if (!window) return false;
     }
-    auto place = placedAt(anchor, SIZE{px, py}, info.rcWork);
+    auto place = placedAt(anchor, SIZE{px, py}, info.rcWork, gap);
     SetWindowPos(window, HWND_TOPMOST, place.x, place.y, px, py, SWP_NOACTIVATE | SWP_SHOWWINDOW);
     foregroundAtOpen = GetForegroundWindow();
     render();

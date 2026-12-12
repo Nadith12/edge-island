@@ -1,6 +1,7 @@
 #pragma once
 #include <windows.h>
 #include <mutex>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -62,6 +63,7 @@ std::wstring defaultProfileDir();
 
 struct Settings {
     std::wstring profileDir;
+    std::wstring lastPlaylist;
     int debugPort{};
     // The pane's root process, so a restarted island can attach to the browser
     // that is still playing instead of starting a second copy on the profile.
@@ -94,6 +96,7 @@ struct Settings {
 };
 Settings loadSettings();
 bool saveSettings(const Settings& value);
+bool saveLastPlaylist(const std::wstring& id);
 
 struct FilterStatus {
     bool ok{};
@@ -117,8 +120,6 @@ struct PaneOptions {
     std::wstring extraArgs;   // measurement runs only: extra Brave switches
     RECT restoreRect{};
     bool hasRestore{};
-    int offsetX{};
-    int offsetY{};
     int layoutVersion{};
     bool gpuAccel{false};
     int debugPort{};
@@ -129,25 +130,20 @@ struct PaneOptions {
     bool startHidden{};
 };
 
-// Which side of the island the panel geometry chose. Right and left put the
-// panel's top at the island's top; Below starts under the island.
-enum class PaneSide { Right, Left, Below };
+enum class PaneSide { Right, Below };
 const wchar_t* paneSideName(PaneSide side);
 
 struct PanePlacement {
     RECT body{};     // the browser window, including the covered Chromium chrome band
     RECT strip{};    // the Edge Island control strip over that band
     PaneSide side{PaneSide::Right};
-    bool clamped{};  // a size or offset had to be clamped to the work area
+    bool clamped{};
 };
 
 // Pure placement used by the pane, the harness and the measurement probe. All
-// values are physical pixels. The panel is placed to the right, then left, then
-// below, and is clamped inside work at every step. desiredWidth/Height of 0 mean
-// "use the available space" (height defaults to the full work area).
-PanePlacement placePane(const RECT& island, const RECT& work, int desiredWidth, int desiredHeight,
-                        int gap, int stripHeight, int bottomMargin, int minWidth, int minHeight,
-                        int offsetX = 0, int offsetY = 0);
+// values are physical pixels. The pane fills its horizontal slot.
+PanePlacement placePane(const RECT& island, const RECT& work, int height,
+                        int gap, int stripHeight, int minRightWidth);
 
 // One process of the pane's group, labelled by Chromium's own --type switch so
 // a memory report can say which part grew.
@@ -200,7 +196,6 @@ public:
     PaneSide placementSide() const { return side_; }
     RECT bodyRect();
     RECT stripRect();
-    void setManualOffset(int x, int y);
     bool setMuted(bool mute);
     // True when the running pane was launched with Chromium's process-wide
     // --mute-audio. That switch cannot be undone for a live process, so a
@@ -250,29 +245,16 @@ private:
     bool mediaPrimed_{};
     HWND strip_{};
     int stripHeight_{};
-    int stripShapeWidth_{};
-    int stripShapeHeight_{};
-    int desiredWidth_{};
     int desiredHeight_{};
-    int offsetX_{};
-    int offsetY_{};
     PaneSide side_{PaneSide::Right};
-    RECT bodyApplied_{};
     RECT stripApplied_{};
-    bool dragging_{};
-    POINT dragPoint_{};
     bool collapsePressed_{};
     bool geometryTimer_{};
     bool stripHover_{};
-    // Chromium can apply its own restored window bounds just after a start or
-    // show. Ignore those briefly so they cannot overwrite the island anchor.
-    ULONGLONG geometrySettledUntil_{};
     void ensureStrip();
     void hideStrip();
     bool layoutPanel();
     void geometryTick();
-    void dragBy(int dx, int dy);
-    void saveGeometry();
     friend LRESULT CALLBACK paneStripProc(HWND, UINT, WPARAM, LPARAM);
     friend void paintPaneStrip(HWND, HDC);
 };
@@ -280,6 +262,7 @@ private:
 // The island's own window (class EdgeIsland.Native), largest visible one, or
 // nullptr when the island is not running. Read-only: nothing here edits it.
 HWND islandWindow();
+void setPaneIsland(HWND island);
 
 std::mutex& cdpGate();
 
@@ -343,7 +326,12 @@ enum class Transport { Toggle, Next, Previous };
 namespace library {
 enum class AuthState { Unknown, SignedOut, SignedIn };
 struct Store {
-    std::vector<Playlist> lists;
+    // Immutable across paints and polling snapshots, replaced once per complete read.
+    std::shared_ptr<const std::vector<Playlist>> playlists = std::make_shared<const std::vector<Playlist>>();
+    const std::vector<Playlist>& lists() const { return *playlists; }
+    void setLists(std::vector<Playlist> rows) {
+        playlists = std::make_shared<const std::vector<Playlist>>(std::move(rows));
+    }
     std::vector<OriginRead> reads;
     std::wstring syncedAt;
     std::wstring status;
@@ -352,6 +340,7 @@ struct Store {
     AuthState auth{AuthState::Unknown};
     bool busy{};
     bool everSynced{};
+    ULONGLONG readingUntil{};   // A confirmed library is still paging through rendered rows
 
     const OriginRead* read(const std::wstring& origin) const {
         for (const auto& entry : reads)
@@ -367,7 +356,7 @@ void save();
 void setAuth(AuthState value);
 // Reads the signed-in marker from the currently open pane page. This is the
 // same LOGGED_IN/avatar answer syncFromPane uses; it never reads cookies.
-std::wstring authMarker(cdp::Session& session);
+std::wstring authMarker(cdp::Session& session, bool video);
 // Blocking. Runs a background page in the pane's profile, reads the visible
 // playlist links on both sites' library pages, closes the page, and merges.
 bool syncFromPane(cdp::Session& session, std::wstring& detail);
@@ -429,16 +418,17 @@ bool seek(double fraction, std::wstring& note);
 // The player's own shuffle and repeat state, read out of the page.
 struct PlayerFlags {
     bool valid{};    // false when there is no player (or no answer)
+    bool sampled{};  // A successful page read, including a page without a player
+    bool shuffleKnown{};
     bool shuffle{};
-    int loop{};      // 0 off, 1 repeat all, 2 repeat one
+    int loop{-1};    // -1 unavailable, 0 off, 1 repeat all, 2 repeat one
     int volume{-1};  // YouTube's own player volume, -1 until the page answers
     bool muted{};    // the site player's own mute, which silences a normal volume
 };
 PlayerFlags playerFlags();
 // Both drive the site's own controls and then read the result back out of the
 // page, so the panel never shows a state the player is not in.
-bool toggleShuffle(std::wstring& note);
-bool cycleLoop(std::wstring& note);
+int changeMode(bool shuffle, std::wstring& note);
 // Sets YouTube's own player volume and reads it back. If the page's player API
 // refuses the change, it drives the site's volume slider and reports that path.
 bool setPlayerVolume(int percent, int& actual, std::wstring& note);
@@ -469,7 +459,8 @@ bool openUrl(const std::wstring& url, bool mute, bool show, std::wstring* error 
 // Reads the signed-in marker from the pane's current page ("in", "out" or
 // "unknown"). Used only to move the sign-in flow forward; it never stores
 // cookies and never treats an unknown page as signed in.
-std::wstring authMarker();
+std::wstring authMarker(bool video);
+bool openLibrarySession(cdp::Session& scrape, bool mute, std::wstring& error);
 // True while the one playlist queue is still starting a pane or launching the
 // selected list. The page can say Starting player... while this is true.
 bool playbackPending();

@@ -2,6 +2,7 @@
 #include <windows.h>
 #include <gdiplus.h>
 #include <memory>
+#include <filesystem>
 #include <string>
 #include <vector>
 
@@ -9,8 +10,13 @@ struct DockApp {
     std::wstring key, label, shortcut, exe, aumid;
     std::vector<HWND> windows;
     std::shared_ptr<Gdiplus::Bitmap> icon;
+    bool pinned{};
 };
-std::vector<DockApp> listApps(std::vector<DockApp> const& previous);
+bool initializeDockPins(const std::filesystem::path& storage, const std::filesystem::path& shortcuts,
+                        std::vector<DockApp>& pins);
+std::filesystem::path windowsTaskbarShortcuts();
+bool toggleDockPin(const std::filesystem::path& storage, std::vector<DockApp>& pins, const DockApp& app);
+std::vector<DockApp> listApps(const std::vector<DockApp>& previous, const std::vector<DockApp>& pins);
 bool openApp(DockApp const& app, HWND active);
 void shellKeys(WORD modifier, WORD key);
 std::shared_ptr<Gdiplus::Bitmap> copyAppIcon(HICON icon);

@@ -4,6 +4,7 @@
 #include <ws2tcpip.h>
 
 #include "music.h"
+#include "player-modes.h"
 
 #include <algorithm>
 #include <atomic>
@@ -62,7 +63,7 @@ std::recursive_mutex operationGate;
 //    pressing pause is never undone.
 std::wstring documentScriptSource() {
     std::wstring source;
-    source += L"(function(){try{";
+    source += L"(function(){try{if(window!==top||!['https://music.youtube.com','https://www.youtube.com'].includes(location.origin))return;";
     source += L"try{var add=EventTarget.prototype.addEventListener;"
               L"EventTarget.prototype.addEventListener=function(t,f,o){"
               L"if(t==='beforeunload')return;return add.call(this,t,f,o);};"
@@ -75,28 +76,10 @@ std::wstring documentScriptSource() {
     swprintf_s(prefs, L"window.__eimPrefs={shuffle:%d,loop:%d};window.__eimVolume=%d;",
                currentSettings.shuffle ? 1 : 0, currentSettings.loop, currentSettings.volume);
     source += prefs;
-    // Applied once, by counted presses, never re-checked: the page reports these
-    // values a moment after a press, so a correcting loop would press a second
-    // time and undo itself. The click counts are what make it deterministic.
-    source += L"var ptries=0,applied=false;var pt=setInterval(function(){try{ptries++;"
-              L"if(applied||window.__eimBusy||Date.now()<(window.__eimBusyUntil||0)){"
-              L"if(applied)clearInterval(pt);return;}"
-              L"var v=document.querySelector('video');"
-              L"if(!v||v.paused||v.currentTime<0.5){if(ptries>40)clearInterval(pt);return;}"
-              L"var prefs=window.__eimPrefs||{shuffle:0,loop:0};"
-              L"var bar=document.querySelector('ytmusic-player-bar');var seen=false;"
-              L"if(bar&&typeof bar.shuffleOn!=='undefined'){seen=true;"
-              L"if(prefs.shuffle!==!!bar.shuffleOn){"
-              L"var sh=bar.querySelector('yt-icon-button.shuffle');if(sh)sh.click();}}"
-              L"if(bar&&bar.repeatMode){seen=true;var m=String(bar.repeatMode).toLowerCase();"
-              L"var cur=(m==='one')?2:((m==='all')?1:0);var steps=(prefs.loop-cur+3)%3;"
-              L"var rp=bar.querySelector('yt-icon-button.repeat');"
-              L"if(rp&&steps>0){(function step(i){if(i>=steps)return;"
-              L"setTimeout(function(){(rp.querySelector('button')||rp).click();step(i+1);},"
-              L"i===0?0:700);})(0);}}"
-              L"if(seen){applied=true;clearInterval(pt);}"
-              L"else if(ptries>30){clearInterval(pt);}"
-              L"}catch(e){}},600);";
+    source += L"{";
+    source += ModeHelpers;
+    source += RestoreModes;
+    source += L"}";
     source += L"var attempts=0,started=false;"
               L"var timer=setInterval(function(){try{attempts++;"
               L"var p=document.querySelector('#movie_player');"
@@ -154,13 +137,15 @@ std::wstring liveDocumentScript() {
     // its own setup interval.
     swprintf_s(prefs, L"window.__eimPrefs={shuffle:%d,loop:%d};window.__eimVolume=%d;",
                currentSettings.shuffle ? 1 : 0, currentSettings.loop, currentSettings.volume);
-    std::wstring source = prefs;
+    std::wstring source = L"if(window===top&&['https://music.youtube.com','https://www.youtube.com'].includes(location.origin)){";
+    source += prefs;
     source += L"try{var add=EventTarget.prototype.addEventListener;"
               L"EventTarget.prototype.addEventListener=function(t,f,o){"
               L"if(t==='beforeunload')return;return add.call(this,t,f,o);};"
               L"try{Object.defineProperty(window,'onbeforeunload',{configurable:true,"
               L"get:function(){return null;},set:function(){}});}catch(e){}"
               L"}catch(e){}";
+    source += L"}";
     return source;
 }
 
@@ -234,10 +219,17 @@ std::wstring takePlaybackError() {
     return text;
 }
 
-std::wstring authMarker() {
+bool openLibrarySession(cdp::Session& scrape, bool mute, std::wstring& error) {
+    std::lock_guard<std::recursive_mutex> operation(operationGate);
+    if (!currentPane.alive() && !ensurePane(mute, error, false)) return false;
+    return scrape.open(currentPane.debugPort(), error);
+}
+
+std::wstring authMarker(bool video) {
+    std::lock_guard<std::recursive_mutex> operation(operationGate);
     std::lock_guard<std::mutex> lock(cdpGate());
     if (!currentSession.isOpen()) return L"unknown";
-    return library::authMarker(currentSession);
+    return library::authMarker(currentSession, video);
 }
 
 void refreshFilters() {
@@ -398,7 +390,6 @@ bool ensurePane(bool mute, std::wstring& error, bool show) {
                 started = true;
                 documentArmed = false;
                 documentScriptId.clear();
-                currentPane.setManualOffset(currentSettings.paneOffsetX, currentSettings.paneOffsetY);
                 armDocumentScript(false);
                 publishPaneTransition(show);
                 refreshFilters();
@@ -422,8 +413,6 @@ bool ensurePane(bool mute, std::wstring& error, bool show) {
     options.mute = mute;
     options.hasRestore = currentSettings.hasPaneRect;
     options.restoreRect = currentSettings.paneRect;
-    options.offsetX = currentSettings.paneOffsetX;
-    options.offsetY = currentSettings.paneOffsetY;
     options.layoutVersion = currentSettings.paneLayout;
     options.gpuAccel = currentSettings.gpuAccel;
     // A check that starts the pane does it behind the page: Chromium's first
@@ -597,6 +586,7 @@ void detachPane() {
 namespace {
 
 bool paneScript(const std::wstring& expression, std::wstring& result) {
+    std::lock_guard<std::recursive_mutex> operation(operationGate);
     std::wstring error;
     std::lock_guard<std::mutex> lock(cdpGate());
     if (!currentSession.isOpen()) return false;
@@ -629,42 +619,13 @@ const wchar_t* toggleScript =
     L"if(!vs.length)return 'none';vs.sort(function(a,b){return b.clientWidth-a.clientWidth;});"
     L"var v=vs[0];if(v.paused){var r=v.play();if(r&&r.catch)r.catch(function(){});return 'play';}"
     L"v.pause();return 'pause';})()";
-// The player's own state, read from the player bar the site keeps it in.
-// `shuffleOn` and `repeatMode` are YT Music's own properties, not our guess: the
-// bar's shuffle/repeat buttons only carry a title, and their inner button
-// ignores a click, so the property is both the read and the thing we compare to.
-const wchar_t* flagsScript =
-    L"(function(){var bar=document.querySelector('ytmusic-player-bar');"
-    L"var p=document.querySelector('#movie_player');var s='?',l='?';"
-    L"if(bar&&typeof bar.shuffleOn!=='undefined'){s=bar.shuffleOn?'1':'0';}"
-    L"if(bar&&bar.repeatMode){var m=String(bar.repeatMode).toLowerCase();"
-    L"l=(m==='one')?'2':((m==='all')?'1':'0');}"
-    L"if(s==='?'&&p&&p.getShuffle){s=p.getShuffle()?'1':'0';}"
-    L"if(l==='?'&&p&&p.getLoopVideo){l=p.getLoopVideo()?'2':'0';}"
-    L"var vol=(p&&p.getVolume)?Math.round(p.getVolume()):-1;"
-    L"var v=document.querySelector('video');"
-    L"var muted=(p&&p.isMuted)?(p.isMuted()?'1':'0'):((v&&v.muted)?'1':'0');"
-    L"var known=(bar&&typeof bar.shuffleOn!=='undefined')||(p&&(p.getShuffle||p.setLoopVideo));"
-    L"return s+'|'+l+'|'+(known?'1':'0')+'|'+vol+'|'+muted;})()";
-
-// Clicking the yt-icon-button itself is what the site listens to; its inner
-// button does nothing for shuffle.
-const wchar_t* shuffleScript =
-    L"(function(){window.__eimBusy=1;"
-    L"var sh=document.querySelector('ytmusic-player-bar yt-icon-button.shuffle');"
-    L"if(sh){sh.click();return 'click';}"
-    L"var p=document.querySelector('#movie_player');"
-    L"if(p&&p.getShuffle&&p.setShuffle){p.setShuffle(!p.getShuffle());return 'api';}"
-    L"return 'none';})()";
-
-// One click is one step of the site's own cycle: off -> repeat all -> repeat one.
-const wchar_t* loopScript =
-    L"(function(){window.__eimBusy=1;"
-    L"var rp=document.querySelector('ytmusic-player-bar yt-icon-button.repeat');"
-    L"if(rp){(rp.querySelector('button')||rp).click();return 'click';}"
-    L"var p=document.querySelector('#movie_player');"
-    L"if(p&&p.setLoopVideo){p.setLoopVideo(!p.getLoopVideo());return 'api';}"
-    L"return 'none';})()";
+const std::wstring flagsScript = std::wstring(L"(() => {") + ModeHelpers + LR"JS(
+    const p = document.querySelector('#movie_player');
+    const volume = p?.getVolume?.();
+    const muted = p?.isMuted?.() ?? document.querySelector('video')?.muted;
+    return [readMode('shuffle'), readMode('repeat'), Number.isFinite(volume) ? Math.round(volume) : -1,
+            muted ? 1 : 0].join('|');
+})())JS";
 
 std::vector<std::wstring> splitOn(const std::wstring& text, wchar_t separator) {
     std::vector<std::wstring> fields;
@@ -684,13 +645,15 @@ Track cached;
 } // namespace
 
 Track paneTrack() {
+    std::lock_guard<std::recursive_mutex> operation(operationGate);
     if (!currentPane.alive()) {
         cached = Track{};
         return cached;
     }
     // Never let the UI thread queue behind a library sync.
     std::unique_lock<std::mutex> gate(cdpGate(), std::try_to_lock);
-    if (!gate.owns_lock() || !currentSession.isOpen()) return cached;
+    if (!gate.owns_lock()) return cached;
+    if (!currentSession.isOpen()) return cached = Track{};
     std::wstring text, error;
     if (!currentSession.evaluate(trackScript, &text, error, 2500)) return cached;
     if (text.empty()) {
@@ -727,16 +690,18 @@ PlayerFlags readFlags(bool blocking) {
     std::unique_lock<std::mutex> gate(cdpGate(), std::defer_lock);
     if (blocking) gate.lock();
     else if (!gate.try_lock()) return flags;
-    if (!currentSession.isOpen()) return flags;
+    if (!currentSession.isOpen()) { flags.sampled = true; return flags; }
     std::wstring text, error;
     if (!currentSession.evaluate(flagsScript, &text, error, 2500)) return flags;
     auto fields = splitOn(text, L'|');
-    if (fields.size() < 4 || fields[2] != L"1") return flags;
-    flags.valid = true;
+    if (fields.size() != 4) return flags;
+    flags.sampled = true;
+    flags.shuffleKnown = fields[0] == L"1" || fields[0] == L"0";
     flags.shuffle = fields[0] == L"1";
     flags.loop = _wtoi(fields[1].c_str());
-    flags.volume = _wtoi(fields[3].c_str());
-    flags.muted = fields.size() > 4 && fields[4] == L"1";
+    flags.volume = _wtoi(fields[2].c_str());
+    flags.muted = fields[3] == L"1";
+    flags.valid = flags.shuffleKnown || flags.loop >= 0 || flags.volume >= 0;
     return flags;
 }
 
@@ -750,68 +715,53 @@ void persistFlags() {
     saved.loop = currentSettings.loop;
     saveSettings(saved);
     armDocumentScript(true);
-    // Tell the page that is already up, too, or the interval it is running
-    // would still be enforcing the state from before the click.
-    if (currentSession.isOpen()) {
-        wchar_t live[192]{};
-        // Quiet for a moment afterwards: the site applies the click on its own
-        // tick, and correcting against a half-applied state would undo it.
-        swprintf_s(live,
-                   L"(function(){window.__eimPrefs={shuffle:%d,loop:%d};window.__eimBusy=0;"
-                   L"window.__eimBusyUntil=Date.now()+2500;})()",
-                   currentSettings.shuffle ? 1 : 0, currentSettings.loop);
-        std::wstring result, error;
-        std::lock_guard<std::mutex> lock(cdpGate());
-        currentSession.evaluate(live, &result, error, 2000);
-    }
-}
-
-// The page applies a click on its own tick, so the state comes back a moment
-// later. Waiting for it to actually move is what keeps the saved value honest:
-// persist too early and the document script would see a mismatch and undo it.
-PlayerFlags settle(const PlayerFlags& before) {
-    const ULONGLONG deadline = GetTickCount64() + 3000;
-    for (;;) {
-        PlayerFlags flags = readFlags(true);
-        if (flags.valid && (flags.shuffle != before.shuffle || flags.loop != before.loop)) return flags;
-        if (GetTickCount64() >= deadline) return flags;
-        std::this_thread::sleep_for(std::chrono::milliseconds(150));
-    }
 }
 
 } // namespace
 
-PlayerFlags playerFlags() { return readFlags(false); }
+PlayerFlags playerFlags() {
+    std::unique_lock<std::recursive_mutex> operation(operationGate, std::try_to_lock);
+    if (!operation.owns_lock()) return {};
+    if (!currentSession.isOpen() && currentPane.alive()) {
+        static ULONGLONG nextAttempt{};
+        if (GetTickCount64() < nextAttempt) return PlayerFlags{.sampled = true};
+        nextAttempt = GetTickCount64() + 5000;
+        std::wstring error;
+        {
+            std::lock_guard<std::mutex> lock(cdpGate());
+            if (!currentSession.open(currentPane.debugPort(), error)) return PlayerFlags{.sampled = true};
+        }
+        documentArmed = false;
+        documentScriptId.clear();
+        armDocumentScript(false);
+    }
+    return readFlags(false);
+}
 
-bool toggleShuffle(std::wstring& note) {
+int changeMode(bool shuffle, std::wstring& note) {
     std::lock_guard<std::recursive_mutex> operation(operationGate);
-    const PlayerFlags before = readFlags(true);
+    std::wstring script = shuffle ? L"(async()=>{const mode='shuffle';" : L"(async()=>{const mode='repeat';";
+    script += ModeHelpers;
+    script += ChangeMode;
+    script += L"})()";
+    std::wstring result, error;
     {
         std::lock_guard<std::mutex> lock(cdpGate());
-        if (!currentSession.isOpen()) {
-            note = L"The pane is not running.";
-            return false;
-        }
-        std::wstring result, error;
-        if (!currentSession.evaluate(shuffleScript, &result, error, 4000)) {
-            note = L"The pane did not answer.";
-            return false;
-        }
-        if (result == L"none") {
-            note = L"This page has no shuffle control.";
-            return false;
+        if (!currentSession.evaluate(script, &result, error, 4200)) {
+            note = L"The player did not answer.";
+            return -1;
         }
     }
-    std::this_thread::sleep_for(std::chrono::milliseconds(350));
-    PlayerFlags flags = settle(before);
-    if (flags.valid) {
-        currentSettings.shuffle = flags.shuffle;
-        persistFlags();
-        note = flags.shuffle ? L"Shuffle on" : L"Shuffle off";
-    } else {
-        note = L"Shuffle sent; the player did not report back.";
+    if (result != L"0" && result != L"1" && (shuffle || result != L"2")) {
+        note = result == L"unavailable" ? L"This player control is unavailable."
+                                        : L"The player did not confirm the change.";
+        return -1;
     }
-    return true;
+    const int confirmed = int(result[0] - L'0');
+    if (shuffle) currentSettings.shuffle = confirmed != 0;
+    else currentSettings.loop = confirmed;
+    persistFlags();
+    return confirmed;
 }
 
 bool setPlayerVolume(int percent, int& actual, std::wstring& note) {
@@ -952,49 +902,18 @@ bool reloadPlayer(std::wstring& error) {
     return true;
 }
 
-bool cycleLoop(std::wstring& note) {
-    std::lock_guard<std::recursive_mutex> operation(operationGate);
-    const PlayerFlags before = readFlags(true);
-    {
-        std::lock_guard<std::mutex> lock(cdpGate());
-        if (!currentSession.isOpen()) {
-            note = L"The pane is not running.";
-            return false;
-        }
-        std::wstring result, error;
-        if (!currentSession.evaluate(loopScript, &result, error, 4000)) {
-            note = L"The pane did not answer.";
-            return false;
-        }
-        if (result == L"none") {
-            note = L"This page has no repeat control.";
-            return false;
-        }
-    }
-    std::this_thread::sleep_for(std::chrono::milliseconds(350));
-    PlayerFlags flags = settle(before);
-    if (flags.valid) {
-        currentSettings.loop = flags.loop;
-        persistFlags();
-        note = flags.loop == 2 ? L"Repeat one" : (flags.loop == 1 ? L"Repeat all" : L"Repeat off");
-    } else {
-        note = L"Repeat sent; the player did not report back.";
-    }
-    return true;
-}
-
 bool transport(Transport command, std::wstring& note) {
     std::wstring script;
     switch (command) {
     case Transport::Next:
         script = L"(function(){var b=document.querySelector('.next-button,.ytp-next-button');"
-                 L"if(b){b.click();return 'next';}"
+                 L"if(b){if(b.disabled||b.getAttribute('aria-disabled')==='true')return 'none';b.click();return 'next';}"
                  L"var p=document.querySelector('#movie_player');"
                  L"if(p&&p.nextVideo){p.nextVideo();return 'next';}return 'none';})()";
         break;
     case Transport::Previous:
         script = L"(function(){var b=document.querySelector('.previous-button,.ytp-prev-button');"
-                 L"if(b){b.click();return 'previous';}"
+                 L"if(b){if(b.disabled||b.getAttribute('aria-disabled')==='true')return 'none';b.click();return 'previous';}"
                  L"var p=document.querySelector('#movie_player');"
                  L"if(p&&p.previousVideo){p.previousVideo();return 'previous';}return 'none';})()";
         break;
@@ -1082,20 +1001,6 @@ bool replacePage(const std::wstring& url, std::wstring& error) {
     return currentSession.evaluateQuiet(expression, &result, error, 5000) && result == L"go";
 }
 
-std::vector<std::wstring> fields(const std::wstring& value) {
-    std::vector<std::wstring> out;
-    size_t start = 0;
-    for (;;) {
-        const size_t at = value.find(L'|', start);
-        if (at == std::wstring::npos) {
-            out.push_back(value.substr(start));
-            return out;
-        }
-        out.push_back(value.substr(start, at - start));
-        start = at + 1;
-    }
-}
-
 // Drives the chosen playlist after the page has loaded. YouTube Music's SPA
 // keeps the old player when only the browse page changes, and on a cold open it
 // can restore that list's last track instead of its first. Selecting a playlist
@@ -1114,12 +1019,11 @@ var data=(p&&p.getVideoData)?p.getVideoData():null;
 var vid=(data&&data.video_id)||((href.match(/[?&]v=([^&]+)/)||[])[1]||'');
 var list=(data&&data.list)||((href.match(/[?&]list=([^&]+)/)||[])[1]||'');
 var state=(p&&p.getPlayerState)?p.getPlayerState():99;
-var title=((data&&data.title)||'').split('|').join(' ').split(String.fromCharCode(13)).join(' ').split(String.fromCharCode(10)).join(' ').slice(0,120);
 var links=document.querySelectorAll('a[href*="v="]');
 var rows=0,member=false,first='';
 for(var i=0;i<links.length;i++){
   var h=links[i].getAttribute('href')||'';
-  if(h.indexOf('list='+want)<0)continue;
+  if(new URL(links[i].href).searchParams.get('list')!==want)continue;
   if(!(links[i].offsetWidth||links[i].offsetHeight))continue;
   rows++;
   var m=h.match(/[?&]v=([^&]+)/);
@@ -1127,11 +1031,14 @@ for(var i=0;i<links.length;i++){
   if(m&&m[1]===vid)member=true;
 }
 var playing=state===1;
+var address=new URL(href);
+var proven=list===want&&((data&&data.list===want)||member||
+    (address.pathname==='/watch'&&address.searchParams.get('v')===vid));
 var clicked=window.__eimClickedFor===want;
 var hp=document.querySelector('ytmusic-responsive-header-renderer ytmusic-play-button-renderer,ytmusic-editable-playlist-detail-header-renderer ytmusic-play-button-renderer');
 // Already playing the requested list with no playlist control on the page (a
 // reloaded watch page): accept it, since there is nothing else to press.
-if(!clicked&&playing&&vid&&list===want&&!hp)return 'done|'+vid+'|'+list+'|'+rows+'|'+title+'|'+first+'|'+member;
+if(!clicked&&playing&&vid&&proven&&!hp)return 'done';
 // A selection always starts the list itself, even when its last track is
 // already playing. The guide rail's play button is a different control and
 // only toggles the old queue, so it is never used here.
@@ -1140,18 +1047,17 @@ if(!clicked&&rows>0){
     window.__eimClickedFor=want;
     window.__eimBeforeVid=vid;
     window.__eimClickAt=Date.now();
-    var aria=hp.getAttribute('aria-label')||'';
     (hp.querySelector('button')||hp).click();
-    return 'header|'+vid+'|'+list+'|'+rows+'|'+title+'|'+first+'|'+aria;
+    return 'header';
   }
   if(first){
     window.__eimClickedFor=want;
     window.__eimBeforeVid=vid;
+    window.__eimRowTried=want;
     for(var j=0;j<links.length;j++){
-      var hh=links[j].getAttribute('href')||'';
-      if(hh.indexOf('list='+want)>=0&&(links[j].offsetWidth||links[j].offsetHeight)){
+      if(new URL(links[j].href).searchParams.get('list')===want&&(links[j].offsetWidth||links[j].offsetHeight)){
         links[j].click();
-        return 'row|'+vid+'|'+list+'|'+rows+'|'+title+'|'+first+'|'+first;
+        return 'row';
       }
     }
   }
@@ -1162,18 +1068,17 @@ var moved=!!(vid&&((window.__eimBeforeVid&&vid!==window.__eimBeforeVid)||(first&
 if(clicked&&!moved&&rows>0&&first&&window.__eimRowTried!==want&&Date.now()-(window.__eimClickAt||0)>2500){
   window.__eimRowTried=want;
   for(var k=0;k<links.length;k++){
-    var hk=links[k].getAttribute('href')||'';
-    if(hk.indexOf('list='+want)>=0&&(links[k].offsetWidth||links[k].offsetHeight)){
+    if(new URL(links[k].href).searchParams.get('list')===want&&(links[k].offsetWidth||links[k].offsetHeight)){
       links[k].click();
-      return 'row|'+vid+'|'+list+'|'+rows+'|'+title+'|'+first+'|'+first;
+      return 'row';
     }
   }
 }
-if(playing&&vid&&list===want&&(clicked?moved:(!hp)))
-  return 'done|'+vid+'|'+list+'|'+rows+'|'+title+'|'+first+'|'+member;
-if(vid&&list===want&&state===2&&p&&p.playVideo){p.playVideo();return 'resume|'+vid+'|'+list+'|'+rows+'|'+title+'|'+first+'|'+member;}
-return 'wait|'+vid+'|'+list+'|'+rows+'|'+title+'|'+first+'|'+(clicked?1:0);
-}catch(e){return 'error|'+String((e&&e.message)||e).split('|').join(' ');}})())JS";
+if(playing&&vid&&proven&&(clicked?moved:(!hp)))
+  return 'done';
+if(vid&&list===want&&state===2&&p&&p.playVideo){p.playVideo();return 'resume';}
+return 'wait';
+}catch(e){return 'error';}})())JS";
     const std::string want = cdp::jsonString(playlist.id);
     const auto at = script.find("__WANT__");
     if (at != std::string::npos) script.replace(at, 8, want);
@@ -1183,7 +1088,6 @@ return 'wait|'+vid+'|'+list+'|'+rows+'|'+title+'|'+first+'|'+(clicked?1:0);
     // enough to cover that (the page already says Starting player...), but
     // never wait forever on a page that will not produce a player.
     const unsigned long long deadline = GetTickCount64() + 30000;
-    std::wstring firstRow;
     int polls = 0;
     while (GetTickCount64() < deadline) {
         if (superseded(version)) return false;
@@ -1197,22 +1101,12 @@ return 'wait|'+vid+'|'+list+'|'+rows+'|'+title+'|'+first+'|'+(clicked?1:0);
                 continue;
             }
         }
-        if (++polls == 1)
-            trace((L"playlist.poll " + result.substr(0, 160)).c_str());
-        const auto f = fields(result);
-        if (!f.empty() && (f[0] == L"header" || f[0] == L"row") && f.size() > 5)
-            firstRow = f[5];
-        if (!f.empty() && f[0] == L"done") {
-            const std::wstring line = L"playlist.playing vid=" + (f.size() > 1 ? f[1] : L"") +
-                                      L" list=" + (f.size() > 2 ? f[2] : L"") +
-                                      L" first=" + firstRow +
-                                      L" rows=" + (f.size() > 3 ? f[3] : L"");
-            trace(line.c_str());
+        if (++polls == 1) trace(L"playlist.poll");
+        if (result == L"done") {
+            trace(L"playlist.playing");
             return true;
         }
-        if (!f.empty() && f[0] == L"error") {
-            trace((L"playlist.error " + (f.size() > 1 ? f[1] : L"")).c_str());
-        }
+        if (result == L"error") trace(L"playlist.error");
         std::this_thread::sleep_for(std::chrono::milliseconds(350));
     }
     trace(L"playlist.timeout");
@@ -1308,6 +1202,7 @@ void performOpen(const Request& request, int version) {
                                   : playbackDetail);
     }
     if (superseded(version)) return;
+    if (playlistStarted) saveLastPlaylist(request.playlist.id);
     // The player exists once a list has started. Settle the volume again here,
     // so a document that was still loading before the press cannot play its
     // first track silently.

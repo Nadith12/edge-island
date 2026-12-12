@@ -55,47 +55,67 @@ std::wstring widen(const std::string& value) { return fromUtf8(value); }
 // The page script returns rows separated by U+001E, fields by U+001F. Using
 // control characters keeps the whole thing a plain string through DevTools,
 // so nothing here has to parse site markup or JSON.
-const wchar_t* countScript = L"(function(){return String(document.querySelectorAll('a[href*=\"list=\"]').length);})()";
+// Limit discovery to the library content. Mini-player and navigation links
+// elsewhere in the document can refer to an entirely different playlist.
+const wchar_t* extractScript = LR"JS((async () => {
+    const wanted = location.origin + location.pathname;
+    const findRoot = () => document.querySelector('ytmusic-browse-response:not([hidden]), ytd-browse[page-subtype="playlists"]:not([hidden]), ytd-browse:not([hidden])');
+    let root = findRoot();
+    for (let i = 0; !root && i < 12 && wanted === location.origin + location.pathname; ++i) {
+        await new Promise(resolve => setTimeout(resolve, 250));
+        root = findRoot();
+    }
+    if (!root) return '';
+    const rows = new Map();
+    const deadline = Date.now() + 20000;
+    const countLabel = t => /^[0-9.,]+\s*(videos?|lessons?|episodes?|items?|shorts?|songs?|tracks?)$/i.test(t);
+    let scroller = root;
+    while (scroller.parentElement && !(scroller.scrollHeight > scroller.clientHeight &&
+           /auto|scroll/.test(getComputedStyle(scroller).overflowY))) scroller = scroller.parentElement;
+    if (!scroller.parentElement) scroller = document.scrollingElement;
+    let previous = '', stable = 0;
+    while (Date.now() < deadline && wanted === location.origin + location.pathname && root.isConnected) {
+        for (const a of root.querySelectorAll('a[href*="list="], a[href*="/browse/VL"]')) {
+            const url = new URL(a.href, location.href);
+            if (url.origin !== location.origin) continue;
+            const browse = /^\/browse\/VL([A-Za-z0-9_-]+)$/.exec(url.pathname);
+            if (!browse && !['/playlist','/watch'].includes(url.pathname)) continue;
+            const id = browse ? browse[1] : url.searchParams.get('list');
+            if (!id || !/^[A-Za-z0-9_-]+$/.test(id) || id.startsWith('RD')) continue;
+            let title = (a.title || a.getAttribute('aria-label') || a.textContent || '').replace(/[\s\x1e\x1f]+/g,' ').trim().replace(/^Playlist:\s*/i,'');
+            if (!title || /^view full playlist$/i.test(title)) continue;
+            const old = rows.get(id);
+            if (!old || (!countLabel(title) && (countLabel(old) || title.length > old.length))) rows.set(id,title);
+        }
+        const message = root.querySelector('ytmusic-message-renderer, ytd-message-renderer');
+        const empty = root.querySelector('yt-music-library-empty-state-renderer, ytmusic-library-empty-state-renderer') ||
+                      (message && /^(no playlists|you (?:have no|haven.t (?:saved|created)(?: any)?) playlists)\b/i.test(message.textContent.trim()));
+        if (root.querySelector('ytmusic-error-screen, ytd-error-screen-renderer')) return '';
+        const continuation = [...root.querySelectorAll('ytmusic-continuation-item-renderer, ytd-continuation-item-renderer, [aria-busy="true"]')].some(e => e.getClientRects().length);
+        const signature = rows.size + '|' + scroller.scrollHeight + '|' + scroller.scrollTop;
+        stable = signature === previous ? stable + 1 : 0;
+        previous = signature;
+        const bottom = scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop <= 1;
+        if (bottom && !continuation && stable >= 4 && (rows.size || empty)) {
+            return 'ok|' + [...rows].map(([id,t]) => t + String.fromCharCode(31) + id).join(String.fromCharCode(30));
+        }
+        scroller.scrollTop += Math.max(1, scroller.clientHeight * 0.85);
+        await new Promise(resolve => setTimeout(resolve, 250));
+    }
+    return '';
+})())JS";
 
-// One playlist has several anchors (thumbnail, title, menu). The thumbnail's
-// label is a count ("1,886 videos") on YouTube's playlists grid, so every
-// candidate is collected and the best one wins: a real title beats a count.
-const wchar_t* extractScript =
-    L"(function(){var seen={},order=[],rows=[];"
-    L"var counted=function(t){return /^[0-9.,]+\\s*(videos?|lessons?|episodes?|items?|shorts?|songs?|tracks?)$/i.test(t);};"
-    L"var links=document.querySelectorAll('a[href*=\"list=\"]');"
-    L"for(var i=0;i<links.length;i++){var a=links[i];"
-    L"var href=a.getAttribute('href')||'';"
-    L"var m=/[?&]list=([A-Za-z0-9_-]+)/.exec(href);if(!m)continue;"
-    L"var id=m[1];if(id.indexOf('RD')===0)continue;"
-    L"var t=(a.getAttribute('title')||a.getAttribute('aria-label')||a.textContent||'');"
-    L"t=t.replace(/\\s+/g,' ').trim();t=t.replace(/^Playlist:\\s*/i,'');"
-    L"if(!t||counted(t)||/^view full playlist$/i.test(t)){"
-    L"var box=a.closest('ytd-grid-playlist-renderer,ytd-playlist-renderer,ytd-rich-item-renderer');"
-    L"if(box){var h=box.querySelector('#video-title,a#video-title,.yt-formatted-string#text');"
-    L"if(h){var ht=(h.getAttribute('title')||h.textContent||'').replace(/\\s+/g,' ').trim();"
-    L"if(ht)t=ht;}}}"
-    L"if(!t)continue;if(t.length>90)t=t.slice(0,90);"
-    L"if(!seen[id]){seen[id]=1;order.push(id);rows.push(t);continue;}"
-    L"var at=order.indexOf(id),old=rows[at];"
-    L"if((counted(old)&&!counted(t))||(!counted(t)&&!counted(old)&&t.length>old.length))rows[at]=t;}"
-    L"var out=[];for(var j=0;j<order.length;j++)out.push(rows[j]+String.fromCharCode(31)+order[j]);"
-    L"return out.join(String.fromCharCode(30));})()";
-
-// One evaluation that answers "which page is this and is it signed in". The
-// site's own ytcfg reports the signed-in state; the top bar is the fallback for
-// pages that do not expose it. Both are the page's own answer, not an inference.
-const wchar_t* diagScript =
-    L"(function(){var yc=(window.ytcfg&&window.ytcfg.get)?window.ytcfg.get('LOGGED_IN'):null;"
-    L"var inside=document.querySelector('#avatar-btn,ytmusic-settings-button,"
-    L"ytd-topbar-menu-button-renderer #avatar-btn');"
-    L"var outside=document.querySelector('a[href*=\"ServiceLogin\"],"
-    L"ytmusic-sign-in-button-renderer,a[href*=\"accounts.google.com/ServiceLogin\"]');"
-    L"var marker=yc===true?'in':(yc===false?'out':(inside?'in':(outside?'out':'unknown')));"
-    L"var links=document.querySelectorAll('a[href*=\"list=\"]').length;"
-    L"var avatar=(inside?'1':'0')+(outside?'1':'0')+(yc===null?'?':String(yc));"
-    L"return [document.location.href,document.title,marker,String(links),document.readyState,avatar]"
-    L".join(String.fromCharCode(31));})()";
+const wchar_t* diagScript = LR"JS((() => {
+    const site = location.origin;
+    const allowed = site === 'https://music.youtube.com' || site === 'https://www.youtube.com';
+    const logged = allowed ? window.ytcfg?.get?.('LOGGED_IN') : undefined;
+    const visible = selector => [...document.querySelectorAll(selector)].some(e => e.getClientRects().length);
+    const inside = allowed && visible('#avatar-btn, ytmusic-settings-button img');
+    const outside = allowed && visible('a[href*="ServiceLogin"], ytmusic-sign-in-button-renderer');
+    const marker = logged === true ? 'in' : logged === false ? 'out' :
+                   inside === outside ? 'unknown' : inside ? 'in' : 'out';
+    return [site + location.pathname, '', marker, '0', document.readyState].join(String.fromCharCode(31));
+})())JS";
 
 std::vector<std::wstring> splitFields(const std::wstring& text, wchar_t separator) {
     std::vector<std::wstring> fields;
@@ -202,17 +222,25 @@ bool readOrigin(cdp::Session& session, const Scrape& scrape, const Page& page, O
     // page has no playlist links and never will, and waiting for one is what
     // turned "not signed in" into a silent zero.
     bool ready = false;
-    for (int attempt = 0; attempt < 40; ++attempt) {
+    const auto deadline = GetTickCount64() + 16000;
+    while (GetTickCount64() < deadline) {
         std::wstring line;
         std::wstring scratch;
         if (session.evaluateIn(scrape.sessionId, diagScript, &line, scratch, 5000)) {
             auto fields = splitFields(line, wchar_t(0x1F));
-            if (fields.size() >= 5) {
+            if (fields.size() >= 5 && fields[4] == L"complete" &&
+                (fields[0].starts_with(L"https://accounts.google.com/v3/signin/") ||
+                 fields[0] == L"https://accounts.google.com/ServiceLogin")) {
+                out.marker = L"out";
+                ready = true;
+                break;
+            }
+            if (fields.size() >= 5 && fields[0] == page.url) {
                 out.url = fields[0];
                 out.title = fields[1];
                 out.marker = fields[2];
                 out.links = _wtoi(fields[3].c_str());
-                if (fields[4] == L"complete" && (out.links > 0 || out.marker != L"unknown")) {
+                if (fields[4] == L"complete" && out.marker != L"unknown") {
                     ready = true;
                     break;
                 }
@@ -220,27 +248,30 @@ bool readOrigin(cdp::Session& session, const Scrape& scrape, const Page& page, O
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(400));
     }
-    std::wstring text;
-    std::wstring scratch;
-    if (!session.evaluateIn(scrape.sessionId, extractScript, &text, scratch, 12000)) {
-        out.note = L"the playlist links could not be read";
+    if (!ready) {
+        out.marker = L"unknown";
+        out.note = error = L"The library page did not confirm its sign-in state.";
         return false;
     }
-    rows = parse(text, page.origin);
+    if (out.marker == L"out") {
+        out.ok = true;
+        out.note = L"signed out in this pane";
+        return true;
+    }
+    {
+        std::lock_guard<std::mutex> lock(gate);
+        state.readingUntil = GetTickCount64() + 27000;
+    }
+    std::wstring text;
+    if (!session.evaluateIn(scrape.sessionId, extractScript, &text, error, 23000) ||
+        !text.starts_with(L"ok|")) {
+        out.note = error = L"The library did not finish loading.";
+        return false;
+    }
+    rows = parse(text.substr(3), page.origin);
     out.lists = int(rows.size());
     out.ok = true;
-    if (out.marker == L"out") {
-        out.note = L"signed out in this pane";
-    } else if (!ready) {
-        // Never report a page that did not render as "signed in, no playlists":
-        // that is the reading that made an empty YouTube side look complete.
-        out.note = L"the page did not render; the read timed out";
-        out.ok = false;
-    } else if (out.lists == 0) {
-        out.note = L"signed in, no playlists";
-    } else {
-        out.note = L"read";
-    }
+    out.note = rows.empty() ? L"signed in, no playlists" : L"read";
     return true;
 }
 
@@ -262,12 +293,12 @@ void setAuth(AuthState value) {
     ++authEpoch;
 }
 
-std::wstring authMarker(cdp::Session& session) {
+std::wstring authMarker(cdp::Session& session, bool video) {
     std::wstring text;
     std::wstring error;
     if (!session.evaluate(diagScript, &text, error, 3000)) return L"unknown";
     const auto fields = splitFields(text, wchar_t(0x1F));
-    if (fields.size() < 3) return L"unknown";
+    if (fields.size() < 3 || !fields[0].starts_with(video ? L"https://www.youtube.com/" : L"https://music.youtube.com/")) return L"unknown";
     return fields[2];
 }
 
@@ -275,7 +306,7 @@ void load() {
     std::ifstream file(std::filesystem::path(cachePath()), std::ios::binary);
     if (!file) return;
     std::lock_guard<std::mutex> lock(gate);
-    state.lists.clear();
+    std::vector<Playlist> loaded;
     std::string line;
     while (std::getline(file, line)) {
         if (!line.empty() && line.back() == '\r') line.pop_back();
@@ -288,9 +319,12 @@ void load() {
         playlist.title = fromUtf8(line.substr(0, first));
         playlist.id = fromUtf8(line.substr(first + 1, second - first - 1));
         playlist.origin = fromUtf8(line.substr(second + 1));
-        if (!playlist.id.empty()) state.lists.push_back(playlist);
+        playlist.both = playlist.origin == L"both";
+        if (playlist.both) playlist.origin = L"music";
+        if (!playlist.id.empty()) loaded.push_back(std::move(playlist));
     }
-    state.everSynced = !state.lists.empty();
+    state.setLists(std::move(loaded));
+    state.everSynced = !state.lists().empty();
     // A cached list is not proof that this launch still has a signed-in
     // session. The page must check the live marker before showing the list.
     state.auth = AuthState::Unknown;
@@ -303,10 +337,13 @@ void save() {
         std::lock_guard<std::mutex> lock(gate);
         copy = state;
     }
-    std::ofstream file(std::filesystem::path(cachePath()), std::ios::binary | std::ios::trunc);
+    const std::wstring path = cachePath(), pending = path + L".tmp";
+    std::ofstream file(std::filesystem::path(pending), std::ios::binary | std::ios::trunc);
     if (!file) return;
-    for (const auto& playlist : copy.lists)
-        file << toUtf8(playlist.title) << '\t' << toUtf8(playlist.id) << '\t' << toUtf8(playlist.origin) << '\n';
+    for (const auto& playlist : copy.lists())
+        file << toUtf8(playlist.title) << '\t' << toUtf8(playlist.id) << '\t' << (playlist.both ? "both" : toUtf8(playlist.origin)) << '\n';
+    file.close();
+    if (file) MoveFileExW(pending.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
 }
 
 bool syncFromPane(cdp::Session& session, std::wstring& detail) {
@@ -315,6 +352,7 @@ bool syncFromPane(cdp::Session& session, std::wstring& detail) {
         std::lock_guard<std::mutex> lock(gate);
         if (state.busy) return false;
         state.busy = true;
+        state.readingUntil = 0;
         state.status = L"Reading both libraries…";
         // Capture the auth epoch while holding the same lock as setAuth, so a
         // sign-in cannot change the session between "busy" and "which state is
@@ -380,6 +418,7 @@ bool syncFromPane(cdp::Session& session, std::wstring& detail) {
 
     std::lock_guard<std::mutex> lock(gate);
     state.busy = false;
+    state.readingUntil = 0;
     if (authEpoch.load() != startedEpoch) {
         // A sign-in completed while this read was on the old page. Drop its
         // auth/list result; beginSync's queued pass will read the new session.
@@ -393,24 +432,26 @@ bool syncFromPane(cdp::Session& session, std::wstring& detail) {
     // Signed in, not read yet). Never infer this from an empty list.
     if (musicRead && musicRead->marker == L"in") state.auth = AuthState::SignedIn;
     else if (musicRead && musicRead->marker == L"out") state.auth = AuthState::SignedOut;
-    if (ok) {
-        state.lists = merged;
+    else state.auth = AuthState::Unknown;
+    if (ok && state.auth == AuthState::SignedOut) {
+        state.status = L"YouTube Music is signed out.";
+    } else if (ok && state.auth == AuthState::SignedIn) {
+        state.setLists(std::move(merged));
         state.everSynced = true;
         state.syncedAt = stamp;
-        if (state.lists.empty()) {
-            state.status = state.auth == AuthState::SignedOut
-                               ? L"YouTube Music is signed out; sign in, then sync again."
-                               : L"No playlists on this account yet.";
+        if (state.lists().empty()) {
+            state.status = L"No playlists on this account yet.";
         } else if (videoNeedsSignIn) {
             wchar_t line[160]{};
-            swprintf_s(line, L"%d playlists · YouTube is not signed in here", int(state.lists.size()));
+            swprintf_s(line, L"%d playlists · YouTube is not signed in here", int(state.lists().size()));
             state.status = line;
         } else {
             wchar_t line[128]{};
-            swprintf_s(line, L"%d playlists", int(state.lists.size()));
+            swprintf_s(line, L"%d playlists", int(state.lists().size()));
             state.status = line;
         }
     } else {
+        state.everSynced = false;
         state.status = L"Sync failed: " + error;
     }
     detail = state.status;

@@ -10,7 +10,8 @@
 namespace paint {
 using namespace Gdiplus;
 using Ink = unsigned;
-constexpr Ink black=0xff0b0b0b, tile=0xff1d1d1d, line=0xff303030, white=0xfff0ede7, muted=0xffb1b1b5, blue=0xff192f46, accent=0xff0989ff;
+constexpr Ink shellBackground=0xff080808, tile=0xff171717, hover=0xff242424;
+constexpr Ink black=0xff0b0b0b, line=0xff303030, white=0xfff0ede7, muted=0xffb1b1b5, blue=0xff192f46, accent=0xff0989ff;
 inline void roundPath(GraphicsPath& p, float x,float y,float w,float h,float r) {
     float d = std::min({r*2,w,h}); if (d<=0) return;
     p.AddArc(x,y,d,d,180,90); p.AddArc(x+w-d,y,d,d,270,90);

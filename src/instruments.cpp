@@ -147,9 +147,10 @@ std::vector<SystemNotice> takeNotices(){
     std::vector<SystemNotice> result;
     for(auto& event:toasts::take()){
         SystemNotice item;
+        item.action=notices::windowsToast(event.bodyProtocol,event.appName);
+        item.action.card={event.order,event.fileTime,event.title,event.body};
         item.title=std::move(event.title);
         item.body=std::move(event.body);
-        item.action=notices::resolve(item.title,item.body,event.appName,event.appId);
         result.push_back(std::move(item));
     }
     return result;

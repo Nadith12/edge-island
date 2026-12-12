@@ -93,24 +93,30 @@ void forgetNotice(unsigned serial){
     content::notices.erase(std::remove_if(content::notices.begin(),content::notices.end(),[serial](const auto& n){return n.serial==serial;}),content::notices.end());
     noticeOffset=std::clamp(noticeOffset,0,std::max(0,int(content::notices.size())-3));
 }
-enum class NoticeClick {Opened,NoTarget,Failed};
+enum class NoticeClick {Opened,WindowsCenter,NoTarget,Failed};
 using NoticeOpener = bool(*)(const notices::Info&,std::wstring*);
-NoticeClick activateNotice(const notices::Info& action,NoticeOpener opener=notices::open){
+bool showWindowsNotice(){
+    return notificationCentreVisible() || openNotificationCentre()!=NoticeRoute::None;
+}
+NoticeClick activateNotice(const notices::Info& action,NoticeOpener opener=notices::open,
+                           bool (*openCenter)()=showWindowsNotice,
+                           bool (*invokeNative)(const notices::Info::NativeCard&)=toasts::invokeNativeCard){
     if(!action.actionable())return NoticeClick::NoTarget;
     std::wstring error;
-    if(opener(action,&error))return NoticeClick::Opened;
-    // A click on an external notification is a silent no-op when its target is
-    // missing or its app cannot be activated. Never surface a system or in-app
-    // error dialog from this path.
-    return NoticeClick::Failed;
+    const bool centerOpened=action.nativeToast && openCenter();
+    if(centerOpened && invokeNative(action.card))return NoticeClick::Opened;
+    if(action.kind!=notices::Kind::None && opener(action,&error))return NoticeClick::Opened;
+    return centerOpened?NoticeClick::WindowsCenter:NoticeClick::Failed;
 }
 void finishNoticeClick(unsigned serial,NoticeClick result){
     if(result==NoticeClick::Opened)forgetNotice(serial);
+    else if(result==NoticeClick::WindowsCenter)cardFeedback(L"Select the original notification in Windows");
     else if(result==NoticeClick::NoTarget)cardFeedback(L"This notice has nothing to open");
     else cardFeedback(L"Could not open this notice");
 }
 void finishBannerClick(unsigned serial,NoticeClick result){
     if(result==NoticeClick::Opened){forgetNotice(serial);return;}
+    if(result==NoticeClick::WindowsCenter){closeBanner(serial);return;}
     // Keep an unclickable notice in the list, close the banner, and open the
     // owner island so the explanation is visible even when the click landed on
     // a closed island's banner. A queued banner waits until the line expires.
@@ -122,12 +128,20 @@ void finishBannerClick(unsigned serial,NoticeClick result){
         focusIsland(*owner);owner->hint=false;owner->reveal=false;animate(*owner,1);
     }
 }
+void openClipboardNotice(unsigned serial,View& owner){
+    forgetNotice(serial);
+    focusIsland(owner);
+    filterIndex=0;clipOffset=0;
+    owner.hint=false;owner.reveal=true;owner.openedFromEdge=false;
+    selectPage(Page::Clips);
+}
 void clickNotice(unsigned serial,NoticeOpener opener=notices::open){
     auto notice=findNotice(serial);
     if(!notice)return;
     // ShellExecuteEx can pump messages, so copy the per-notice action before it
     // runs; the notice list may change while the target is opening.
     auto action=notice->action;
+    if(action.kind==notices::Kind::Clipboard){openClipboardNotice(serial,*activeIsland);return;}
     auto result=activateNotice(action,opener);
     finishNoticeClick(serial,result);
 }
@@ -135,6 +149,7 @@ void clickBanner(unsigned serial,NoticeOpener opener=notices::open){
     auto it=std::find_if(bannerQueue.begin(),bannerQueue.end(),[serial](const auto& n){return n.serial==serial;});
     if(it==bannerQueue.end())return;
     auto action=it->action;
+    if(action.kind==notices::Kind::Clipboard){openClipboardNotice(serial,bannerOwner?*bannerOwner:*activeIsland);return;}
     auto result=activateNotice(action,opener);
     finishBannerClick(serial,result);
 }
@@ -156,7 +171,7 @@ void cardAction(int id){
         }else if((INT_PTR)ShellExecuteW(nullptr,L"open",path.c_str(),nullptr,nullptr,SW_SHOWNORMAL)<=32)cardFeedback(L"Shortcut target is unavailable");
         renderIslands();return;
     }
-    if(id>=PlayerRowFirst && id<PlayerRowFirst+500){
+    if(id>=PlayerRowFirst && page==Page::Network){
         music::ui::playIndex(id-PlayerRowFirst);renderIslands();return;
     }
     if(id>=CaptureTargetFirst && id<CaptureTargetFirst+64){
@@ -234,11 +249,14 @@ void cardAction(int id){
     case PlayerShuffle:music::ui::toggleShuffle();break;
     case PlayerLoop:music::ui::cycleLoop();break;
     case PlayerSync:music::ui::syncNow();break;
-    case PlayerPane:music::ui::togglePane();break;
-    case PlayerOpenBrowser:music::ui::openPane();break;
+    case PlayerPane:case PlayerOpenBrowser:case PlayerSignInMusic:case PlayerSignInVideo:
+        music::setPaneIsland(activeIsland->hwnd);
+        activeIsland->playerPanePinned=true;
+        if(id==PlayerPane)music::ui::togglePane();
+        else if(id==PlayerOpenBrowser)music::ui::openPane();
+        else music::ui::signIn(id==PlayerSignInMusic?L"music":L"video");
+        break;
     case PlayerCancelSignIn:music::ui::cancelSignIn();break;
-    case PlayerSignInMusic:music::ui::signIn(L"music");break;
-    case PlayerSignInVideo:music::ui::signIn(L"video");break;
     case PlayerShowCached:music::ui::showCached();break;
     case PlayerRetry:music::ui::syncNow();break;
     case PlayerGetBrave:music::ui::openBrave();break;

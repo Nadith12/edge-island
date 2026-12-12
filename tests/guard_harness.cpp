@@ -67,7 +67,8 @@ static void testArtwork(){
         void* pixels{};HBITMAP bitmap=CreateDIBSection(dc,&bi,DIB_RGB_COLORS,&pixels,nullptr,0);
         HGDIOBJ old=SelectObject(dc,bitmap);
         trayButtonProc(nullptr,WM_PRINTCLIENT,WPARAM(dc),0,1,0);
-        check(GetPixel(dc,size/2,size/2)==RGB(0,255,0) && GetPixel(dc,size/4,size/4)==RGB(11,11,11),
+        const COLORREF background=Gdiplus::Color(paint::shellBackground).ToCOLORREF();
+        check(GetPixel(dc,size/2,size/2)==RGB(0,255,0) && GetPixel(dc,size/4,size/4)==background,
               "rendered tray art has a centered glyph and transparent margins");
         SelectObject(dc,old);DeleteObject(bitmap);DeleteDC(dc);buttons.clear();
     }
@@ -129,6 +130,37 @@ int wmain(int argc,wchar_t** argv){
     icons.push_back({L"13",L"",L"Discord",L"",{1,0}});
     check(matchIcon(icons,L"Discord",L"",{})==&icons.back(),"newer snapshot wins a tied label");
     testArtwork();
+    const auto overflowClasses=os::trayOverflowClasses();
+    HWND fallback=fixture(overflowClasses[1],true);
+    HWND expected=fixture(overflowClasses[0],true);
+    HWND stale=fixture(overflowClasses[0],false);
+    if(!fallback || !expected || !stale)return 2;
+    check(overflow()==expected,"a hidden overflow host cannot mask the visible host of the same class");
+    ShowWindow(expected,SW_HIDE);
+    check(overflow()==fallback,"a stale preferred host cannot mask another visible overflow class");
+    ShowWindow(fallback,SW_HIDE);
+    check(!overflow(),"hidden overflow hosts are not treated as open");
+    DestroyWindow(stale);DestroyWindow(expected);DestroyWindow(fallback);
+    HWND keyboard=fixture(L"EdgeIsland.TestTrayKeyboard",true);
+    if(!keyboard)return 2;
+    columns=2;
+    for(int i=0;i<4;++i){
+        HWND button=CreateWindowExW(0,L"BUTTON",L"Fixture",WS_CHILD|WS_VISIBLE|WS_TABSTOP,
+                                    0,0,16,16,keyboard,nullptr,GetModuleHandleW(nullptr),nullptr);
+        if(!button)return 2;
+        SetWindowSubclass(button,trayButtonProc,1,DWORD_PTR(i));
+        trayControls.push_back(button);
+    }
+    moveTrayFocus(VK_TAB,-1);
+    check(GetFocus()==trayControls[0],"Tab enters the tray button grid");
+    SendMessageW(trayControls[0],WM_KEYDOWN,VK_TAB,0);
+    check(GetFocus()==trayControls[1],"Tab advances from a tray button");
+    SendMessageW(trayControls[1],WM_KEYDOWN,VK_DOWN,0);
+    check(GetFocus()==trayControls[3],"Down advances one tray row");
+    SendMessageW(trayControls[3],WM_KEYDOWN,VK_TAB,0);
+    check(GetFocus()==trayControls[0],"Tab wraps across the tray grid");
+    resetTrayControls();
+    DestroyWindow(keyboard);
     std::printf("guard and tray: %d passed, %d failed\n",passed,failed);
     return failed?1:0;
 }

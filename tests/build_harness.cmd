@@ -13,7 +13,7 @@ cl /nologo /std:c++20 /permissive- /utf-8 /O2 /MT /EHsc /W4 /DUNICODE /D_UNICODE
 cl /nologo /std:c++20 /permissive- /utf-8 /O2 /MT /EHsc /W4 /DUNICODE /D_UNICODE /DNOMINMAX /D_WIN32_WINNT=0x0A00 /I../src /I./src /c src/apps.cpp /Fo:work/apps_item10app.obj || exit /b 1
 rem The live taskbar preview is its own translation unit; the harness links the
 rem same geometry and close-target functions the app uses.
-cl /nologo /std:c++20 /permissive- /utf-8 /O2 /MT /EHsc /W4 /DUNICODE /D_UNICODE /DNOMINMAX /D_WIN32_WINNT=0x0A00 /I..\src /I.\src /c src\preview.cpp /Fo:work\preview_item11.obj || exit /b 1
+cl /nologo /std:c++20 /permissive- /utf-8 /O2 /MT /EHsc /W4 /DUNICODE /D_UNICODE /DNOMINMAX /D_WIN32_WINNT=0x0A00 /DEDGE_ISLAND_TEST_HOOKS /I..\src /I.\src /c src\preview.cpp /Fo:work\preview_item11.obj || exit /b 1
 rem The page's test hooks must be compiled into this object, not the app's
 rem build\page.obj, so the harness can paint and click the page without Brave.
 cl /nologo /std:c++20 /permissive- /utf-8 /O2 /MT /EHsc /W4 /DUNICODE /D_UNICODE /DNOMINMAX /D_WIN32_WINNT=0x0A00 /DEDGE_ISLAND_TEST_HOOKS /I..\src /I.\src /c src\music\page.cpp /Fo:work\music_page_item6.obj || exit /b 1

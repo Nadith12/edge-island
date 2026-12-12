@@ -58,8 +58,10 @@ struct View {
     bool frameReady{};
     // Screen rectangle the last frame was painted at; the preview anchors to it.
     RECT frame{};
-    bool hint{}, reveal{}, topHoverPending{}, openedFromEdge{};
+    bool hint{}, reveal{}, topHoverPending{}, openedFromEdge{}, playerPanePinned{};
     int pressed{}, hot{};
+    int playerFocus{}, wheelRemainder{}, playlistCount{}, rollerSlots{};
+    float rollerTop{}, rollerHeight{}, thumbTop{}, thumbHeight{}, thumbGrip{};
     int sliderPreview{-1}, brightness{-1};
     int pageIndex{};
     bool controlsPage{};
@@ -430,6 +432,11 @@ RECT hitScreenRect(const View& v,int action){
                     LONG(std::lround(v.frame.top+(hit.rect.Y+hit.rect.Height)*v.scale))};
     return {};
 }
+LONG trayAnchorX(const View& view,LONG windowLeft,float pointerX){
+    RECT hit=hitScreenRect(view,Tray);
+    if(!IsRectEmpty(&hit))return hit.left+(hit.right-hit.left)/2;
+    return windowLeft+LONG(std::lround(pointerX*view.scale));
+}
 // The dock button under the pointer owns the live preview. Leaving the button
 // cancels a pending delay; an open popup keeps its own travel grace.
 void trackDockPreview(View& v){
@@ -485,7 +492,7 @@ void drawDock(Canvas& c,View& v,float morph){
         }else roundPath(shell,center-shellW*.5f,0,shellW,h,h*.5f);
         c.g.SetClip(&shell);
     }
-    SolidBrush bg{Color(black)}; Pen border(Color(line),1); c.g.FillPath(&bg,&shape); c.g.DrawPath(&border,&shape);
+    SolidBrush bg{Color(shellBackground)}; Pen border(Color(line),1); c.g.FillPath(&bg,&shape); c.g.DrawPath(&border,&shape);
     // The last, narrow part of the collapse becomes a real pill with a rounded top; without this it would be a flat slice of the bar.
     if(capClip) c.g.FillPath(&bg,&shell);
     float cy=h-23;
@@ -659,7 +666,7 @@ void drawControls(Canvas& c,View& v,float dx,float dy){
 bool warmActive(){return nightWindow!=nullptr;}bool focusActive(){return deadline!=0;}
 void drawBanner(Canvas& c,const content::Notice& n,float y){
     auto &v=*activeIsland;float x=(v.width-400)/2;
-    if(y>0)c.box(x+12,y,376,54,17,0xff1c1c1e);
+    if(y>0)c.box(x+12,y,376,54,17,tile);
     if(n.logo)c.g.DrawImage(n.logo.get(),x+25,y+13,35.f,35.f);
     else {c.box(x+25,y+13,35,35,18,0xff353539);c.glyph(0xea8f,x+25,y+13,35,35,17);}
     c.text(n.title,x+74,y+8,288,25,16,white,true);
@@ -678,7 +685,7 @@ constexpr IslandTab islandTabs[]={{0xe8d6,Music},{0xe774,Network},{0xea8f,Bell},
 void drawIsland(Canvas& c){
     auto& v=*activeIsland; float p=v.progress,w=v.width,h=v.height;
     if(v.hint){
-        c.box(0,0,w,h,std::min(3.f,h*.5f),0xff111113);
+        c.box(0,0,w,h,std::min(3.f,h*.5f),shellBackground);
         // A six-pixel dark strip is invisible on most wallpapers. Give the
         // hover target a small, quiet handle so a secondary display's strip can
         // be discovered before the 800 ms reveal. The strip is also the click
@@ -693,7 +700,7 @@ void drawIsland(Canvas& c){
     path.AddLine(8.f,8.f,8.f,h-radius); path.AddBezier(8.f,h-radius,8.f,h-radius*.43f,8+radius*.43f,h-1,8+radius,h-1);
     path.AddLine(8+radius,h-1,w-8-radius,h-1); path.AddBezier(w-8-radius,h-1,w-8-radius*.43f,h-1,w-8,h-radius*.43f,w-8,h-radius);
     path.AddLine(w-8,h-radius,w-8,8.f); path.AddBezier(w-8,8.f,w-8,2.f,w-5,0.f,w,0.f); path.CloseFigure();
-    SolidBrush b{Color(black)}; Pen pen(Color(line),1); c.g.FillPath(&b,&path);
+    SolidBrush b{Color(shellBackground)}; Pen pen(Color(line),1); c.g.FillPath(&b,&path);
     auto frame=c.g.Save();c.g.SetClip(&path);
     if(page==Page::Music && backdrop && p>0.01f){
         ImageAttributes reflected;reflected.SetWrapMode(WrapModeTileFlipXY);
@@ -722,7 +729,7 @@ void drawIsland(Canvas& c){
 }
 void drawPanel(Canvas& c){
     auto& v=panel; float w=v.width,h=v.height;
-    c.box(0,0,w,h,18,line); c.box(1,1,w-2,h-2,17,black);
+    c.box(0,0,w,h,18,line); c.box(1,1,w-2,h-2,17,shellBackground);
     if(isSettings){
         c.text(L"Island settings",20,11,170,30,18,white,true);
         c.text(EDGE_ISLAND_VERSION,174,19,82,20,9.5f,muted,false,true);
@@ -1010,7 +1017,6 @@ void syncIslands(){
     refreshFront();
 }
 void animate(View& v,float goal){
-    if(v.kind==Surface::Island && goal==0)hideTrayOverflow();
     if(v.goal==goal && (v.progress==goal || v.started)) return;
     if(v.kind==Surface::Island && goal==0)v.openedFromEdge=false;
     v.from=v.progress; v.goal=goal; v.started=GetTickCount64(); SetTimer(v.hwnd,Animation,15,nullptr);
@@ -1159,14 +1165,41 @@ void showToastAllowMenu(){
         saveToastPreferences();render(panel);renderIslands();
     }
 }
-void trayMenuApps(){
+std::vector<DockApp> dockPins;
+std::filesystem::path dockPinStorage;
+bool dockPinsReady{};
+void changeDockPin(const DockApp& app){
+    if(!dockPinsReady || !toggleDockPin(dockPinStorage,dockPins,app)){
+        content::notice(L"Taskbar pins could not be saved",L"Edge Island could not update its taskbar pins.");
+        return;
+    }
+    apps=listApps(apps,dockPins);
+    geometry();syncDocks();syncIslands();renderDocks();
+}
+
+POINT dockAppMenuAnchor(const View& source,size_t appIndex){
+    // Use the resting slot, which is independent of pointer magnification.
+    return {source.frame.left+LONG(std::lround((77.f+44.f*float(appIndex))*source.scale)),source.frame.top};
+}
+
+void trayMenuApps(View& source){
     preview::dismiss();
-    HMENU m=CreatePopupMenu(); for(int i=visibleApps(dock);i<int(apps.size());++i) AppendMenuW(m,MF_STRING,AppFirst+i,apps[i].label.c_str());
-    POINT p; GetCursorPos(&p); HWND active=front; SetForegroundWindow(dock.hwnd); menuOpen=true;
-    int id=TrackPopupMenu(m,TPM_RETURNCMD|TPM_RIGHTBUTTON,p.x,p.y,0,dock.hwnd,nullptr);
+    const auto menuApps=apps;
+    HMENU m=CreatePopupMenu(); for(int i=visibleApps(source);i<int(menuApps.size());++i) AppendMenuW(m,MF_STRING,AppFirst+i,menuApps[i].label.c_str());
+    const int visible=visibleApps(source), count=int(menuApps.size());
+    HMENU pins=CreatePopupMenu();
+    for(int i=visible;i<count;++i){
+        std::wstring name=(menuApps[i].pinned?L"Unpin ":L"Pin ")+menuApps[i].label;
+        for(size_t j=0;(j=name.find(L'&',j))!=name.npos;j+=2)name.insert(j,1,L'&');
+        AppendMenuW(pins,MF_STRING,AppFirst+count+i,name.c_str());
+    }
+    AppendMenuW(m,MF_POPUP,UINT_PTR(pins),L"Manage Edge Island pins");
+    POINT p; GetCursorPos(&p); HWND active=front; SetForegroundWindow(source.hwnd); menuOpen=true;
+    int id=TrackPopupMenu(m,TPM_RETURNCMD|TPM_RIGHTBUTTON,p.x,p.y,0,source.hwnd,nullptr);
     menuOpen=false; DestroyMenu(m);
-    if(id>=AppFirst && size_t(id-AppFirst)<apps.size()){
-        auto& app=apps[id-AppFirst];
+    if(id>=AppFirst+count && id<AppFirst+2*count){changeDockPin(menuApps[id-AppFirst-count]);return;}
+    if(id>=AppFirst && size_t(id-AppFirst)<menuApps.size()){
+        const auto& app=menuApps[id-AppFirst];
         if(!openApp(app,active))content::notice(L"App could not start",app.label+L" could not be opened.");
     }
 }
@@ -1218,7 +1251,7 @@ void invoke(View& v,int action,float x,float y){
     switch(action){
     case Start:
         if(v.kind==Surface::Dock){openStartMenu(v);break;}
-        dismiss();closeTrayOverflow();showLauncher(dock.hwnd,anchor,fromTop,apps);break;
+        dismiss();closeTrayOverflow();showLauncher(v.hwnd,anchor,fromTop,apps);break;
     // The cover tile opens the player's one page, not a second player window.
     case Music:openPlayerPage(v);break;
     case ControlsTab:
@@ -1249,8 +1282,8 @@ void invoke(View& v,int action,float x,float y){
         break;
     case Tray:
         closeLauncher();dismiss();
-        anchor.x=bounds.left+LONG((fromTop?x:v.width-188)*v.scale);
-        showTrayOverflow(dock.hwnd,anchor,fromTop,v.scale);
+        anchor.x=trayAnchorX(v,bounds.left,x);
+        showTrayOverflow(dock.hwnd,anchor,fromTop,v.scale,recoveryAttempt);
         break;
     case Bell:
         // The dock's bell is Windows' notification centre, like the real taskbar.
@@ -1271,7 +1304,7 @@ void invoke(View& v,int action,float x,float y){
     case Desktop:shellKeys(VK_LWIN,'D');break;
     case Options:showPanel(true,v);break;
     case Quick:showPanel(false,v);break;
-    case More:trayMenuApps();break;
+    case More:trayMenuApps(v);break;
     case Brightness:case BrightnessBar:case Volume:
         if(action==Brightness || action==BrightnessBar)setBrightnessTarget(v.device);
         sendCommand(action==Volume?Command::Volume:Command::Brightness,
@@ -1545,10 +1578,9 @@ void closeIslandView(View& v){
     // still believes it is open refuses every later top-edge hover, and stale
     // tracking would skip the next TrackMouseEvent and never see the leave.
     if(v.hwnd && GetCapture()==v.hwnd)ReleaseCapture();
-    hideTrayOverflow();
     v.tracking=false;v.pressed=0;v.hot=0;v.pointer=-1000;v.sliderPreview=-1;
     if(v.topHoverPending){v.topHoverPending=false;KillTimer(v.hwnd,TopHover);}
-    v.hint=false;v.reveal=false;v.openedFromEdge=false;
+    v.hint=false;v.reveal=false;v.openedFromEdge=false;v.playerPanePinned=false;
     v.started=0;v.goal=v.progress=0;
     KillTimer(v.hwnd,Animation);
     v.hits.clear();
@@ -1810,6 +1842,11 @@ void checkTopEdge(POINT pt){
     View* target=islandAtPoint(pt);
     auto examine=[&](View& v){
         if(v.fullscreen){hideIslandHint(v);return;}
+        if(v.playerPanePinned){
+            if(music::ui::paneKeepsIslandOpen())return;
+            v.playerPanePinned=false;
+            if(v.goal && !v.tracking)SetTimer(v.hwnd,Collapse,200,nullptr);
+        }
         bool onThisDisplay=target==&v;
         if(!onThisDisplay){hideIslandHint(v);return;}
         // A notice owns its display's strip until its banner finishes.
@@ -1846,6 +1883,92 @@ void checkTopEdge(POINT pt){
     examine(island);
     for(auto& i:extraIslands)examine(*i);
 }
+void movePlaylistThumb(View& v,float y){
+    if(v.playlistCount<=v.rollerSlots || v.rollerHeight<=v.thumbHeight)return;
+    const float fraction=std::clamp((y-v.thumbGrip-v.rollerTop)/(v.rollerHeight-v.thumbHeight),0.f,1.f);
+    const int target=int(std::lround(fraction*(v.playlistCount-1)));
+    if(music::ui::scroll(target-music::ui::state().selected))render(v);
+}
+
+bool playerKey(View& v,WPARAM key){
+    const auto player=music::ui::state();
+    std::vector<int> actions;
+    for(const auto& h:v.hits){
+        if(h.action<PlayerPrevious || h.action==PlayerScrollbar)continue;
+        const int action=h.action>=PlayerRowFirst?PlayerRowFirst:h.action;
+        if(std::find(actions.begin(),actions.end(),action)==actions.end())actions.push_back(action);
+    }
+    if(actions.empty())return false;
+    const auto focus=std::find(actions.begin(),actions.end(),v.playerFocus);
+    if(key==VK_TAB){
+        const bool backwards=(GetKeyState(VK_SHIFT)&0x8000)!=0;
+        int index=focus==actions.end()?(backwards?0:-1):int(focus-actions.begin());
+        const int size=int(actions.size());
+        v.playerFocus=actions[(index+(backwards?-1:1)+size)%size];
+    }else if((!v.playerFocus || v.playerFocus==PlayerRowFirst) && v.playlistCount>0){
+        if(key==VK_RETURN || key==VK_SPACE)music::ui::playIndex(player.selected);
+        else{
+            int delta;
+            switch(key){
+            case VK_UP:delta=-1;break;case VK_DOWN:delta=1;break;
+            case VK_PRIOR:delta=-v.rollerSlots;break;case VK_NEXT:delta=v.rollerSlots;break;
+            case VK_HOME:delta=-player.selected;break;case VK_END:delta=v.playlistCount-1-player.selected;break;
+            default:return false;
+            }
+            music::ui::scroll(delta);
+        }
+        v.playerFocus=PlayerRowFirst;
+    }else if(focus!=actions.end() && (v.playerFocus==PlayerVolume || v.playerFocus==PlayerSeek)){
+        if(key!=VK_LEFT && key!=VK_RIGHT)return false;
+        const int direction=key==VK_RIGHT?1:-1;
+        if(v.playerFocus==PlayerVolume)music::ui::setVolume(std::clamp(player.flags.volume+5*direction,0,100));
+        else if(player.track.duration>0)music::ui::seek((player.track.position+direction*5)/player.track.duration);
+    }else if(focus!=actions.end() && (key==VK_SPACE || key==VK_RETURN))cardAction(v.playerFocus);
+    else return false;
+    render(v);return true;
+}
+
+void playerContextMenu(View& v,POINT screenPoint){
+    const auto p=music::ui::state();
+    HMENU menu=CreatePopupMenu();
+    if(!menu)return;
+    const auto add=[&](int action,const std::wstring& label){
+        AppendMenuW(menu,MF_STRING,UINT_PTR(action),label.c_str());
+    };
+    enum { VolumeDown=1,VolumeUp,SeekBack,SeekAhead };
+    std::vector<int> added;
+    for(const auto& h:v.hits){
+        const int id=h.action;
+        if(id<PlayerPrevious || id==PlayerScrollbar || std::find(added.begin(),added.end(),id)!=added.end())continue;
+        added.push_back(id);
+        if(id>=PlayerRowFirst){
+            const int index=id-PlayerRowFirst;
+            if(index>=int(p.library.lists().size()))continue;
+            std::wstring title=p.library.lists()[index].title;
+            for(size_t i=0;(i=title.find(L'&',i))!=title.npos;i+=2)title.insert(i,1,L'&');
+            add(id,L"Play "+title);
+        }else if(id==PlayerVolume){
+            add(VolumeDown,L"Volume down 5%");add(VolumeUp,L"Volume up 5%");
+        }else if(id==PlayerSeek){
+            add(SeekBack,L"Back 5 seconds");add(SeekAhead,L"Forward 5 seconds");
+        }else add(id,playerControlLabel(id,p));
+    }
+    menuOpen=true;
+    const int chosen=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_RIGHTBUTTON,screenPoint.x,screenPoint.y,0,v.hwnd,nullptr);
+    DestroyMenu(menu);menuOpen=false;
+    if(!chosen)return;
+    const auto now=music::ui::state();
+    if(chosen==VolumeDown || chosen==VolumeUp)music::ui::setVolume(std::clamp(now.flags.volume+(chosen==VolumeUp?5:-5),0,100));
+    else if(chosen==SeekBack || chosen==SeekAhead){
+        if(now.track.duration>0)music::ui::seek((now.track.position+(chosen==SeekAhead?5:-5))/now.track.duration);
+    }else if(chosen>=PlayerRowFirst){
+        const auto& wanted=p.library.lists()[chosen-PlayerRowFirst].id;
+        const auto& rows=now.library.lists();
+        const auto row=std::find_if(rows.begin(),rows.end(),[&](const auto& r){return r.id==wanted;});
+        if(row!=rows.end() && v.playlistCount)music::ui::playIndex(int(row-rows.begin()));
+    }else if(std::any_of(v.hits.begin(),v.hits.end(),[&](const Hit& h){return h.action==chosen;}))cardAction(chosen);
+}
+
 void armMinute(){
     SYSTEMTIME t;GetLocalTime(&t);
     SetTimer(dock.hwnd,Minute,60000-t.wSecond*1000-t.wMilliseconds+40,nullptr);
@@ -1901,7 +2024,15 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
         if(v->kind==Surface::Island && v->goal==1){
             int delta=GET_WHEEL_DELTA_WPARAM(wp)>0?-1:1;
             if(page==Page::Clips)clipOffset+=delta;else if(page==Page::Notices)noticeOffset+=delta;
-            else if(page==Page::Shelf)shelfIndex+=delta;else if(page==Page::Network)music::ui::scroll(delta);
+            else if(page==Page::Shelf)shelfIndex+=delta;else if(page==Page::Network){
+                POINT pt{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)};ScreenToClient(hwnd,&pt);
+                if(!v->playlistCount || pt.y/v->scale<v->rollerTop || pt.y/v->scale>v->rollerTop+v->rollerHeight)return 0;
+                v->wheelRemainder-=GET_WHEEL_DELTA_WPARAM(wp);
+                const int steps=v->wheelRemainder/WHEEL_DELTA;
+                v->wheelRemainder%=WHEEL_DELTA;
+                if(steps && music::ui::scroll(steps)){v->hot=None;render(*v);}
+                return 0;
+            }
             renderIslands();}return 0;
     case music::ui::ChangedMessage:
         renderIslands();return 0;
@@ -1928,6 +2059,7 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
            (abs(GET_X_LPARAM(lp)-pressPoint.x)>6 || abs(GET_Y_LPARAM(lp)-pressPoint.y)>6)){
             auto path=content::shelf[shelfIndex];v->pressed=0;ReleaseCapture();startingDrag=true;content::dragFile(path);startingDrag=false;return 0;
         }
+        if(v->pressed==PlayerScrollbar){movePlaylistThumb(*v,y);return 0;}
         if(v->kind==Surface::Island && musicDrag!=MusicDrag::None){updateMusicDrag(x,y);return 0;}
         if(v->kind==Surface::Island && playerSeekDrag){updatePlayerSeek(x);return 0;}
         if(v->kind==Surface::Island && page==Page::Network && playerVolumePreview>=0){
@@ -1942,6 +2074,7 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
             if(v->kind==Surface::Dock && wave) animate(*v,1);
             if(v->kind==Surface::Island && hoverOpen && v->goal) SetTimer(hwnd,HoverOpen,130,nullptr);
         }
+        int previousHot=v->hot;
         float last=v->pointer;v->pointer=x;v->hot=v->at(x,y);
         if(v->kind==Surface::Dock)trackDockPreview(*v);
         if(v->pressed==Volume || v->pressed==Brightness){
@@ -1955,19 +2088,31 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
             pointerFramePending=true;SetTimer(hwnd,PointerFrame,15,nullptr);
         }
         if(v->kind==Surface::Dock && v!=&dock && wave && std::abs(x-last)>.4f) render(*v);
+        // The player's periodic refresh serves playback state. Hover feedback
+        // only needs a new frame when the pointer changes hit targets.
+        if(v->kind==Surface::Island && page==Page::Network && !controlsTab && v->hot!=previousHot)
+            render(*v);
         SetCursor(LoadCursor(nullptr,v->hot?IDC_HAND:IDC_ARROW)); return 0;
     }
-    case WM_MOUSELEAVE:
+    case WM_MOUSELEAVE:{
         if(v->kind==Surface::Dock)preview::left();
+        const bool clearPlayerHover=v->kind==Surface::Island && v->pageIndex==int(Page::Network)
+            && !v->controlsPage && v->hot!=None;
         v->tracking=false;v->hot=0;v->pointer=-1000;KillTimer(hwnd,HoverOpen);
-        if(v->kind==Surface::Island && (musicDrag!=MusicDrag::None||playerSeekDrag)) KillTimer(hwnd,Collapse);
+        if(clearPlayerHover)render(*v);
+        if(v->kind==Surface::Island && (musicDrag!=MusicDrag::None||playerSeekDrag||playerVolumePreview>=0)) KillTimer(hwnd,Collapse);
         else if(v!=&panel) SetTimer(hwnd,Collapse,200,nullptr);
-        return 0;
+        return 0;}
     case WM_LBUTTONDOWN:
         if(v->kind==Surface::Island)focusIsland(*v);
         pressPoint={GET_X_LPARAM(lp),GET_Y_LPARAM(lp)};
         v->pressed=v->at(x,y);
         pressedNoticeSerial=v->kind==Surface::Island?noticePressSerial(*v):0;
+        v->playerFocus=0;
+        if(v->pressed==PlayerScrollbar){
+            v->thumbGrip=y>=v->thumbTop && y<=v->thumbTop+v->thumbHeight?y-v->thumbTop:v->thumbHeight*.5f;
+            SetCapture(hwnd);movePlaylistThumb(*v,y);render(*v);return 0;
+        }
         if(v->kind==Surface::Island && page==Page::Network && v->pressed==PlayerSeek){
             if(beginPlayerSeek(x)){SetCapture(hwnd);pressedNoticeSerial=0;return 0;}
             v->pressed=0;return 0;
@@ -1989,12 +2134,17 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
         }
         return 0;
     case WM_LBUTTONUP:{
-        if(playerSeekDrag){v->pressed=0;finishPlayerSeek(false);pressedNoticeSerial=0;return 0;}
+        if(v->pressed==PlayerScrollbar){
+            movePlaylistThumb(*v,y);v->pressed=0;if(GetCapture()==hwnd)ReleaseCapture();render(*v);return 0;
+        }
+        if(playerSeekDrag){v->pressed=0;playerSeekPreview=playerSeekFractionAt(x,v->width);finishPlayerSeek(!playerSeekEnabled(music::ui::state()));pressedNoticeSerial=0;return 0;}
         if(musicDrag!=MusicDrag::None){v->pressed=0;finishMusicDrag(false);pressedNoticeSerial=0;return 0;}
         if(v->kind==Surface::Island && page==Page::Network && playerVolumePreview>=0){
-            int value=playerVolumePreview;playerVolumePreview=-1;
+            const float local=x-(v->width-music::ui::PageWidth)*.5f;
+            music::ui::setVolume(playerVolumeValueAt(local));
+            playerVolumePreview=-1;v->pressed=0;
             if(GetCapture()==hwnd)ReleaseCapture();
-            music::ui::setVolume(value);renderIslands();pressedNoticeSerial=0;return 0;
+            settleMusicDragHover();renderIslands();pressedNoticeSerial=0;return 0;
         }
         int pressed=v->pressed; v->pressed=0; if(GetCapture()==hwnd) ReleaseCapture();
         bool dragged=noticeDragged(pressed,GET_X_LPARAM(lp),GET_Y_LPARAM(lp));
@@ -2004,14 +2154,22 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
         pressedNoticeSerial=0;
         return 0;
     }
-    case WM_CAPTURECHANGED:
+    case WM_CAPTURECHANGED:{
         if(playerSeekDrag)cancelPlayerSeek();
         if(musicDrag!=MusicDrag::None)cancelMusicDrag();
+        const bool cancelledVolume=v->kind==Surface::Island && v->pressed==PlayerVolume && playerVolumePreview>=0;
         playerVolumePreview=-1;
-        v->pressed=0;v->sliderPreview=-1;pressedNoticeSerial=0;return 0;
+        v->pressed=0;v->sliderPreview=-1;pressedNoticeSerial=0;
+        if(cancelledVolume)render(*v);
+        return 0;}
     case WM_CONTEXTMENU:{
         if(v->kind==Surface::Dock)preview::dismiss();
         if(v->kind==Surface::Island)focusIsland(*v);
+        if(v->kind==Surface::Island && page==Page::Network && !controlsTab && v->goal==1){
+            POINT pt{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)};
+            if(keyboardContext(lp)){pt={int(v->width*v->scale/2),int(music::ui::TransportY*v->scale)};ClientToScreen(hwnd,&pt);}
+            playerContextMenu(*v,pt);return 0;
+        }
         // The keyboard menu key sends (-1,-1); a mouse right-click sends screen
         // coordinates, so both must be normalised before v->at() is asked.
         int action=v->hot;
@@ -2023,9 +2181,9 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
         size_t appIndex=action>=AppFirst?size_t(action-AppFirst):size_t(-1);
         switch(contextTarget(v->kind,action,appIndex,apps.size(),captureSlot)){
         case ContextTarget::AppMenu:{
-            POINT point{};GetCursorPos(&point);
+            const POINT point=dockAppMenuAnchor(*v,appIndex);
             menuOpen=true;
-            if(!appmenu::show(hwnd,point,apps[appIndex]))menuOpen=false;
+            if(!appmenu::show(hwnd,point,apps[appIndex],changeDockPin))menuOpen=false;
             break;}
         case ContextTarget::NotificationMenu:showNotificationMenu(*v);break;
         case ContextTarget::ClearCaptureSlot:{auto i=action-SlotFirst;slots[i].clear();saveCardValue(L"Shortcuts",std::to_wstring(i),L"");render(*v);break;}
@@ -2042,11 +2200,9 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
             if(capturePick!=CapturePick::None){capturePick=CapturePick::None;renderIslands();return 0;}
             if(v->pressed){v->pressed=0;v->sliderPreview=-1;if(GetCapture()==hwnd)ReleaseCapture();render(*v);}
             dismiss();if(v->kind==Surface::Island)animate(*v,0);
-        }else if(v->kind==Surface::Island && (page==Page::Network || v->pageIndex==int(Page::Network)) &&
-                 v->goal==1 && (wp==VK_UP || wp==VK_DOWN || wp==VK_RETURN)){
-            if(wp==VK_RETURN)music::ui::playIndex(music::ui::state().selected);
-            else music::ui::scroll(wp==VK_UP?-1:1);
-            renderIslands();return 0;
+        }else if(v->kind==Surface::Island && page==Page::Network && !controlsTab && v->goal==1){
+            if(wp==VK_F10 && (GetKeyState(VK_SHIFT)&0x8000))SendMessageW(hwnd,WM_CONTEXTMENU,WPARAM(hwnd),MAKELPARAM(-1,-1));
+            else playerKey(*v,wp);
         }
         return 0;
     case WM_TIMER:
@@ -2066,7 +2222,19 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
             render(*v);if(v->kind==Surface::Island && panel.visible && isSettings && panel.device==v->device) render(panel);break;
         }
         case HoverOpen:KillTimer(hwnd,HoverOpen);if(v->kind==Surface::Island)focusIsland(*v);if(v->tracking && hoverOpen && v->goal){animate(*v,1);if(controlsTab){setBrightnessTarget(v->device);sendCommand(Command::Controls);}else if(page==Page::Music)sendCommand(Command::Controls);updateCardTimer();}break;
-        case Collapse:KillTimer(hwnd,Collapse);if(v->kind==Surface::Island){POINT pt{};if(GetCursorPos(&pt) && topCenter(*v,pt))break;}if(!v->tracking && musicDrag==MusicDrag::None && !playerSeekDrag && !menuOpen && !modalCard && !startingDrag && !typingCity && !(v->kind==Surface::Island && panel.visible && isSettings && panel.device==v->device)){if(v->kind==Surface::Island)capturePick=CapturePick::None;animate(*v,0);}break;
+        case Collapse:
+            KillTimer(hwnd,Collapse);
+            if(v->kind==Surface::Island){
+                if(v->playerPanePinned && music::ui::paneKeepsIslandOpen())break;
+                POINT pt{};if(GetCursorPos(&pt) && topCenter(*v,pt))break;
+            }
+            if(!v->tracking && musicDrag==MusicDrag::None && v->pressed!=PlayerScrollbar && !playerSeekDrag && playerVolumePreview<0 && !menuOpen &&
+               !modalCard && !startingDrag && !typingCity &&
+               !(v->kind==Surface::Island && panel.visible && isSettings && panel.device==v->device)){
+                if(v->kind==Surface::Island)capturePick=CapturePick::None;
+                animate(*v,0);
+            }
+            break;
         case EdgeWatch:{
             POINT pt{};if(GetCursorPos(&pt))checkTopEdge(pt);
             break;}
@@ -2109,7 +2277,7 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
         case Elapsed:sendCommand(Command::Refresh);state.media=getSnapshot().media;renderIslands();break;
         case PointerFrame:KillTimer(hwnd,PointerFrame);pointerFramePending=false;render(dock);break;
         case LayoutChanged:KillTimer(hwnd,LayoutChanged);preview::dismiss();geometry();syncDocks();syncIslands();renderDocks();renderIslands();render(panel);break;
-        case AppsChanged:KillTimer(hwnd,AppsChanged);apps=listApps(apps);geometry();syncDocks();syncIslands();renderDocks();break;
+        case AppsChanged:KillTimer(hwnd,AppsChanged);apps=listApps(apps,dockPins);geometry();syncDocks();syncIslands();renderDocks();break;
         }
         return 0;
     case SystemChanged:{
@@ -2236,7 +2404,11 @@ int WINAPI wWinMain(HINSTANCE h,HINSTANCE,PWSTR arguments,int){
     RegisterShellHookWindow(dock.hwnd);
     WTSRegisterSessionNotification(dock.hwnd,NOTIFY_FOR_THIS_SESSION);
     foregroundHook=SetWinEventHook(EVENT_SYSTEM_FOREGROUND,EVENT_SYSTEM_FOREGROUND,nullptr,onForeground,0,0,WINEVENT_OUTOFCONTEXT|WINEVENT_SKIPOWNPROCESS);
-    geometry(); apps=listApps({}); geometry(); front=GetForegroundWindow();
+    if(!ini.empty()){
+        dockPinStorage=std::filesystem::path(ini).parent_path()/L"TaskbarPins.dat";
+        dockPinsReady=initializeDockPins(dockPinStorage,windowsTaskbarShortcuts(),dockPins);
+    }
+    geometry(); apps=listApps({},dockPins); geometry(); front=GetForegroundWindow();
     for(View* v:{&dock,&island}){v->visible=true;render(*v);if(v==&dock)ShowWindow(v->hwnd,SW_SHOWNOACTIVATE);}
     trayIcon.hWnd=dock.hwnd;trayIcon.uID=1;trayIcon.uFlags=NIF_MESSAGE|NIF_ICON|NIF_TIP;
     trayIcon.uCallbackMessage=TrayMessage;trayIconHandle=loadTrayIcon();trayIcon.hIcon=trayIconHandle;
@@ -2267,6 +2439,7 @@ int WINAPI wWinMain(HINSTANCE h,HINSTANCE,PWSTR arguments,int){
     // while exiting could look like an app crash and relaunch what the user closed.
     restoreTaskbars();guarding=false;
     stopStartKeyHook();
+    preview::dismiss();
     // Playback can outlive the island. Release Explorer before waiting for the player.
     music::ui::shutdown();
     appmenu::close();

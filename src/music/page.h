@@ -61,6 +61,7 @@ struct State {
     bool paneVisible{};
     bool starting{};
     bool syncing{};
+    bool shufflePending{}, repeatPending{};
     // A check that exceeded its visible budget is a settled failure state, not
     // an endless spinner. Cached playlists can be opened from that state.
     bool syncTimedOut{};
@@ -72,6 +73,8 @@ struct State {
     // The playlist the roller is centred on. Clicking a side row changes this;
     // clicking the centred row starts that playlist.
     int selected{};
+    std::wstring selectedId;
+    void refreshLibrary(library::Store next);
 };
 
 // The page has one definition of an in-flight check. Painting and the timer
@@ -94,7 +97,7 @@ void open();
 // player page. Reads the player only; painting uses the cached state.
 void tick();
 
-void scroll(int delta);
+bool scroll(int delta);
 // A title change while YouTube is already playing the next track is not an
 // end. Only a confirmed stopped track at the end of its duration is safe.
 bool trackEndBoundary(const Track& current, const Track& previous);
@@ -116,6 +119,8 @@ void togglePane();
 // Failure-card action: show an existing pane instead of toggling it closed. A
 // person who clicks Open browser must never get the opposite result.
 void openPane();
+// Published window state and explicit opens in progress, safe to read on the UI thread.
+bool paneKeepsIslandOpen();
 // Abandons a sign-in window without waiting for the browser. The page returns
 // to its sign-in card with a retry path.
 void cancelSignIn();
@@ -153,6 +158,9 @@ int testSeekCount();
 double testSeekFraction();
 int testShuffleCount();
 int testLoopCount();
+unsigned long long testModeRevision();
+void testFinishMode(bool shuffle, int value);
+void testPublishModes(unsigned long long read);
 int testSyncCount();
 int testPaneCount();
 int testQuitBrowserCount();
@@ -160,6 +168,9 @@ int testSignInCount();
 int testCancelSignInCount();
 int testVolumeCount();
 int testVolumeValue();
+unsigned long long testVolumeRevision();
+void testPublishVolume(unsigned long long readRevision, int percent);
+void testFinishVolume(unsigned long long request, int actual);
 int testColdPlayCount();
 #endif
 

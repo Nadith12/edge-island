@@ -1,10 +1,15 @@
 #include "toasts.h"
 #include "content.h"
 #include "text.h"
+#include "apps.h"
 
+#include <UIAutomation.h>
+#include <wrl/client.h>
+#include <oleauto.h>
 #include <shlobj.h>
 #include <shellapi.h>
 #include <winrt/Windows.Foundation.Collections.h>
+#include <winrt/Windows.Data.Xml.Dom.h>
 #include <winrt/Windows.UI.Notifications.h>
 
 #include <algorithm>
@@ -179,7 +184,7 @@ namespace {
     }
 
     bool hideToast(const std::wstring& tag, const std::wstring& group, const std::wstring& appId) {
-        if (tag.empty() || group.empty()) return false;
+        if (tag.empty() || appId.empty()) return false;
         try {
             auto history = ToastNotificationManager::History();
             auto notifier = ToastNotificationManager::CreateToastNotifier(winrt::hstring(appId));
@@ -192,18 +197,40 @@ namespace {
         } catch (...) {}
         return false;
     }
-    bool removeToast(const std::wstring& tag, const std::wstring& group, const std::wstring& appId) {
-        try {
-            ToastNotificationManager::History().Remove(winrt::hstring(tag), winrt::hstring(group), winrt::hstring(appId));
-            return true;
-        } catch (...) {
-            return false;
-        }
+    std::wstring databasePath() {
+        PWSTR local{};
+        if (FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData,0,nullptr,&local))) return {};
+        auto path = std::wstring(local) + L"\\Microsoft\\Windows\\Notifications\\wpndatabase.db";
+        CoTaskMemFree(local);
+        return path;
     }
-    ULONGLONG unixMilliseconds() {
-        FILETIME file{}; GetSystemTimeAsFileTime(&file);
-        ULARGE_INTEGER value{}; value.LowPart = file.dwLowDateTime; value.HighPart = file.dwHighDateTime;
-        return value.QuadPart / 10000 - 11644473600000ull;
+
+    // UI Automation exposes display text, not the database ID. Before
+    // invoking, prove that the original still exists and no other retained
+    // toast has the same text, even in a collapsed group or from another app.
+    bool originalCardIsUnique(const notices::Info::NativeCard& card) {
+        Sqlite sql;
+        const auto path = databasePath();
+        if (path.empty() || GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES ||
+            !sql.load() || !sql.connect(path)) return false;
+        sqlite3_stmt* statement{};
+        if (sql.prepare(sql.db, "SELECT [Order], ArrivalTime, Payload FROM Notification WHERE Type='toast'",
+                        -1, &statement, nullptr) != 0) return false;
+        int result{}, visited = 0, matches = 0;
+        bool original = false;
+        while ((result = sql.step(statement)) == 100 && ++visited <= 2048) {
+            auto data = static_cast<const char*>(sql.columnBlob(statement, 2));
+            const int bytes = sql.columnBytes(statement, 2);
+            if (!data || bytes <= 0) continue;
+            std::wstring title, body;
+            if (!parsePayload(std::string(data, data + bytes),title,body) ||
+                title != card.title || body != card.body) continue;
+            if (++matches > 1) break;
+            original = sql.columnInt64(statement, 0) == card.order &&
+                       sql.columnInt64(statement, 1) == card.fileTime;
+        }
+        sql.finalize(statement);
+        return result == 101 && matches == 1 && original;
     }
 
     bool oneInt(Sqlite& sql, const char* query, sqlite3_int64& value) {
@@ -269,6 +296,85 @@ bool parsePayload(const std::string& utf8, std::wstring& title, std::wstring& bo
     return !title.empty();
 }
 
+std::wstring bodyProtocol(const std::string& utf8) {
+    if (utf8.empty() || utf8.size() > 256 * 1024) return {};
+    try {
+        using namespace winrt::Windows::Data::Xml::Dom;
+        XmlDocument document;
+        XmlLoadSettings settings;
+        settings.ProhibitDtd(true);
+        settings.ResolveExternals(false);
+        document.LoadXml(winrt::to_hstring(utf8), settings);
+        const auto root = document.DocumentElement();
+        if (!root || root.TagName() != L"toast" || root.GetAttribute(L"activationType") != L"protocol" ||
+            !root.GetAttribute(L"protocolActivationTargetApplicationPfn").empty()) return {};
+        // Only the toast body's action matters. Button actions, visible URLs
+        // and foreground launch arguments are independent of that action.
+        return std::wstring(root.GetAttribute(L"launch"));
+    } catch (...) {
+        return {};
+    }
+}
+
+bool nativeCardLabelMatches(const notices::Info::NativeCard& card, const std::wstring& name,
+                            const std::wstring& time) {
+    if (card.title.empty() || card.body.empty() || time.empty()) return false;
+    return name == card.title + L". " + card.body + L". . Received at " + time;
+}
+
+bool invokeNativeCard(const notices::Info::NativeCard& card) {
+    if (card.order <= 0 || card.fileTime <= 0 || card.title.empty() || card.body.empty() ||
+        !notificationCentreVisible()) return false;
+    const HWND shell = GetForegroundWindow();
+    ULARGE_INTEGER stamp{};
+    stamp.QuadPart = ULONGLONG(card.fileTime);
+    const FILETIME utc{stamp.LowPart,stamp.HighPart};
+    FILETIME local{};
+    SYSTEMTIME clock{};
+    wchar_t time[96]{};
+    if (!FileTimeToLocalFileTime(&utc,&local) || !FileTimeToSystemTime(&local,&clock) ||
+        !GetTimeFormatEx(nullptr,TIME_NOSECONDS,&clock,nullptr,time,ARRAYSIZE(time))) return false;
+
+    using Microsoft::WRL::ComPtr;
+    ComPtr<IUIAutomation> automation;
+    ComPtr<IUIAutomationElement> root, list;
+    ComPtr<IUIAutomationCondition> listId, listItem;
+    ComPtr<IUIAutomationElementArray> rows;
+    if (FAILED(CoCreateInstance(CLSID_CUIAutomation,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&automation))) ||
+        FAILED(automation->ElementFromHandle(shell,&root)) || !root) return false;
+    VARIANT selector{};
+    selector.vt = VT_BSTR;
+    selector.bstrVal = SysAllocString(L"MainListView");
+    const HRESULT condition = automation->CreatePropertyCondition(UIA_AutomationIdPropertyId,selector,&listId);
+    VariantClear(&selector);
+    if (FAILED(condition) || FAILED(root->FindFirst(TreeScope_Descendants,listId.Get(),&list)) || !list) return false;
+    selector.vt = VT_I4;
+    selector.lVal = UIA_ListItemControlTypeId;
+    if (FAILED(automation->CreatePropertyCondition(UIA_ControlTypePropertyId,selector,&listItem)) ||
+        FAILED(list->FindAll(TreeScope_Descendants,listItem.Get(),&rows)) || !rows) return false;
+    int count{};
+    if (FAILED(rows->get_Length(&count)) || count > 256) return false;
+    ComPtr<IUIAutomationElement> match;
+    for (int i = 0; i < count; ++i) {
+        ComPtr<IUIAutomationElement> row;
+        if (FAILED(rows->GetElement(i,&row)) || !row) return false;
+        BSTR raw{};
+        if (FAILED(row->get_CurrentName(&raw))) return false;
+        const std::wstring name(raw ? raw : L"",SysStringLen(raw));
+        SysFreeString(raw);
+        if (!nativeCardLabelMatches(card,name,time)) continue;
+        if (match) return false;
+        match = row;
+    }
+    if (!match || !originalCardIsUnique(card) || GetForegroundWindow() != shell) return false;
+    BOOL offscreen{}, enabled{};
+    if (FAILED(match->get_CurrentIsOffscreen(&offscreen)) || offscreen ||
+        FAILED(match->get_CurrentIsEnabled(&enabled)) || !enabled) return false;
+    ComPtr<IUIAutomationInvokePattern> invoke;
+    return SUCCEEDED(match->GetCurrentPatternAs(UIA_InvokePatternId,IID_PPV_ARGS(&invoke))) &&
+           invoke && SUCCEEDED(invoke->Invoke());
+}
+
 void setFilter(bool silenceWindows, const std::set<std::wstring>& allowedApps) {
     std::lock_guard guard(lock);
     silence = silenceWindows;
@@ -327,15 +433,13 @@ void start(HWND target) {
             winrt::uninit_apartment();
             return;
         }
-        wchar_t* local{};
-        if (FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &local))) {
+        const auto path = databasePath();
+        if (path.empty()) {
             setState(L"Notification database unavailable");
             active = false;
             winrt::uninit_apartment();
             return;
         }
-        auto path = std::wstring(local) + L"\\Microsoft\\Windows\\Notifications\\wpndatabase.db";
-        CoTaskMemFree(local);
         bool initialized = false;
         while (!ending) {
             if (!sql.db) {
@@ -386,6 +490,9 @@ void start(HWND target) {
                 event.appName = appLabel(appId);
                 event.tag = tag;
                 event.group = group;
+                event.order = order;
+                event.fileTime = arrival;
+                event.bodyProtocol = bodyProtocol(xml);
                 event.arrival = ULONGLONG(arrival / 10000 - 11644473600000ull);
                 bool allowed = false;
                 bool silenceNow = false;
@@ -398,25 +505,14 @@ void start(HWND target) {
                 if (shouldSuppress(silenceNow, allowed, acceptsNotifications())) {
                     auto started = GetTickCount64();
                     bool hidden = hideToast(tag, group, appId);
-                    bool removed = removeToast(tag, group, appId);
                     auto elapsed = GetTickCount64() - started;
-                    auto now = unixMilliseconds();
-                    auto age = event.arrival && now > event.arrival ? now - event.arrival : 0;
                     std::lock_guard write(lock);
-                    if (hidden && removed) {
-                        lastSuppress = L"banner hidden and history removed " + std::to_wstring(age) +
-                                       L" ms after arrival (" + std::to_wstring(elapsed) + L" ms in the API)";
-                        refreshFilter();
-                    } else if (removed) {
-                        lastSuppress = L"history removed, banner not active " + std::to_wstring(age) +
-                                       L" ms after arrival (" + std::to_wstring(elapsed) + L" ms in the API)";
-                        refreshFilter();
-                    } else if (hidden) {
-                        lastSuppress = L"banner hidden, history removal was refused";
-                        refreshFilter();
-                    } else {
-                        filterState = L"On · dismissal was refused";
-                    }
+                    // Preserve the original card and its app activation in
+                    // Windows Notification Center for later clicks.
+                    lastSuppress = hidden ? L"banner hidden in " + std::to_wstring(elapsed) +
+                                            L" ms · kept in Notification Center"
+                                          : L"Windows kept the notification";
+                    refreshFilter();
                 }
                 {
                     std::lock_guard write(lock);

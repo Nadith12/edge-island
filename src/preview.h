@@ -34,4 +34,7 @@ void hover(HWND owner, const std::wstring& key, const std::wstring& app,
            const std::vector<HWND>& windows, RECT anchor, float scale);
 void left();
 void dismiss();
+#ifdef EDGE_ISLAND_TEST_HOOKS
+std::wstring testOpenAt(POINT pt);
+#endif
 }

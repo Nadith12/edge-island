@@ -16,7 +16,7 @@ Edge Island is a Windows shell replacement that turns the taskbar into a rounded
 
 ## Install
 
-1. Download **`EdgeIsland-1.5.2-win64.zip`** from the release.
+1. Download **`EdgeIsland-1.5.3-win64.zip`** from the release.
 2. Extract **`EdgeIslandSetup.exe`** anywhere and run it.
 3. Edge Island opens on the taskbar. That is the whole install.
 
@@ -81,7 +81,7 @@ Open **Island settings** from the island's gear button, the bell or clock right-
 | Start at sign-in | **Island settings → Start at sign-in** | Adds or removes the current user's startup entry. |
 | 24-hour clock | **Island settings → 24-hour clock** | Switches the dock clock and date. |
 | Dock magnification | **Island settings → Magnify dock icons** | Magnifies dock icons around the pointer. |
-| Windows toast cleanup (best effort) | **Island settings → Don't show Windows toasts** (off by default) | Edge Island reads the toast, attempts to hide the active banner with `ToastNotifier.Hide`, and removes it from Windows' history with `History.Remove`. The notification still appears in Edge Island's Notices card; use **Allowed apps → Choose** to let a chosen app keep its own banner. This is a post-hoc dismissal, not a pre-display filter, and cross-app hiding is not guaranteed. |
+| Windows toast cleanup (best effort) | **Island settings → Don't show Windows toasts** (off by default) | Edge Island reads the toast, attempts to hide the active banner with `ToastNotifier.Hide`, and keeps the original in Windows Notification Center. The notification also appears in Edge Island's Notices card; use **Allowed apps → Choose** to let a chosen app keep its own banner. This is a post-hoc dismissal, not a pre-display filter, and cross-app hiding is not guaranteed. |
 | App menu on right-click | Right-click any app icon in the dock | A rounded Edge Island menu with the app's Windows-recorded recent destinations, its live windows, and graceful **Close window** / **Close all windows**. See [Right-clicking an app icon](#right-clicking-an-app-icon). |
 | Windows notification centre | Left-click the dock's bell or clock | Opens Windows' own notification centre: **Win+A** on Windows 10 (Action Center) or **Win+N** on Windows 11 (Notification Center), falling back to `ms-actioncenter:`. **Shift-click** the bell for Edge Island's own Notices. **Right-click** the bell or clock for the one small menu that holds Island settings, Quick controls, Music, notices and Exit. |
 | Music player | Island **Music** page (the existing `0xe774` tab), the island cover **Music** tile, or the bell/clock **Music** row | Opens the one player page: YouTube transport, shuffle/repeat, YouTube volume, now playing, Sync, both libraries and first-run / per-origin sign-in. The Brave pane stays hidden for playback and survives hide and island restart. |
@@ -118,7 +118,7 @@ Right-clicking an app in the dock opens Edge Island's own menu, drawn with the i
 
 Windows exposes no documented way for a third-party taskbar to read another application's jump list. The custom categories a browser writes — Chrome's **Most visited**, **Recently closed** and its own **Tasks** — live in a private compound-file format under `%APPDATA%\Microsoft\Windows\Recent\CustomDestinations`. Edge Island does not parse that format and does not hook Explorer's taskband, so it cannot reproduce those categories.
 
-Pin and unpin are absent for the same reason. Windows 11 no longer honours the shell `taskbarpin` and `taskbarunpin` verbs for third-party callers: on the verification machine `ShellExecuteEx("taskbarpin")` returned success but merely ran the app, and no pin appeared. `Windows.UI.Shell.TaskbarManager` only lets an app request a pin for **itself**. The routes that remain are unsupported — writing Explorer's private `Taskband` binary blob, or automating Explorer's own taskbar menu — and this project does neither. The menu states **“Windows doesn't expose pinning or app tasks to other apps.”** instead of showing an entry that does nothing. The favourite star on individual jump-list entries is out of scope for the same reason. Pin and unpin still work normally from Windows' own menu and survive an Explorer restart because they are Explorer's real pins; Edge Island simply cannot perform them.
+The app menu opens above its taskbar slot. **Pin to Edge Island** keeps an app on the Edge Island taskbar after its window closes. **Unpin from Edge Island** removes that shortcut, and an open app stays visible until its windows close. The first launch with this feature imports the shortcuts Explorer exposes, then saves them under `%LOCALAPPDATA%\EdgeIsland` for future launches. Changes apply to Edge Island's own taskbar. The overflow menu has **Manage Edge Island pins** for apps outside the visible slots.
 
 ## The notification button
 
@@ -128,28 +128,21 @@ Pin and unpin are absent for the same reason. Windows 11 no longer honours the s
 - **Hit-testing** uses the point Windows reports with the right-click — `WM_CONTEXTMENU`'s screen coordinates, converted to the dock's client space — so a real click resolves to the button the pointer is over. Version 1.3.6 compared those screen coordinates against client-space rectangles, which made every real right-click resolve to nothing; 1.3.7 converts the point first, 1.4.0 keeps that conversion untouched, and the harness checks it.
 - **Shift-click** the bell: Edge Island's own Notices page.
 - **The island and the dock surface have no context menu.** Right-clicking the island, its bars, or an empty part of the dock now raises nothing at all. Right-click an app icon for that app's menu, or the bell/clock for the menu above. Nothing from the old island menu was dropped; the four commands moved there.
-- The **bell tab inside the island** still opens Edge Island's Notices page, and clicking a notification banner still opens that notification. The click-to-open behaviour that the Notices card relies on is unchanged.
+- The **bell tab inside the island** still opens Edge Island's Notices page, and its notification rows and banners use the same notification click behavior.
 
 ## Notifications, plainly
+
+Click **Image copied to clipboard** or **Screenshot copied to clipboard** to open Edge Island's Clipboard history at the newest items.
 
 **Edge Island no longer asks for a package identity, and notification reading needs no administrator rights.** On a normal per-user install, Windows exposes no documented notification-read API to an unpackaged application, and the old `UserNotificationListener` route still returns `0x800B0109` without a trusted package identity. This release reads the current user's toast store (`%LOCALAPPDATA%\Microsoft\Windows\Notifications\wpndatabase.db`) through Windows' own `winsqlite3.dll`, converts each new toast's payload into the Notices card, and never requests notification access.
 
 That database is an internal Windows schema, not a public compatibility contract. It is working and verified on this Windows build (Windows 11, `winsqlite3.dll` 3.53.4), but a future Windows update could change the schema. If the database or library is unavailable, the Notices card says **Notification database unavailable** instead of silently pretending to work. A future trusted signed build could use the public listener again.
 
-Windows never exposes a notification's inline buttons or reply arguments through the toast store either. Edge Island resolves a safe launch target from the text (URL, existing file/folder, or the owning app's AUMID) and does not invent buttons.
+Clicking a Windows notification in Edge Island opens Windows Notification Center and invokes the original card when it has a unique match. If Windows groups, hides, or labels the card differently, Edge Island leaves Notification Center open for you to select it. A declared HTTP or HTTPS body destination can also open directly. Links and file paths that appear only in the message are display text.
 
 ## Suppressing Windows' own toast banners
 
-The setting **Don't show Windows toasts** is off by default. When it is on, Edge Island still reads every new toast first, so nothing is lost from the Notices card. For each new toast whose app is not in the allow list, it uses the documented WinRT APIs:
-
-```text
-ToastNotificationManager.CreateToastNotifier(appId).Hide(toast)
-ToastNotificationManager.History.Remove(tag, group, appId)
-```
-
-The first call attempts to hide the active banner; the second removes the notification from Windows' history. `Hide` only succeeds for a toast Windows has actually shown and Microsoft says it should be called while the app is in the foreground, so Edge Island may not be allowed to hide another app's banner. When the screen is locked or Windows is hiding banners it fails cleanly and the panel says **history removed, banner not active**. This is a **post-hoc dismissal**, not a pre-display filter. Windows 10/11 does not expose a documented per-app "do not draw this toast but still deliver it" API to unpackaged apps. A toast can therefore be visible before Edge Island's database poll notices it; polling is every 250 ms. The age and API time are measured and shown in the panel status as **On · banner hidden and history removed N ms after arrival (M ms in the API)** when both calls succeed, or as one of the explicit refused states when they do not. In testing, `History.Remove` deleted the matching `Notification` row from the toast database. An app with no tag or group cannot be targeted by either call; Edge Island reports **On · dismissal was refused** rather than claiming success.
-
-On the verification machine the desktop session was locked, so banner lifetime and visible flash were not measured; only the arrival age, the API duration and the database-row deletion were. Do not read the toggle as a guarantee that no banner can be painted.
+**Don't show Windows toasts** asks Windows to hide the active banner with `ToastNotifier.Hide` for apps outside the allow list. The original card stays available in Windows Notification Center. Windows can show the banner before Edge Island sees it, or refuse the hide request.
 
 The poller starts with Edge Island. Notifications that arrive while the app is not running stay in Windows' history but are not backfilled into the Notices card on the next launch.
 
@@ -169,11 +162,11 @@ The allow list stores exact AUMIDs under `[Notifications]` in `settings.ini`; it
 
 | File | Contents |
 | --- | --- |
-| `EdgeIsland-1.5.2-win64.zip` | **`EdgeIslandSetup.exe`** only. This is the complete per-user installer. |
-| `EdgeIsland-1.5.2-source.zip` | Source, tests, package assets, build scripts, LICENSE and this README. |
+| `EdgeIsland-1.5.3-win64.zip` | **`EdgeIslandSetup.exe`** only. This is the complete per-user installer. |
+| `EdgeIsland-1.5.3-source.zip` | Source, tests, package assets, build scripts, LICENSE and this README. |
 | `SHA256SUMS.txt` | SHA-256 of both release archives. |
 
-The app reports its version in **Island settings** (next to the title) and in the tray icon tooltip: **Edge Island 1.5.2**. Setup and the app executable report **1.5.2** in their Windows file properties.
+The app reports its version in **Island settings** (next to the title) and in the tray icon tooltip: **Edge Island 1.5.3**. Setup and the app executable report **1.5.3** in their Windows file properties.
 
 ## Build from source
 
@@ -209,6 +202,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File release.ps1
 `release.ps1` builds the app and installer first, so the hashes always describe the files that are actually shipped.
 
 The source archive includes `tests/`, including the harness. The full MSIX packaging path in **`package.cmd`** is for local testing only; the distributed installer is the plain per-user setup.
+
+Check a clean release build without launching setup with
+`powershell -NoProfile -File tests\verify_package.ps1 -Root . -Archives`.
+This compares the embedded application and artwork with the build, verifies
+the archive hashes, and checks the source ZIP against the built commit.
+For the experimental MSIX, run `package.cmd` followed by
+`powershell -NoProfile -File desktop-setup.ps1 -SkipBuild` and use
+`-Msix` in place of `-Archives` to check the two packaged executables.
 
 ### Tests
 
@@ -248,7 +249,7 @@ The source archive ships `tests/island_harness.cpp` and `tests/build_harness.cmd
 
 **A Windows toast pops even when “Don't show Windows toasts” is on.** That app is in the allow list, or Windows is hiding banners anyway (Do Not Disturb, lock screen, full-screen app), or the toast has no tag/group for `History.Remove`. The panel status names the case. This is a post-hoc dismissal; a brief flash is possible.
 
-**Pin to taskbar is missing from the app menu.** Windows 11 no longer lets a third-party program pin or unpin another app: the shell pin verbs are gone, `TaskbarManager` only pins the calling app, and the remaining route edits Explorer's private taskband store. Edge Island shows an honest note instead of an entry that does nothing. Pin and unpin normally from Windows' own taskbar menu.
+**Pin an app to Edge Island.** Right-click its taskbar icon and select **Pin to Edge Island**. To remove a pin, select **Unpin from Edge Island**.
 
 **The notification centre does not open.** Edge Island tries **Win+A** on Windows 10 or **Win+N** on Windows 11, then `ms-actioncenter:`. If both are refused (a keyboard filter, a shell policy or a broken `ShellExperienceHost`), it posts a notice saying so. Check that the shortcut works from the keyboard, then open **Windows notification settings** from the bell's right-click menu.
 
@@ -278,8 +279,7 @@ The source archive ships `tests/island_harness.cpp` and `tests/build_harness.cmd
 - **Notifications** read Windows' internal toast database. A future Windows
   update can change that schema; a missing database is reported instead of
   pretending to work. Toast suppression is post-hoc.
-- **Windows 11 does not expose third-party taskbar pinning**, so the app menu
-  does not offer Pin/Unpin.
+- Explorer exposes some pins as shortcuts. Pins unavailable as shortcuts can be added from a running app's Edge Island menu.
 - **The release is not commercially code-signed**, so Windows may show
   **Windows protected your PC** on first run.
 

@@ -471,7 +471,7 @@ bool Session::open(int port, std::wstring& error) {
     Node root;
     std::string wsPath;
     if (parseJson(body, root) && root.kind == Node::Kind::Array) {
-        std::string fallback;
+        int bestRank = 0;
         for (const auto& target : root.items) {
             const Node* type = target.find("type");
             const Node* url = target.find("webSocketDebuggerUrl");
@@ -482,15 +482,18 @@ bool Session::open(int port, std::wstring& error) {
             size_t slash = scheme == std::string::npos ? std::string::npos : value.find('/', scheme + 3);
             if (slash == std::string::npos) continue;
             std::string path = value.substr(slash);
-            if (fallback.empty()) fallback = path;
-            const Node* targetUrl = target.find("url");
-            if (targetUrl && targetUrl->kind == Node::Kind::String &&
-                targetUrl->text.rfind("http", 0) == 0) {
-                wsPath = path;
-                break;
-            }
+            const Node* page = target.find("url");
+            if (!page || page->kind != Node::Kind::String) continue;
+            const auto& address = page->text;
+            const bool music = address.starts_with("https://music.youtube.com/");
+            const bool youtube = address.starts_with("https://www.youtube.com/");
+            const bool library = address.starts_with("https://music.youtube.com/library/playlists") ||
+                                 address.starts_with("https://www.youtube.com/feed/playlists");
+            const int rank = library ? 1 : address == "about:blank" ? 2 :
+                             address.starts_with("https://accounts.google.com/") ? 3 :
+                             music || youtube ? 4 : 0;
+            if (rank > bestRank) { bestRank = rank; wsPath = path; }
         }
-        if (wsPath.empty()) wsPath = fallback;
     }
     if (wsPath.empty()) {
         error = L"No page target in Brave";
