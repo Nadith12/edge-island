@@ -447,6 +447,7 @@ void rearmDocumentScript();
 // instead of starting another page load, so clicking through playlists cannot
 // accumulate renderers, windows or history entries.
 void playPlaylistAsync(const Playlist& playlist, bool mute);
+void stopPlaylistWorker();
 void openPlaylist(const Playlist& playlist, bool mute);
 // Opens an arbitrary page in the pane (used by the YouTube sign-in row). It
 // returns false and fills *error when the pane itself could not be started.

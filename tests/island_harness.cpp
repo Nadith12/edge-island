@@ -82,8 +82,10 @@ void setBrightnessTarget(const std::wstring& source) {
 }
 
 #include "music_bridge_fixture.h"
+int runPlaylistBurstFixture();
 
 int main(int argc,char** argv) {
+    if(argc==2 && std::string(argv[1])=="--playlist-burst")return runPlaylistBurstFixture();
     if(argc==2 && std::string(argv[1])=="--native-toast-fixture"){
         winrt::init_apartment(winrt::apartment_type::single_threaded);
         toasts::start(nullptr);
@@ -121,6 +123,51 @@ int main(int argc,char** argv) {
     check(RegisterClassW(&cls) != 0, "registered the real EdgeIsland window class");
     geometry();
     std::printf("geometry\n");
+
+    {
+        StartKeyState keys;
+        using Action=StartKeyAction;
+        check(routeStartKey(keys,VK_LWIN,true,false)==Action::Hold &&
+              routeStartKey(keys,VK_LWIN,true,false)==Action::Hold &&
+              routeStartKey(keys,VK_LWIN,false,false)==Action::Open &&
+              routeStartKey(keys,VK_LWIN,false,false)==Action::Pass,
+              "a repeated lone Win press opens Edge Island once");
+        check(routeStartKey(keys,VK_RWIN,true,false)==Action::Hold &&
+              routeStartKey(keys,'D',true,false)==Action::ReplayChord,
+              "Win+D goes through the Windows shortcut replay path");
+        check(routeStartKey(keys,VK_RWIN,false,false)==Action::Hold,
+              "a failed shortcut replay never opens either Start menu on release");
+        check(routeStartKey(keys,VK_RWIN,true,true)==Action::Pass &&
+              routeStartKey(keys,VK_RWIN,false,true)==Action::Pass,
+              "an existing modifier chord keeps its normal key transitions");
+    }
+
+    {
+        HWND overlay = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, L"STATIC", L"",
+                                       WS_POPUP, 10, 10, 120, 40, nullptr, nullptr, instance, nullptr);
+        HWND blocker = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, L"STATIC", L"",
+                                       WS_POPUP, 10, 10, 120, 40, nullptr, nullptr, instance, nullptr);
+        check(overlay && blocker, "created windows for the overlay stacking regression");
+        if (overlay && blocker) {
+            ShowWindow(blocker, SW_SHOWNOACTIVATE);
+            SetWindowPos(overlay, blocker, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            auto above = [](HWND aboveWindow, HWND belowWindow) {
+                for (HWND cursor = GetWindow(aboveWindow, GW_HWNDNEXT); cursor;
+                     cursor = GetWindow(cursor, GW_HWNDNEXT)) {
+                    if (cursor == belowWindow) return true;
+                }
+                return false;
+            };
+            check(above(blocker, overlay), "the blocker starts above a hidden topmost overlay");
+            HWND foreground = GetForegroundWindow();
+            showEdgeOverlay(overlay);
+            check(IsWindowVisible(overlay) && above(overlay, blocker),
+                  "revealing an overlay brings it above the blocker");
+            check(GetForegroundWindow() == foreground, "revealing an overlay preserves foreground focus");
+        }
+        if (blocker) DestroyWindow(blocker);
+        if (overlay) DestroyWindow(overlay);
+    }
 
     // Exercise both OS branches through the same gate the product uses. The
     // fake build only changes the build-number decisions; the rest of the test

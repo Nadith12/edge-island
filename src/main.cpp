@@ -80,11 +80,15 @@ constexpr UINT_PTR Animation=1, Collapse=2, Minute=3, AppsChanged=4, Elapsed=5, 
 constexpr DWORD TopHoverDelay=800;
 bool pointerFramePending{};
 constexpr UINT ForegroundChanged=WM_APP+3, TrayMessage=WM_APP+4, StartKey=WM_APP+5, StartKeyFailed=WM_APP+6, StartKeyReset=WM_APP+7;
-constexpr WORD MenuMaskKey=0xE8;
 UINT shellMessage{}, taskbarCreated{};
 HINSTANCE instance{};
 HWINEVENTHOOK foregroundHook{};
-bool startWinDown{},startOtherKey{};
+struct StartKeyState {
+    WORD pending{};
+    WORD blockedSecond{};
+    bool chord{};
+};
+StartKeyState startKeys;
 std::thread startKeyThread;
 HANDLE startKeyReady{};
 DWORD startKeyThreadId{};
@@ -829,6 +833,11 @@ void paintSurface(View& v,SIZE size,BYTE* pixels){
         if(hi){Graphics output(&image);output.SetCompositingMode(CompositingModeSourceCopy);output.SetPixelOffsetMode(PixelOffsetModeHalf);
             output.SetInterpolationMode(InterpolationModeHighQualityBicubic);output.DrawImage(hi.get(),Rect(0,0,size.cx,size.cy),0,0,size.cx*samples,size.cy*samples,UnitPixel);}
     }
+void showEdgeOverlay(HWND window){
+    // WS_EX_TOPMOST can remain set after an overlay falls below another app.
+    // Reassert its z-order on reveal while leaving keyboard focus alone.
+    SetWindowPos(window,HWND_TOPMOST,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_SHOWWINDOW);
+}
 void render(View& v){
     if(!v.hwnd || !v.visible) return;
     if(v.kind==Surface::Island && v.fullscreen) return;
@@ -886,7 +895,7 @@ void render(View& v){
     v.frame={dst.x,dst.y,dst.x+size.cx,dst.y+size.cy};
     v.frameReady=UpdateLayeredWindow(v.hwnd,nullptr,&dst,&size,dc,&src,0,&blend,ULW_ALPHA)!=FALSE;
     SelectObject(dc,old); DeleteObject(dib); DeleteDC(dc);
-    if(v.kind==Surface::Island && !IsWindowVisible(v.hwnd))ShowWindow(v.hwnd,SW_SHOWNOACTIVATE);
+    if(v.kind==Surface::Island && !IsWindowVisible(v.hwnd))showEdgeOverlay(v.hwnd);
     restorePage();
 }
 void renderDocks(){
@@ -905,7 +914,7 @@ void showExtraDocks(bool show){
         if(show){
             d->slide=1.f;d->morph=1.f;d->slideGoal=true;d->phase=DockPhase::Idle;
             render(*d);
-            if(!d->fullscreen && !IsWindowVisible(d->hwnd))ShowWindow(d->hwnd,SW_SHOWNOACTIVATE);
+            if(!d->fullscreen && !IsWindowVisible(d->hwnd))showEdgeOverlay(d->hwnd);
             SetTimer(d->hwnd,DockWatch,50,nullptr);
         }else{
             KillTimer(d->hwnd,DockSlide);KillTimer(d->hwnd,DockAutoHide);KillTimer(d->hwnd,DockWatch);KillTimer(d->hwnd,Animation);
@@ -1441,7 +1450,7 @@ void showDock(View& v,bool show){
     if(show && !visible){
         v.slide=0;v.morph=0;v.phase=DockPhase::Idle;
         render(v);
-        ShowWindow(v.hwnd,SW_SHOWNOACTIVATE);
+        showEdgeOverlay(v.hwnd);
     }
     if(!show && !visible){
         KillTimer(v.hwnd,DockSlide);
@@ -1496,7 +1505,7 @@ void revealDock(View& v){
     v.slideGoal=true;
     v.slide=1.f;v.morph=1.f;
     render(v);
-    if(!IsWindowVisible(v.hwnd))ShowWindow(v.hwnd,SW_SHOWNOACTIVATE);
+    showEdgeOverlay(v.hwnd);
 }
 void advanceDock(View& v){
     ULONGLONG now=GetTickCount64();float t=0;
@@ -1718,7 +1727,8 @@ void refreshFront(){
         if(full)hideIslandForFullscreen(island);
         else{
             bool islandShown=island.progress>0 || bannerShown(island) || island.hint || island.reveal;
-            ShowWindow(island.hwnd,islandShown?SW_SHOWNOACTIVATE:SW_HIDE);
+            if(islandShown) showEdgeOverlay(island.hwnd);
+            else ShowWindow(island.hwnd,SW_HIDE);
         }
         if(full && panel.device==island.device) dismiss(); syncElapsed(); if(!full) renderIslands();
     }
@@ -1749,39 +1759,69 @@ void refreshFront(){
 void CALLBACK onForeground(HWINEVENTHOOK,DWORD,HWND window,LONG,LONG,DWORD,DWORD){
     if(dock.hwnd) PostMessageW(dock.hwnd,ForegroundChanged,reinterpret_cast<WPARAM>(window),0);
 }
-void sendMenuMask(){
-    INPUT input[2]{};
-    input[0].type=INPUT_KEYBOARD;input[0].ki.wVk=MenuMaskKey;
-    input[1].type=INPUT_KEYBOARD;input[1].ki.wVk=MenuMaskKey;input[1].ki.dwFlags=KEYEVENTF_KEYUP;
-    SendInput(2,input,sizeof(INPUT));
+enum class StartKeyAction { Pass, Hold, ReplayChord, Open };
+StartKeyAction routeStartKey(StartKeyState& keys, WORD key, bool down, bool otherModifier){
+    const bool win=key==VK_LWIN || key==VK_RWIN;
+    if(key==keys.blockedSecond){
+        if(!down)keys.blockedSecond=0;
+        return StartKeyAction::Hold;
+    }
+    if(win && key==keys.pending){
+        if(down)return StartKeyAction::Hold;
+        const bool chord=keys.chord;
+        keys.pending=0;
+        keys.chord=false;
+        return chord?StartKeyAction::Hold:StartKeyAction::Open;
+    }
+    if(down && keys.pending && !keys.chord){
+        keys.chord=true;
+        return StartKeyAction::ReplayChord;
+    }
+    if(win && down && !keys.pending && !otherModifier){
+        keys.pending=key;
+        return StartKeyAction::Hold;
+    }
+    return StartKeyAction::Pass;
 }
 LRESULT CALLBACK onStartKey(int code,WPARAM message,LPARAM data){
-    if(code<0)return CallNextHookEx(nullptr,code,message,data);
-    auto& info=*reinterpret_cast<KBDLLHOOKSTRUCT*>(data);
+    if(code!=HC_ACTION)return CallNextHookEx(nullptr,code,message,data);
+    const auto& info=*reinterpret_cast<const KBDLLHOOKSTRUCT*>(data);
     if(info.flags & LLKHF_INJECTED)return CallNextHookEx(nullptr,code,message,data);
-    bool down=message==WM_KEYDOWN || message==WM_SYSKEYDOWN;
-    bool up=message==WM_KEYUP || message==WM_SYSKEYUP;
-    bool win=info.vkCode==VK_LWIN || info.vkCode==VK_RWIN;
-    if(win && down){
-        // Auto-repeat while Win is held is not a new tap. If a previous release
-        // was lost on the secure desktop (UAC), the physical state shows up and
-        // the press starts clean.
-        if(startWinDown && !(GetAsyncKeyState(VK_LWIN)&0x8000) && !(GetAsyncKeyState(VK_RWIN)&0x8000))startOtherKey=false;
-        if(!startWinDown)startOtherKey=false;
-        startWinDown=true;
-    }else if(win && up){
-        if(startWinDown){
-            startWinDown=false;
-            if(!startOtherKey){
-                // A lone Win tap would open the real Start menu on its release.
-                // One inert key during the hold makes the shell see a chord and
-                // skip it; injecting input also lets the launcher take the foreground.
-                sendMenuMask();
-                if(dock.hwnd)PostMessageW(dock.hwnd,StartKey,0,0);
-            }
+    const bool down=message==WM_KEYDOWN || message==WM_SYSKEYDOWN;
+    const WORD key=WORD(info.vkCode);
+    bool otherModifier=false;
+    if(down && !startKeys.pending && (key==VK_LWIN || key==VK_RWIN)){
+        for(int modifier : {VK_CONTROL,VK_MENU,VK_SHIFT,VK_LWIN,VK_RWIN})
+            otherModifier|=(GetAsyncKeyState(modifier)&0x8000)!=0;
+    }
+    switch(routeStartKey(startKeys,key,down,otherModifier)){
+    case StartKeyAction::Hold:
+        return 1;
+    case StartKeyAction::Open:
+        if(dock.hwnd)PostMessageW(dock.hwnd,StartKey,0,0);
+        return 1;
+    case StartKeyAction::ReplayChord:{
+        // Only shortcuts need replay. Keeping a lone Win tap out of the
+        // input stream entirely avoids relying on an injected menu mask.
+        INPUT input[2]{};
+        input[0].type=INPUT_KEYBOARD;
+        input[0].ki.wVk=startKeys.pending;
+        input[0].ki.dwFlags=KEYEVENTF_EXTENDEDKEY;
+        input[1].type=INPUT_KEYBOARD;
+        input[1].ki.wVk=key;
+        input[1].ki.wScan=WORD(info.scanCode);
+        if(info.flags&LLKHF_EXTENDED)input[1].ki.dwFlags=KEYEVENTF_EXTENDEDKEY;
+        const UINT inserted=SendInput(ARRAYSIZE(input),input,sizeof(INPUT));
+        if(inserted) startKeys={};
+        if(inserted==ARRAYSIZE(input))return 1;
+        if(!inserted && (key==VK_LWIN || key==VK_RWIN)){
+            startKeys.blockedSecond=key;
+            return 1;
         }
-    }else if(down && startWinDown && info.vkCode!=MenuMaskKey){
-        startOtherKey=true;
+        break;
+    }
+    case StartKeyAction::Pass:
+        break;
     }
     return CallNextHookEx(nullptr,code,message,data);
 }
@@ -1794,7 +1834,7 @@ void runStartKey(){
     SetEvent(startKeyReady);
     if(!hook && dock.hwnd)PostMessageW(dock.hwnd,StartKeyFailed,0,0);
     while(GetMessageW(&msg,nullptr,0,0)>0){
-        if(msg.message==StartKeyReset){startWinDown=false;startOtherKey=false;}
+        if(msg.message==StartKeyReset){startKeys={};}
     }
     if(hook)UnhookWindowsHookEx(hook);
 }
@@ -1802,7 +1842,7 @@ void startStartKeyHook(){
     if(startKeyThread.joinable())return;
     startKeyReady=CreateEventW(nullptr,FALSE,FALSE,nullptr);
     if(!startKeyReady)return;
-    startWinDown=false;startOtherKey=false;
+    startKeys={};
     try{startKeyThread=std::thread(runStartKey);}
     catch(...){CloseHandle(startKeyReady);startKeyReady=nullptr;return;}
     // Do not continue until the hook thread's queue and thread id are ready.
@@ -2019,7 +2059,15 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
     if(taskbarCreated && msg==taskbarCreated && v==&dock){ Shell_NotifyIconW(NIM_ADD,&trayIcon); RegisterShellHookWindow(dock.hwnd);prepareTrayOverflow();SetTimer(hwnd,AppsChanged,200,nullptr);return 0; }
     float x=GET_X_LPARAM(lp)/v->scale,y=GET_Y_LPARAM(lp)/v->scale;
     switch(msg){
-    case StartKey:{ openStartMenu(dock); return 0; }
+    case StartKey:{
+        if(replacement && guarding){
+            const HMONITOR display=MonitorFromWindow(GetForegroundWindow(),MONITOR_DEFAULTTOPRIMARY);
+            const auto source=std::find_if(extraDocks.begin(),extraDocks.end(),
+                [display](const auto& d){return d->monitor==display;});
+            openStartMenu(source==extraDocks.end()?dock:**source);
+        }
+        return 0;
+    }
     case StartKeyFailed:content::notice(L"Start key not replaced",L"Windows blocked Edge Island's keyboard hook");return 0;
     case LauncherClosed:
         // Ignore a close posted by the previous Start session when a newer one is open.
@@ -2441,7 +2489,7 @@ int WINAPI wWinMain(HINSTANCE h,HINSTANCE,PWSTR arguments,int){
         dockPinsReady=initializeDockPins(dockPinStorage,windowsTaskbarShortcuts(),dockPins);
     }
     geometry(); apps=listApps({},dockPins); geometry(); front=GetForegroundWindow();
-    for(View* v:{&dock,&island}){v->visible=true;render(*v);if(v==&dock)ShowWindow(v->hwnd,SW_SHOWNOACTIVATE);}
+    for(View* v:{&dock,&island}){v->visible=true;render(*v);if(v==&dock)showEdgeOverlay(v->hwnd);}
     trayIcon.hWnd=dock.hwnd;trayIcon.uID=1;trayIcon.uFlags=NIF_MESSAGE|NIF_ICON|NIF_TIP;
     trayIcon.uCallbackMessage=TrayMessage;trayIconHandle=loadTrayIcon();trayIcon.hIcon=trayIconHandle;
     wcscpy_s(trayIcon.szTip,L"Edge Island " EDGE_ISLAND_VERSION);Shell_NotifyIconW(NIM_ADD,&trayIcon);

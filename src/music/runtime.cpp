@@ -984,7 +984,7 @@ std::condition_variable queueWake;
 Request pending;
 bool pendingValid{};
 bool queueStop{};
-bool queueRunning{};
+std::thread playlistWorker;
 int queueVersion{};
 
 // Measurement only: EDGEISLAND_MUSIC_NAV=page reproduces the old switch, a
@@ -998,6 +998,11 @@ bool legacyNavigate() {
 bool superseded(int version) {
     std::lock_guard<std::mutex> lock(queueGate);
     return queueVersion != version;
+}
+
+void switchError(int version, const std::wstring& message) {
+    std::lock_guard<std::mutex> lock(queueGate);
+    if (version == queueVersion) rememberPlaybackError(message);
 }
 
 // location.replace navigates without adding a history entry. Page.navigate
@@ -1133,16 +1138,22 @@ void performOpen(const Request& request, int version) {
     trace(L"switch.begin");
     std::lock_guard<std::recursive_mutex> operation(operationGate);
     struct PendingClear {
-        ~PendingClear() { playbackPendingFlag = false; }
-    } pendingClear;
+        int version;
+        ~PendingClear() {
+            std::lock_guard<std::mutex> lock(queueGate);
+            if (version == queueVersion) playbackPendingFlag = false;
+        }
+    } pendingClear{version};
+    if (superseded(version)) return;
     std::wstring error;
     // Playback belongs behind the island's page. The pane button and the
     // sign-in rows are the only paths that show the browser.
     if (!ensurePane(request.mute, error, false)) {
-        rememberPlaybackError(error.empty() ? L"The player could not start." : error);
+        switchError(version, error.empty() ? L"The player could not start." : error);
         return;
     }
     trace(L"switch.pane");
+    if (superseded(version)) return;
     // A pane created hidden has never been shown to Chromium, and its media
     // pipeline stays uninitialized: the playlist header can be pressed but the
     // video never buffers. Show the pane as an effectively transparent layered
@@ -1160,6 +1171,7 @@ void performOpen(const Request& request, int version) {
     } warmGuard{currentPane};
     const bool warmup = currentPane.beginMediaWarmUp();
     if (warmup) std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+    if (superseded(version)) return;
     // A warm pane may have been left at a different page volume; apply the
     // saved value before pressing play. A cold document receives the same value
     // from the new-document script before its first playback starts.
@@ -1177,7 +1189,7 @@ void performOpen(const Request& request, int version) {
         trace(L"switch.gate");
         std::lock_guard<std::mutex> lock(cdpGate());
         if (!currentSession.isOpen()) {
-            rememberPlaybackError(L"The player did not connect.");
+            switchError(version, L"The player did not connect.");
             return;
         }
         std::wstring current;
@@ -1185,15 +1197,17 @@ void performOpen(const Request& request, int version) {
                                current != url;
         trace(elsewhere ? L"switch.elsewhere" : L"switch.samepage");
         if (elsewhere) {
+            if (superseded(version)) return;
             // A document loaded before the pane's script existed can still carry
             // a handler; clearing it is what makes the switch silent either way.
             std::wstring scratch;
             currentSession.evaluateQuiet(
                 L"(function(){try{window.onbeforeunload=null;}catch(e){}return 'ok';})()", &scratch,
                 error, 2000);
+            if (superseded(version)) return;
             if (legacyNavigate()) {
                 currentSession.navigate(url, error, 15000);
-            } else if (!replacePage(url, error)) {
+            } else if (!replacePage(url, error) && !superseded(version)) {
                 currentSession.navigate(url, error, 15000);
             }
             trace(L"switch.navigated");
@@ -1211,7 +1225,7 @@ void performOpen(const Request& request, int version) {
     std::wstring playbackDetail;
     const bool playlistStarted = startPlaylist(request.playlist, version, &playbackDetail);
     if (!playlistStarted && !superseded(version)) {
-        rememberPlaybackError(playbackDetail.empty()
+        switchError(version, playbackDetail.empty()
                                   ? L"The selected playlist did not start. Check that YouTube Music is still signed in."
                                   : playbackDetail);
     }
@@ -1226,7 +1240,7 @@ void performOpen(const Request& request, int version) {
     trace(L"switch.end");
 }
 
-void queueWorker() {
+void queueWorker(void (*open)(const Request&, int)) {
     for (;;) {
         Request request;
         int version = 0;
@@ -1234,42 +1248,66 @@ void queueWorker() {
             std::unique_lock<std::mutex> lock(queueGate);
             queueWake.wait(lock, [] { return pendingValid || queueStop; });
             if (queueStop) return;
-            request = pending;
+            // Let a burst of row selections settle before touching Brave.
             version = queueVersion;
+            if (queueWake.wait_for(lock, std::chrono::milliseconds(180),
+                                   [&] { return queueStop || queueVersion != version; })) continue;
+            request = pending;
             pendingValid = false;
         }
-        performOpen(request, version);
+        open(request, version);
     }
 }
 
 } // namespace
 
 void playPlaylistAsync(const Playlist& playlist, bool mute) {
-    playbackPendingFlag = true;
     {
         std::lock_guard<std::mutex> lock(queueGate);
+        if (queueStop) return;
+        rememberPlaybackError({});
+        playbackPendingFlag = true;
         pending.playlist = playlist;
         pending.mute = mute;
         pendingValid = true;
         ++queueVersion;
-        if (!queueRunning) {
-            queueRunning = true;
-            std::thread(queueWorker).detach();
-        }
+        if (!playlistWorker.joinable()) playlistWorker = std::thread(queueWorker, performOpen);
     }
     queueWake.notify_one();
+}
+
+void stopPlaylistWorker() {
+    {
+        std::lock_guard<std::mutex> lock(queueGate);
+        queueStop = true;
+        ++queueVersion;
+        pendingValid = false;
+        playbackPendingFlag = false;
+    }
+    queueWake.notify_one();
+    if (playlistWorker.joinable()) {
+        // The worker may be finishing a synchronous window call to our pane
+        // strip. Service sent messages while the UI thread waits for it.
+        HANDLE thread = playlistWorker.native_handle();
+        while (MsgWaitForMultipleObjects(1, &thread, FALSE, INFINITE, QS_SENDMESSAGE) == WAIT_OBJECT_0 + 1) {
+            MSG msg{};
+            PeekMessageW(&msg, nullptr, WM_NULL, WM_NULL, PM_NOREMOVE);
+        }
+        playlistWorker.join();
+    }
 }
 
 // The same switch, synchronously, for the measurement runs: they need to know
 // when a switch has finished before sampling.
 void openPlaylist(const Playlist& playlist, bool mute) {
-    playbackPendingFlag = true;
     Request request;
     request.playlist = playlist;
     request.mute = mute;
     int version = 0;
     {
         std::lock_guard<std::mutex> lock(queueGate);
+        pendingValid = false;
+        playbackPendingFlag = true;
         ++queueVersion;
         version = queueVersion;
     }
@@ -1280,6 +1318,11 @@ void maintainSession() {
     const unsigned long long operationStart = operationStarted.load();
     if (!operationStart || operationStart == 1) return;
     if (GetTickCount64() - operationStart < OperationDeadlineMs) return;
+    // Pane replacement and reconnect own this gate while changing both the
+    // socket and its document-script registration. Never close a newer session
+    // on the strength of a timeout sampled from an earlier switch.
+    std::unique_lock<std::recursive_mutex> operation(operationGate, std::try_to_lock);
+    if (!operation.owns_lock() || operationStarted.load() != operationStart) return;
     operationStarted = 0;
     // The page stopped answering. Dropping the socket ends the blocked call and
     // the next switch reconnects; a stuck click is worse than a reconnect.

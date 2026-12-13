@@ -552,6 +552,7 @@ void shutdown() {
     actionWake.notify_all();
     signingIn = false;
     signInStartedAt = 0;
+    runtime::stopPlaylistWorker();
     if (pollThread.joinable()) pollThread.join();
     if (actionThread.joinable()) actionThread.join();
     if (libraryThread.joinable()) libraryThread.join();
