@@ -109,7 +109,7 @@ bool bannerShown(const View& v){
     return bannerShowing && bannerOwner==&v &&
            (!bannerFeedback || GetTickCount64()>=messageUntil);
 }
-std::unique_ptr<Bitmap> backdrop;
+std::shared_ptr<Bitmap> backdrop;
 bool isSettings{},menuOpen{},fullscreen{},startMenuOpen{};
 View* startDock{};
 bool primaryStartOpen(){return startMenuOpen && startDock==&dock;}
@@ -134,7 +134,19 @@ constexpr wchar_t StartupValue[]=L"Edge Island";
 std::vector<DockApp> apps;
 Snapshot state;
 std::shared_ptr<std::vector<unsigned char>> lastArt;
-std::unique_ptr<Bitmap> cover; std::shared_ptr<Bitmap> sourceIcon; std::wstring sourceId;
+std::shared_ptr<Bitmap> cover, sourceIcon;
+std::wstring sourceId;
+struct PlayerArtwork {
+    std::wstring title, artist, videoId;
+    std::shared_ptr<Bitmap> cover, backdrop;
+    std::weak_ptr<Bitmap> previousCover;
+
+    bool matches(const music::Track& track) const {
+        return track.has && title == track.title && artist == track.artist &&
+               (videoId.empty() || track.videoId.empty() || videoId == track.videoId);
+    }
+};
+PlayerArtwork playerArtwork;
 MONITORINFOEXW monitor{sizeof(MONITORINFOEXW)};
 int centerX(const View& v){return (v.screen.rcWork.left+v.screen.rcWork.right)/2;}
 float monitorScale(HMONITOR handle){
@@ -358,18 +370,18 @@ void geometry(){
     island.monitor=dock.monitor;island.screen=monitor;island.device=monitor.szDevice;
     dock.limit=dockLimitFor(dock);
 }
-void drawCover(Canvas& c,float x,float y,float size,float alpha=1.f){
+void drawCover(Canvas& c,float x,float y,float size,float alpha=1.f,Bitmap* image=cover.get()){
     if(alpha<=.004f) return;
     auto tone=[&](Ink color){unsigned a=unsigned(std::clamp(alpha,0.f,1.f)*255.f+.5f);return (color&0x00ffffffu)|(a<<24);};
     c.box(x,y,size,size,std::min(12.f,size*.25f),tone(0xff29292c));
-    if(cover){
+    if(image){
         auto saved=c.g.Save(); GraphicsPath p; roundPath(p,x,y,size,size,std::min(12.f,size*.25f));
         c.g.SetClip(&p);
-        if(alpha>=.996f)c.g.DrawImage(cover.get(),x,y,size,size);
+        if(alpha>=.996f)c.g.DrawImage(image,x,y,size,size);
         else{
             ColorMatrix matrix{}; matrix.m[0][0]=matrix.m[1][1]=matrix.m[2][2]=matrix.m[3][3]=alpha; matrix.m[4][4]=1;
             ImageAttributes attributes; attributes.SetColorMatrix(&matrix);
-            c.g.DrawImage(cover.get(),RectF(x,y,size,size),0,0,float(cover->GetWidth()),float(cover->GetHeight()),UnitPixel,&attributes);
+            c.g.DrawImage(image,RectF(x,y,size,size),0,0,float(image->GetWidth()),float(image->GetHeight()),UnitPixel,&attributes);
         }
         c.g.Restore(saved);
     }else c.glyph(0xe8d6,x,y,size,size,size*.47f,tone(white));
@@ -396,7 +408,7 @@ void loadCover(){
     int side=int(std::min(original.GetWidth(),original.GetHeight()));
     int sx=(int(original.GetWidth())-side)/2, sy=(int(original.GetHeight())-side)/2;
     int res=std::min(side,384);
-    cover=std::make_unique<Bitmap>(res,res,PixelFormat32bppPARGB);
+    cover=std::make_shared<Bitmap>(res,res,PixelFormat32bppPARGB);
     {
         Graphics art(cover.get());art.SetInterpolationMode(InterpolationModeHighQualityBicubic);
         art.DrawImage(&original,Rect(0,0,res,res),sx,sy,side,side,UnitPixel);
@@ -416,10 +428,29 @@ void loadCover(){
         for(int k=-radius;k<=radius;++k){auto p=pass?a[std::clamp(y+k,0,bh-1)*bw+x]:a[y*bw+std::clamp(x+k,0,bw-1)];
             float weight=weights[k+radius];v.r+=p.r*weight;v.g+=p.g*weight;v.b+=p.b*weight;}
         b[y*bw+x]=v;}a.swap(b);}
-    backdrop=std::make_unique<Bitmap>(bw,bh,PixelFormat32bppPARGB);
+    backdrop=std::make_shared<Bitmap>(bw,bh,PixelFormat32bppPARGB);
     for(int y=0;y<bh;++y)for(int x=0;x<bw;++x){auto v=a[y*bw+x];float gain=.70f-.39f*y/(bh-1);
         backdrop->SetPixel(x,y,Color(255,BYTE(v.r*gain),BYTE(v.g*gain),BYTE(v.b*gain)));}
 
+}
+void updatePlayerArtwork(const music::Track& track){
+    // Windows can withdraw or switch its media session on pause. Keep one
+    // matching artwork pair for the built-in player while its track survives.
+    if(!track.has) return;
+    const bool sameTrack=playerArtwork.matches(track);
+    const bool sameMetadata=playerArtwork.title==track.title && playerArtwork.artist==track.artist;
+    if(!sameTrack){
+        auto previous=playerArtwork.cover ? playerArtwork.cover : playerArtwork.previousCover.lock();
+        playerArtwork={track.title,track.artist,track.videoId,{},{},{}};
+        if(sameMetadata) playerArtwork.previousCover=previous;
+    }
+    if(!track.videoId.empty()) playerArtwork.videoId=track.videoId;
+    if(cover && backdrop && cover!=playerArtwork.previousCover.lock() &&
+       state.media.active && state.media.title==track.title &&
+       (track.artist.empty() || state.media.artist.empty() || state.media.artist==track.artist)){
+        playerArtwork.cover=cover;
+        playerArtwork.backdrop=backdrop;
+    }
 }
 int visibleApps(const View& v){return std::min(int(apps.size()),v.limit);}
 float dockWidth(const View& v){return 62.f+docklayout::systemSpan(dockMetrics())+44.f*(visibleApps(v)+(int(apps.size())>v.limit))+v.progress*(wave ? 18.f : 0.f);}
@@ -2035,6 +2066,7 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
             }
             renderIslands();}return 0;
     case music::ui::ChangedMessage:
+        updatePlayerArtwork(music::ui::state().track);
         renderIslands();return 0;
     case content::Changed:
         for(auto& n:instruments::takeNotices())content::notice(std::move(n.title),std::move(n.body),std::move(n.logo),std::move(n.action));
@@ -2291,7 +2323,7 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
             else if(view.device==state.controls.brightnessSource)view.brightness=state.controls.brightness;
         };
         syncBrightness(island);for(auto& i:extraIslands)syncBrightness(*i);syncBrightness(panel);
-        }loadCover();syncElapsed();renderDocks();renderIslands();render(panel);return 0;
+        }loadCover();updatePlayerArtwork(music::ui::state().track);syncElapsed();renderDocks();renderIslands();render(panel);return 0;
     case appmenu::Closed:menuOpen=false;renderDocks();renderIslands();return 0;
     case ForegroundChanged:refreshFront();music::ui::foregroundChanged(reinterpret_cast<HWND>(wp));return 0;
     case TrayMessage:if(lp==WM_RBUTTONUP || lp==WM_LBUTTONUP) showNotificationMenu(dock);return 0;
@@ -2453,5 +2485,5 @@ int WINAPI wWinMain(HINSTANCE h,HINSTANCE,PWSTR arguments,int){
     for(auto& d:extraDocks){if(d->hwnd)DestroyWindow(d->hwnd);d->hwnd=nullptr;}
     extraDocks.clear();
     for(View* v:{&panel,&island,&dock}){DestroyWindow(v->hwnd);v->hwnd=nullptr;}
-    bannerQueue.clear();content::notices.clear();apps.clear();sourceIcon.reset();cover.reset();backdrop.reset();text::shutdown();GdiplusShutdown(gdip);OleUninitialize();if(crashSignal){CloseHandle(crashSignal);crashSignal=nullptr;}CloseHandle(mutex);return 0;
+    bannerQueue.clear();content::notices.clear();apps.clear();sourceIcon.reset();cover.reset();backdrop.reset();playerArtwork={};text::shutdown();GdiplusShutdown(gdip);OleUninitialize();if(crashSignal){CloseHandle(crashSignal);crashSignal=nullptr;}CloseHandle(mutex);return 0;
 }

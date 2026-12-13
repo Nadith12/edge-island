@@ -45,6 +45,8 @@ struct Track {
     double position{};
     double duration{};
     ULONGLONG stamp{};
+    std::wstring playbackIssue;
+    std::wstring videoId;
 };
 
 struct BraveInstall {
@@ -441,13 +443,6 @@ bool settlePlayerVolume();
 // Reinstalls the new-document script after the saved volume changes, so a
 // reload cannot start the next document at YouTube's default volume.
 void rearmDocumentScript();
-// Asks Chromium to release caches under simulated memory pressure. A nudge,
-// not a reload; used after a playlist switch.
-void trimMemory();
-// Quietly reloads the current player document. Refuses while the pane is
-// visible. The URL (and therefore the signed-in session and list queue) stays
-// the same; the caller chooses the safe boundary.
-bool reloadPlayer(std::wstring& error);
 // One queue, one navigation at a time: a second click replaces the pending one
 // instead of starting another page load, so clicking through playlists cannot
 // accumulate renderers, windows or history entries.

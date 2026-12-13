@@ -144,8 +144,7 @@ void startPoll() {
         bool volumeRestored{};
         int volumeTries{};
         bool volumePlayerSeen{};
-        Track lastSeen;
-        ULONGLONG hiddenSince{}, pausedSince{}, lastReload{};
+
         while (!pollQuit) {
             for (int i = 0; i < 15 && !pollQuit; ++i) {
                 // Apply a pane click within 100 ms instead of waiting out the
@@ -187,21 +186,12 @@ void startPoll() {
             // Publish its close before any DevTools work can delay the poll.
             const bool visible = alive && (active || runtime::paneVisiblePublished()) &&
                                  runtime::paneVisible();
-            // A page that is not on screen still needs the pane's own state for
-            // the hidden reload boundary; it just does not repaint the island.
             if (!alive && !active) continue;
-            // Below the reload threshold there is no boundary work to do. Skip
-            // the CDP reads so an idle hidden pane costs a process query, not a
-            // DevTools round trip every 1.5 seconds.
-            const bool volumeSettled = volumeRestored;
-            const bool hiddenBelowReloadThreshold = alive && !active && !signingIn.load() &&
-                volumeSettled && runtime::pane().privateBytes() < 430ull * 1024ull * 1024ull;
-            if (hiddenBelowReloadThreshold) {
-                ++polls;
-                if (polls % 4 == 0) runtime::maintainSession();
-                if (polls % 8 == 0) runtime::maintainPane();
-                continue;
-            }
+            // Sample the media clock even when the island is closed.
+            ++polls;
+            if (polls % 4 == 0) runtime::maintainSession();
+            if (polls % 8 == 0) runtime::maintainPane();
+            if (!active && !signingIn.load() && volumeRestored && polls % 4 != 0) continue;
             const Track track = runtime::paneTrack();
             const auto modeRead = modeRevision.load();
             const auto flagsRevision = beginVolumeRead();
@@ -212,8 +202,6 @@ void startPoll() {
                 volumeRestored = false;
                 volumeTries = 0;
                 volumePlayerSeen = false;
-                hiddenSince = pausedSince = lastReload = 0;
-                lastSeen = Track{};
             }
             // Settle the page's own volume once per pane: apply the saved
             // choice, or adopt an audible default when this profile has never
@@ -275,42 +263,7 @@ void startPoll() {
                 current.signingIn = signingIn.load();
             }
 
-            // Hidden-only reload boundary. A track ending (or a hidden, paused
-            // page) is safe; a reload never happens while the pane is visible or
-            // while a track is still progressing.
-            const ULONGLONG now = GetTickCount64();
-            if (visible) {
-                hiddenSince = pausedSince = 0;
-            } else if (alive) {
-                if (!hiddenSince) hiddenSince = now;
-                if (!track.playing && !pausedSince) pausedSince = now;
-                if (track.playing) pausedSince = 0;
-            }
-            // A title change is not an end: YouTube auto-advances to the next
-            // track while it is already playing. Only a confirmed stopped track
-            // is a safe boundary, so a hidden reload can never land mid-track.
-            const bool ended = trackEndBoundary(track, lastSeen);
-            const bool hiddenIdle = hiddenSince && now - hiddenSince >= 60000 && pausedSince &&
-                                    now - pausedSince >= 60000 && track.has && !track.playing;
-            const bool boundary = alive && !visible && hiddenSince && now - hiddenSince >= 3000 &&
-                                  (ended || hiddenIdle) && now - lastReload >= 120000;
-            bool reloaded = false;
-            if (boundary && runtime::pane().privateBytes() >= 430ull * 1024 * 1024) {
-                runtime::trimMemory();
-                std::wstring error;
-                if (runtime::reloadPlayer(error)) {
-                    lastReload = now;
-                    hiddenSince = pausedSince = 0;
-                    volumeRestored = false;
-                    volumeTries = 0;
-                    volumePlayerSeen = false;
-                    reloaded = true;
-                }
-            }
-            lastSeen = reloaded ? Track{} : track;
-            ++polls;
-            if (polls % 4 == 0) runtime::maintainSession();
-            if (polls % 8 == 0) runtime::maintainPane();
+            // Leave queue advancement to YouTube, including the gap between songs.
             if (active) postChanged();
         }
     });
@@ -551,11 +504,6 @@ SignInSignal signInSignal(bool attempting, bool paneSeen, bool paneAlive, const 
     if (paneSeen && !paneAlive) return SignInSignal::Cancelled;
     if (paneAlive && marker == L"in") return SignInSignal::Complete;
     return SignInSignal::None;
-}
-
-bool trackEndBoundary(const Track& nowTrack, const Track& wasTrack) {
-    return wasTrack.has && wasTrack.playing && wasTrack.duration > 2.0 &&
-           wasTrack.position >= wasTrack.duration - 2.5 && nowTrack.has && !nowTrack.playing;
 }
 
 void State::refreshLibrary(library::Store next) {

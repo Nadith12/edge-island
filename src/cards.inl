@@ -529,11 +529,7 @@ void drawCard(Canvas& c){
         // the page body has no "Network" heading and calls itself Music wherever
         // it needs a name. No network stat is read or painted here.
         const auto& player=music::ui::state();
-        // state.media is the Windows session the dock uses. Only use its artwork
-        // when it is the track this page is actually showing, not another app
-        // that took over the system media session.
-        const bool artMatches=player.track.has && state.media.active &&
-            !state.media.title.empty() && state.media.title==player.track.title;
+        const bool artMatches=playerArtwork.matches(player.track);
 
         // Whole-card blurred artwork. The dock's first slot uses the same
         // backdrop bitmap; the scrim keeps the title and controls readable.
@@ -541,10 +537,11 @@ void drawCard(Canvas& c){
             auto saved=c.g.Save();
             GraphicsPath card; roundPath(card,music::ui::CardX,music::ui::CardY,music::ui::CardW,music::ui::CardH,16);
             c.g.SetClip(&card);
-            if(artMatches && backdrop){
+            if(artMatches && playerArtwork.backdrop){
+                const auto& art=playerArtwork.backdrop;
                 ImageAttributes reflected; reflected.SetWrapMode(WrapModeTileFlipXY);
-                c.g.DrawImage(backdrop.get(),RectF(music::ui::CardX,music::ui::CardY,music::ui::CardW,music::ui::CardH),
-                              0.f,0.f,float(backdrop->GetWidth()),float(backdrop->GetHeight()),UnitPixel,&reflected);
+                c.g.DrawImage(art.get(),RectF(music::ui::CardX,music::ui::CardY,music::ui::CardW,music::ui::CardH),
+                              0.f,0.f,float(art->GetWidth()),float(art->GetHeight()),UnitPixel,&reflected);
                 SolidBrush veil{Color(115,8,8,8)};
                 c.g.FillRectangle(&veil,RectF(music::ui::CardX,music::ui::CardY,music::ui::CardW,music::ui::CardH));
                 LinearGradientBrush side{RectF(music::ui::CardX,music::ui::CardY,music::ui::CardW,music::ui::CardH),
@@ -560,7 +557,7 @@ void drawCard(Canvas& c){
 
         // The actual album art; no music-note placeholder tile.
         if(artMatches){
-            if(cover) drawCover(c,music::ui::ArtX,music::ui::ArtY,music::ui::ArtSize);
+            if(playerArtwork.cover) drawCover(c,music::ui::ArtX,music::ui::ArtY,music::ui::ArtSize,1.f,playerArtwork.cover.get());
             else{
                 auto saved=c.g.Save();
                 GraphicsPath artTile; roundPath(artTile,music::ui::ArtX,music::ui::ArtY,music::ui::ArtSize,music::ui::ArtSize,12);
@@ -598,6 +595,10 @@ void drawCard(Canvas& c){
             const std::wstring control=playerControlLabel(labelAction,player);
             if(!player.notice.empty()){
                 c.text(player.notice,music::ui::TextX,55,music::ui::TextW,32,9.5f,0xffcba8ff);
+            }else if(!player.track.playbackIssue.empty()){
+                c.text(player.track.playbackIssue==L"confirm"?L"Press Play to confirm and continue listening.":
+                       player.track.playbackIssue==L"pane"?L"Press Play to check YouTube Music in Brave.":
+                       L"Playback stalled. Press Play to open Brave.",music::ui::TextX,55,music::ui::TextW,32,9.5f,0xffcba8ff);
             }else{
                 c.text(player.track.artist.empty()?L"Unknown artist":player.track.artist,
                        music::ui::TextX,54,music::ui::TextW,17,10.5f,0xffded9d5);

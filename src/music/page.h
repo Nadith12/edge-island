@@ -98,9 +98,6 @@ void open();
 void tick();
 
 bool scroll(int delta);
-// A title change while YouTube is already playing the next track is not an
-// end. Only a confirmed stopped track at the end of its duration is safe.
-bool trackEndBoundary(const Track& current, const Track& previous);
 void syncNow();
 // True once a page operation has consumed its visible budget. Kept pure so the
 // deadline is testable without starting Brave or waiting eight real seconds.

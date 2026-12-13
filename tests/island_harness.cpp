@@ -1303,6 +1303,40 @@ int main(int argc,char** argv) {
         check(fullHeight() == music::ui::PageHeight, "the Music page grows to the player's measured height");
         check(music::ui::PageHeight == 376.f, "the player page is the measured 376 px, down from 430");
 
+        {
+            const auto savedMedia=state.media;
+            const auto savedCover=cover, savedBackdrop=backdrop;
+            music::Track playing;
+            playing.has=playing.playing=true;
+            playing.title=L"Fixture track";playing.artist=L"Fixture artist";playing.videoId=L"first";
+            state.media.active=true;
+            state.media.title=playing.title;state.media.artist=playing.artist;
+            cover=std::make_shared<Bitmap>(8,8);backdrop=std::make_shared<Bitmap>(8,4);
+            updatePlayerArtwork(playing);
+            const auto expectedCover=cover, expectedBackdrop=backdrop;
+            playing.playing=false;
+            state.media={};cover.reset();backdrop.reset();
+            updatePlayerArtwork({});
+            updatePlayerArtwork(playing);
+            check(playerArtwork.matches(playing) && playerArtwork.cover==expectedCover &&
+                  playerArtwork.backdrop==expectedBackdrop,
+                  "the returning paused player keeps its cover and background without a Windows media session");
+
+            state.media.active=true;
+            state.media.title=playing.title;state.media.artist=playing.artist;
+            cover=expectedCover;backdrop=expectedBackdrop;
+            playing.videoId=L"second";
+            updatePlayerArtwork(playing);
+            updatePlayerArtwork(playing);
+            check(!playerArtwork.cover && !playerArtwork.backdrop,
+                  "another video with the same title cannot inherit the old cover and background");
+            cover=std::make_shared<Bitmap>(8,8);backdrop=std::make_shared<Bitmap>(8,4);
+            updatePlayerArtwork(playing);
+            check(playerArtwork.cover==cover && playerArtwork.backdrop==backdrop,
+                  "the replacement track accepts its new artwork");
+            state.media=savedMedia;cover=savedCover;backdrop=savedBackdrop;playerArtwork={};
+        }
+
         music::ui::testReset();
         page = Page::Music;
         island.pageIndex = int(Page::Music);
@@ -1622,18 +1656,6 @@ int main(int argc,char** argv) {
             check(!overflow, "the five rows and every control stay inside the 376 px page");
             check(below, "the five-row page also stays below the tab strip");
 
-            music::Track previous;
-            previous.has = true; previous.playing = true; previous.duration = 200; previous.position = 199;
-            music::Track current;
-            current.has = true; current.playing = true; current.title = L"Next track";
-            check(!music::ui::trackEndBoundary(current, previous),
-                  "auto-advance to a playing next track is not a reload boundary");
-            current.playing = false;
-            check(music::ui::trackEndBoundary(current, previous),
-                  "a stopped track at the end is a safe reload boundary");
-            current.playing = true; previous.position = 40;
-            check(!music::ui::trackEndBoundary(current, previous),
-                  "a playing track long before its end is not a reload boundary");
             music::ui::testSetState(player);
         }
 

@@ -96,6 +96,32 @@ try {
     assert.deepEqual(await evaluate('[shuffleClicks,repeatClicks,bar.repeatMode]'),[0,2,'ONE']);
     console.log('PASS document restore preserves matching shuffle and confirms both repeat steps');
 
+    const common = source.split('playbackSample[] = LR"JS(')[1].split(')JS"')[0];
+    const sample = '(() => {' + common +
+        source.split('trackScript = std::wstring(L"(() => {") + playbackSample + LR"JS(')[1].split(')JS"')[0];
+    await evaluate("window.ends=0;media.onended=()=>{++window.ends;changeMember();media.play()};media.play()");
+    for (let i = 1; i <= 4; ++i) {
+        await evaluate('media.currentTime=media.duration-0.25');
+        for (let attempt=0; attempt<50; ++attempt) {
+            await wait(100);
+            if (await evaluate('window.ends===' + i + ' && media.currentTime>0 && !media.paused')) break;
+        }
+        assert.equal(await evaluate('window.ends'),i);
+        assert.equal((await evaluate(sample)).split('\x1f')[0],'1');
+    }
+    console.log('PASS four automatic playlist transitions with real Brave media playback');
+    // Freeze only the bridge's clock reading. The restart still goes through
+    // the real media element, and both the position and recovery are observable.
+    await evaluate("Object.defineProperty(media,'currentTime',{configurable:true,value:12});'ready'");
+    await evaluate(sample);
+    await evaluate("window.__eimPlaybackSample.since=performance.now()-13000");
+    assert.equal((await evaluate(sample)).split('\x1f')[5], 'stall');
+    await evaluate("delete media.currentTime");
+    await wait(300);
+    assert.equal((await evaluate(sample)).split('\x1f')[0],'1');
+    assert.equal(await evaluate("!media.paused && media.currentTime>0"),true);
+    console.log('PASS stalled clock triggers transport recovery and the media clock resumes');
+
     const library = readFileSync('src/music/library.cpp','utf8');
     const script = name => library.split(name + ' = LR"JS(')[1].split(')JS";')[0];
     const auth = script('diagScript');

@@ -593,32 +593,62 @@ bool paneScript(const std::wstring& expression, std::wstring& result) {
     return currentSession.evaluate(expression, &result, error, 5000);
 }
 
-const wchar_t* trackScript =
-    L"(function(){var vs=Array.prototype.slice.call(document.querySelectorAll('video'));"
-    L"if(!vs.length)return '';vs.sort(function(a,b){return b.clientWidth-a.clientWidth;});"
-    L"var v=vs[0];var m=navigator.mediaSession&&navigator.mediaSession.metadata;"
-    L"var t=((m&&m.title)||document.title||'').replace(/\\u001f/g,' ');"
-    L"var a=((m&&m.artist)||'').replace(/\\u001f/g,' ');"
-    L"var d=isFinite(v.duration)?v.duration:0;"
-    L"if(d<=0&&v.currentTime<0.5)return '';"
-    L"var p=document.querySelector('#movie_player');"
-    L"var playing=(p&&p.getPlayerState)?(p.getPlayerState()===1):!(v.paused);"
-    L"return [(playing?1:0),t,a,v.currentTime.toFixed(2),d.toFixed(2)]"
-    L".join(String.fromCharCode(31));})()";
+// The transport button and background poll must interpret the same media clock.
+const wchar_t playbackSample[] = LR"JS(
+    const p = document.querySelector('#movie_player');
+    const v = p?.querySelector('video') || document.querySelector('video');
+    const state = p?.getPlayerState?.();
+    const visible = el => el.getClientRects().length && getComputedStyle(el).visibility === 'visible';
+    const dialog = [...document.querySelectorAll('tp-yt-paper-dialog, [role="alertdialog"], [role="dialog"]')].find(visible);
+    const confirm = dialog && /\bcontinue (watching|listening)\?/i.test(dialog.innerText) &&
+        [...dialog.querySelectorAll('button, [role="button"]')].find(el =>
+            visible(el) && !el.disabled && el.getAttribute('aria-disabled') !== 'true' && /^yes$/i.test(el.innerText.trim()));
+    const blocked = !!dialog || !!v?.error;
+    const active = !!v && !v.paused && !v.ended && !v.seeking && !blocked &&
+        (state === undefined || state === 1 || state === 3);
+    const now = performance.now();
+    const videoId = p?.getVideoData?.()?.video_id;
+    const key = videoId || v?.currentSrc;
+    let sample = window.__eimPlaybackSample;
+    if (!sample || sample.video !== v || sample.key !== key || !active ||
+        !sample.active || sample.position !== v.currentTime || now - sample.seen > 30000) {
+        sample = window.__eimPlaybackSample = {video:v, key, position:v?.currentTime,
+            since:now, active, retried:false};
+    }
+    sample.seen = now;
+    const stalled = active && now - sample.since >= 12000;
+    const playing = active && state !== 3 && !stalled;
+)JS";
 
-// The page's own player is the reliable control. Calling play() on the raw
-// <video> element leaves YouTube's player in the "unstarted" state; its own
-// playVideo()/pauseVideo() is what a click on the player reaches.
-const wchar_t* toggleScript =
-    L"(function(){var p=document.querySelector('#movie_player');"
-    L"if(p&&p.playVideo&&p.getPlayerState){var s=p.getPlayerState();"
-    L"if(s===1){p.pauseVideo();return 'pause';}p.playVideo();return 'play';}"
-    L"var b=document.querySelector('#play-pause-button,.play-pause-button,ytmusic-player-bar .play-pause-button');"
-    L"if(b){b.click();return 'click';}"
-    L"var vs=Array.prototype.slice.call(document.querySelectorAll('video'));"
-    L"if(!vs.length)return 'none';vs.sort(function(a,b){return b.clientWidth-a.clientWidth;});"
-    L"var v=vs[0];if(v.paused){var r=v.play();if(r&&r.catch)r.catch(function(){});return 'play';}"
-    L"v.pause();return 'pause';})()";
+const std::wstring trackScript = std::wstring(L"(() => {") + playbackSample + LR"JS(
+    if (!v) return '';
+    const d = Number.isFinite(v.duration) ? v.duration : 0;
+    if (!blocked && d <= 0 && v.currentTime < 0.5) return '';
+    if (stalled && !sample.retried && p?.playVideo) {
+        sample.retried = true;
+        // When YouTube already claims to be playing, another play request
+        // alone can be a no-op. Restart transport at the existing position.
+        if (state === 1 && p.pauseVideo) p.pauseVideo();
+        p.playVideo();
+    }
+    const metadata = navigator.mediaSession?.metadata;
+    const clean = value => (value || '').replace(/\u001f/g, ' ');
+    return [playing ? 1 : 0, clean(metadata?.title || document.title), clean(metadata?.artist),
+        v.currentTime.toFixed(2), d.toFixed(2), confirm ? 'confirm' : blocked ? 'pane' : stalled ? 'stall' : '',
+        videoId || ''].join(String.fromCharCode(31));
+})())JS";
+
+const std::wstring toggleScript = std::wstring(L"(() => {") + playbackSample + LR"JS(
+    if (confirm) { confirm.click(); return 'play'; }
+    if (blocked || (stalled && sample.retried)) return 'pane';
+    if (p?.playVideo && p?.pauseVideo) {
+        if (playing) { p.pauseVideo(); return 'pause'; }
+        p.playVideo(); return 'play';
+    }
+    if (!v) return 'none';
+    if (playing) { v.pause(); return 'pause'; }
+    v.play().catch(() => {}); return 'play';
+})())JS";
 const std::wstring flagsScript = std::wstring(L"(() => {") + ModeHelpers + LR"JS(
     const p = document.querySelector('#movie_player');
     const volume = p?.getVolume?.();
@@ -653,9 +683,19 @@ Track paneTrack() {
     // Never let the UI thread queue behind a library sync.
     std::unique_lock<std::mutex> gate(cdpGate(), std::try_to_lock);
     if (!gate.owns_lock()) return cached;
-    if (!currentSession.isOpen()) return cached = Track{};
     std::wstring text, error;
-    if (!currentSession.evaluate(trackScript, &text, error, 2500)) return cached;
+    if (!currentSession.isOpen()) {
+        static ULONGLONG nextAttempt{};
+        const auto now = GetTickCount64();
+        if (now < nextAttempt) return cached = Track{};
+        nextAttempt = now + 15000;
+        if (!currentSession.open(currentPane.debugPort(), error)) return cached = Track{};
+        gate.unlock();
+        documentArmed = false;
+        armDocumentScript(false);
+        gate.lock();
+    }
+    if (!currentSession.evaluate(trackScript, &text, error, 2500)) return cached = Track{};
     if (text.empty()) {
         cached = Track{};
         return cached;
@@ -673,6 +713,8 @@ Track paneTrack() {
     Track track;
     track.has = true;
     track.playing = fields[0] == L"1";
+    track.playbackIssue = fields.size() > 5 ? fields[5] : L"";
+    track.videoId = fields.size() > 6 ? fields[6] : L"";
     track.title = fields[1];
     track.artist = fields[2];
     track.position = _wtof(fields[3].c_str());
@@ -873,35 +915,6 @@ void rearmDocumentScript() {
     armDocumentScript(true);
 }
 
-void trimMemory() {
-    std::lock_guard<std::recursive_mutex> operation(operationGate);
-    std::lock_guard<std::mutex> lock(cdpGate());
-    if (!currentSession.isOpen()) return;
-    std::wstring error;
-    if (currentSession.call(L"Memory.simulatePressureNotification", L"{\"level\":\"critical\"}",
-                            nullptr, error, 3000))
-        trace(L"memory.pressure");
-}
-
-bool reloadPlayer(std::wstring& error) {
-    std::lock_guard<std::recursive_mutex> operation(operationGate);
-    if (currentPane.alive() && currentPane.visible()) {
-        error = L"The player is visible.";
-        return false;
-    }
-    std::lock_guard<std::mutex> lock(cdpGate());
-    if (!currentSession.isOpen()) {
-        error = L"The pane is not connected.";
-        return false;
-    }
-    // Page.reload is the quiet path: same document URL, same profile, no new
-    // history entry and no beforeunload prompt (the document script removes it).
-    if (!currentSession.call(L"Page.reload", L"{\"ignoreCache\":false}", nullptr, error, 5000))
-        return false;
-    trace(L"memory.reload");
-    return true;
-}
-
 bool transport(Transport command, std::wstring& note) {
     std::wstring script;
     switch (command) {
@@ -926,6 +939,7 @@ bool transport(Transport command, std::wstring& note) {
         note = stale(L"pane not connected");
         return false;
     }
+    if (result == L"pane") showPane();
     note = result == L"none" ? stale(L"no player") : L"pane player";
     return result != L"none";
 }
@@ -1209,9 +1223,6 @@ void performOpen(const Request& request, int version) {
     settlePlayerVolume();
     trace(L"switch.hide");
     warmGuard.finish();
-    // The page has just swapped documents; nudge Chromium to release caches from
-    // the old one while the pane is behind the island.
-    trimMemory();
     trace(L"switch.end");
 }
 

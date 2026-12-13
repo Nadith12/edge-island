@@ -16,7 +16,7 @@ Edge Island is a Windows shell replacement that turns the taskbar into a rounded
 
 ## Install
 
-1. Download **`EdgeIsland-1.5.3-win64.zip`** from the release.
+1. Download **`EdgeIsland-1.5.4-win64.zip`** from the release.
 2. Extract **`EdgeIslandSetup.exe`** anywhere and run it.
 3. Edge Island opens on the taskbar. That is the whole install.
 
@@ -101,7 +101,7 @@ The page is 400 px wide and **376 px tall**, down from 430 px. It fits a 140 px 
 
 A cold row click starts the pane itself, restores the saved `music.ini` volume before pressing the list's own Play header, waits for a track that belongs to the requested `list=`, and hides the pane without a browser step or second click. Chromium does not start a never-shown app window's media pipeline, so the switch first shows that one pane as a 1/255-alpha layered tool window for about a second, then restores normal opacity and hides it; the person sees no browser flash, and the page says **Starting player…** while a slow start is in progress. A failure reports the concrete page error instead of leaving a dead row. The silent probe measured the first `currentTime > 0.5 s` after the row call in final runs at **4.7–4.8 s cold**, **2.9–4.4 s warm** and **4.3–4.8 s after closing the browser** (the latest was 4.8 / 2.9 / 4.8; network timing varies), with the saved volume read back as **37**, one Brave app process, one hidden Brave tool window (the control strip is hidden too) and no change to the Windows endpoint. The layout probe on the 1920×1080 primary measured the island at 752–1168: the panel was **1176,0–1920,1072** beside it; moving the island to x=40 moved the panel to **464,0–1744,1072**; a right-edge island with no room chose **left at 132,0–1412,1072**; and a full-width island chose **below at 320,408–1600,1072**; a manual bottom-edge resize then reached **320,408–1600,1080**, the full work-area bottom. The 31 secondary-display checks run when a second display is attached; the harness also covers a second monitor's coordinates and 150% DPI synthetically.
 
-The volume slider sets YouTube's own player volume (never the Windows endpoint or the per-app mixer), reads the value back from the page after each change, and stores it as `Volume` in `music.ini`; a launch restores that saved value before playback. If YouTube refuses a scripted player-volume change, the page drives YouTube Music's own volume slider instead. After a playlist switch the player sends Chromium a memory-pressure hint; a hidden pane also reloads its document at a track end or after a minute paused, never mid-track and never while the Brave pane is visible. The reload keeps the same URL, signed-in profile and list queue, and the measured probe went from **586 MB** to **347 MB** across a reload with a simulated long-session heap. The cold-play probe reported **415–582 MB** private bytes for the pane group after its first track advanced (latest final run 473 MB); plan for **600–750 MB** while a video/player session is running, because video quality, browser work and long sessions add memory. The layout probe's Quit path ended at **0 browser processes** before a fresh cold start.
+The volume slider sets YouTube's own player volume (never the Windows endpoint or the per-app mixer), reads the value back from the page after each change, and stores it as `Volume` in `music.ini`; a launch restores that saved value before playback. If YouTube refuses a scripted player-volume change, the page drives YouTube Music's own volume slider instead. The player leaves the YouTube Music document and queue in place between songs. If playback is requested and the media clock is frozen for 12 seconds, it attempts one transport restart. The Play button can confirm a recognized English continue-listening prompt or show Brave for other dialogs and errors. The cold-play probe reported **415–582 MB** private bytes for the pane group after its first track advanced (latest final run 473 MB); plan for **600–750 MB** while a video/player session is running, because video quality, browser work and long sessions add memory. The layout probe's Quit path ended at **0 browser processes** before a fresh cold start.
 
 The standalone `EdgeIslandMusic.exe` is retired. Setup stops and removes it (and its Start-menu shortcut) on upgrade; `%LOCALAPPDATA%\EdgeIsland\music` (the Brave profile, cached libraries and `music.ini`) is kept.
 
@@ -162,11 +162,11 @@ The allow list stores exact AUMIDs under `[Notifications]` in `settings.ini`; it
 
 | File | Contents |
 | --- | --- |
-| `EdgeIsland-1.5.3-win64.zip` | **`EdgeIslandSetup.exe`** only. This is the complete per-user installer. |
-| `EdgeIsland-1.5.3-source.zip` | Source, tests, package assets, build scripts, LICENSE and this README. |
+| `EdgeIsland-1.5.4-win64.zip` | **`EdgeIslandSetup.exe`** only. This is the complete per-user installer. |
+| `EdgeIsland-1.5.4-source.zip` | Source, tests, package assets, build scripts, LICENSE and this README. |
 | `SHA256SUMS.txt` | SHA-256 of both release archives. |
 
-The app reports its version in **Island settings** (next to the title) and in the tray icon tooltip: **Edge Island 1.5.3**. Setup and the app executable report **1.5.3** in their Windows file properties.
+The app reports its version in **Island settings** (next to the title) and in the tray icon tooltip: **Edge Island 1.5.4**. Setup and the app executable report **1.5.4** in their Windows file properties.
 
 ## Build from source
 
