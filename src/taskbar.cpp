@@ -14,6 +14,8 @@
 using Microsoft::WRL::ComPtr;
 namespace {
 HANDLE guard{},stop{};
+DWORD guardThread{};
+constexpr UINT RefreshBars=WM_APP+71;
 std::wstring stopName(DWORD pid){return L"Local\\EdgeIsland.Taskbar."+std::to_wstring(pid);}
 std::wstring crashName(DWORD pid){return L"Local\\EdgeIsland.Crashed."+std::to_wstring(pid);}
 std::wstring readyName(DWORD pid){return L"Local\\EdgeIsland.Ready."+std::to_wstring(pid);}
@@ -472,7 +474,7 @@ bool replaceTaskbars(int recoveryAttempt){
     if(!CreateProcessW(path,command.data(),nullptr,nullptr,FALSE,CREATE_NO_WINDOW,nullptr,nullptr,&si,&pi)){
         CloseHandle(ready);CloseHandle(stop);stop=nullptr;return false;
     }
-    CloseHandle(pi.hThread);guard=pi.hProcess;
+    CloseHandle(pi.hThread);guard=pi.hProcess;guardThread=pi.dwThreadId;
     HANDLE startup[]={guard,ready};
     DWORD result=WaitForMultipleObjects(2,startup,FALSE,3000);
     CloseHandle(ready);
@@ -482,7 +484,11 @@ bool replaceTaskbars(int recoveryAttempt){
 bool taskbarGuardRunning(){
     return guard && WaitForSingleObject(guard,0)==WAIT_TIMEOUT;
 }
+void refreshTaskbarGuard(){
+    if(guardThread && taskbarGuardRunning())PostThreadMessageW(guardThread,RefreshBars,0,0);
+}
 void restoreTaskbars(){
+    guardThread=0;
     if(!guard && !stop)return;
     if(stop) SetEvent(stop);
     if(guard){WaitForSingleObject(guard,3000);CloseHandle(guard);guard=nullptr;}
@@ -513,11 +519,17 @@ int guardTaskbars(DWORD parent,int recoveryAttempt){
     CloseHandle(ready);
     // Explorer can present its taskbar shortly after sign-in or after a restart. Sweep
     // periodically so a missed show notification cannot leave the stock bar exposed.
+    auto fastUntil=GetTickCount64()+5000;
     while(!takeoverFailed){
-        auto wait=MsgWaitForMultipleObjects(2,signals,FALSE,1000,QS_ALLINPUT);
+        auto wait=MsgWaitForMultipleObjects(2,signals,FALSE,GetTickCount64()<fastUntil?100:1000,QS_ALLINPUT);
         if(wait==WAIT_TIMEOUT){EnumWindows(hideBar,0);continue;}
         if(wait!=WAIT_OBJECT_0+2)break;
-        MSG msg;while(PeekMessageW(&msg,nullptr,0,0,PM_REMOVE)){TranslateMessage(&msg);DispatchMessageW(&msg);}
+        MSG msg;while(PeekMessageW(&msg,nullptr,0,0,PM_REMOVE)){
+            if(!msg.hwnd && msg.message==RefreshBars){
+                fastUntil=GetTickCount64()+5000;
+                EnumWindows(hideBar,0);
+            }else{TranslateMessage(&msg);DispatchMessageW(&msg);}
+        }
     }
     if(hook) UnhookWinEvent(hook);
     EnumWindows(showBar,parent);

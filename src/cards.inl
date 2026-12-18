@@ -2,7 +2,7 @@
 enum class Page { Music,Network,Notices,Shelf,Clips,Widgets,Controls,Capture,Calls,Settings,Count };
 Page page=Page::Music;
 constexpr int TabFirst=3000;
-enum CardAction { Palette=4000, MusicVolume, NoticeClear, NoticeAccess, NoticeBack, NoticeForward,
+enum CardAction { Palette=4000, MusicVolume, MusicMute, NoticeClear, NoticeAccess, NoticeBack, NoticeForward,
     ShelfAdd,ShelfBack,ShelfForward,ShelfCopy,ShelfRemove,ShelfDrag,
     FilterAll,FilterImage,FilterFiles,FilterText,ClipClear,ClipBack,ClipForward,ClipLayout,
     ClipPick0,ClipPick1,ClipPick2,TimerToggle,TimerLess,TimerMore,WeatherEdit,
@@ -128,8 +128,7 @@ void selectPage(Page next){
         activeIsland->brightness=-1;
         setBrightnessTarget(activeIsland->device);
         sendCommand(Command::Controls);
-    } else if(page==Page::Music)sendCommand(Command::Controls);
-    if(page==Page::Music)sendCommand(Command::Refresh);
+    } else if(page==Page::Music)sendCommand(Command::Refresh);
     if(page==Page::Network)music::ui::open();
     if(page==Page::Calls){instruments::enumerateAudio();devices=instruments::calls();}
     if(page==Page::Widgets){stats=instruments::sample(true);lastStats=GetTickCount64();}
@@ -181,16 +180,16 @@ void dashed(Canvas& c,float x,float y,float w,float h,float radius){
 }
 Ink musicInk(){constexpr Ink colors[]={white,0xffcba8ff,0xffa1dbba,0xff9ac8ff};return colors[palette%4];}
 
-// Music sliders share one captured gesture. Both preview locally and commit once
-// on release; volume labels read current → target, never an unapplied value.
-enum class MusicDrag {None,Progress,Volume};
+// Seek commits on release. Volume follows the pointer while the same audio
+// session is selected. Escape restores the level and mute state at press time.
+enum class MusicDrag {None,Progress,Volume,Mute};
 MusicDrag musicDrag{MusicDrag::None};
-constexpr float MusicSeekX=24.f,MusicSeekW=312.f,MusicSeekTrackY=122.f,MusicSeekHitY=110.f,MusicSeekHitW=316.f,MusicSeekHitH=26.f;
-constexpr float MusicVolumeX=366.f,MusicVolumeTop=108.f,MusicVolumeBottom=152.f,MusicVolumeCenter=130.f;
-constexpr float MusicVolumeHalf=(MusicVolumeBottom-MusicVolumeTop)*.5f,MusicVolumeHitX=342.f,MusicVolumeHitY=92.f,MusicVolumeHitW=50.f,MusicVolumeHitH=66.f;
+constexpr float MusicSeekX=24.f,MusicSeekW=352.f,MusicSeekTrackY=117.f,MusicSeekHitY=107.f,MusicSeekHitH=22.f;
+constexpr float MusicVolumeX=137.f,MusicVolumeW=120.f,MusicVolumeY=144.f;
 constexpr UINT_PTR MusicDragPoll=36;
 double musicSeekStartFraction{},musicSeekPreviewFraction{};
-int musicVolumeBase{-1},musicVolumePreview{-1};
+SourceVolume musicVolumeStart;
+std::wstring musicVolumeSource;
 // The Music page's YouTube-volume drag. It never goes through the Windows
 // volume command; the page's own player is the target.
 int playerVolumePreview{-1};
@@ -240,7 +239,11 @@ double musicCurrentFraction(const Media& m){
     return pos/duration;
 }
 bool musicSeekEnabled(){return state.media.active && state.media.canSeek && state.media.duration>0.05;}
-bool musicVolumeEnabled(){return state.media.active && state.controls.volume>=0 && !state.controls.muted;}
+bool musicVolumeEnabled(){return state.media.active && state.media.volume.available();}
+bool sameMusicVolume(){
+    return musicVolumeEnabled() && state.media.source==musicVolumeSource &&
+           state.media.volume.instance==musicVolumeStart.instance;
+}
 float musicSeekFractionAt(float x){return std::clamp((x-cardLeft()-MusicSeekX)/MusicSeekW,0.f,1.f);}
 bool musicSeekOnHandle(float x,const Media& m){
     float handle=MusicSeekX+float(musicCurrentFraction(m))*MusicSeekW;
@@ -249,18 +252,19 @@ bool musicSeekOnHandle(float x,const Media& m){
 double musicSeekPressFraction(float x,const Media& m){
     return musicSeekOnHandle(x,m)?musicCurrentFraction(m):musicSeekFractionAt(x);
 }
-bool musicVolumeOnHandle(float y){return std::abs(y-MusicVolumeCenter)<=9.f;}
-int musicVolumeAt(float y,int base);
-int musicVolumePressValue(float y,int base){return musicVolumeOnHandle(y)?base:musicVolumeAt(y,base);}
-int musicVolumeAt(float y,int base){
-    float offset=std::clamp((MusicVolumeCenter-y)/MusicVolumeHalf,-1.f,1.f);
-    if(offset>=0)return std::clamp(base+int(std::lround(offset*float(100-base))),0,100);
-    return std::clamp(base+int(std::lround(offset*float(base))),0,100);
+int musicVolumeAt(float x){
+    return std::clamp(int(std::lround((x-cardLeft()-MusicVolumeX)/MusicVolumeW*100.f)),0,100);
 }
-float musicVolumeHandleY(int value,int base){
-    if(value>=base&&100-base>0)return MusicVolumeCenter-float(value-base)/float(100-base)*MusicVolumeHalf;
-    if(value<base&&base>0)return MusicVolumeCenter+float(base-value)/float(base)*MusicVolumeHalf;
-    return MusicVolumeCenter;
+void changeMusicVolume(int value,bool silence=false){
+    if(!musicVolumeEnabled())return;
+    auto& volume=state.media.volume;
+    value=std::clamp(value,0,100);
+    const bool muteOnly=volume.level==value;
+    if(muteOnly && volume.muted==silence)return;
+    volume.level=value;
+    volume.muted=silence;
+    setSourceVolume(state.media.source,volume,muteOnly);
+    renderIslands();
 }
 bool musicSeekShouldCommit(double start,double preview){return std::abs(preview-start)>0.002;}
 using MusicSend = void(*)(Command,double);
@@ -280,18 +284,19 @@ void settleMusicDragHover(){
         SetTimer(v.hwnd,Collapse,200,nullptr);
     }
 }
-bool beginMusicDrag(int action,float x,float y){
+bool beginMusicDrag(int action,float x){
     if(page!=Page::Music)return false;
     if(action==Seek){
         if(!musicSeekEnabled())return false;
         musicDrag=MusicDrag::Progress;
         musicSeekStartFraction=musicCurrentFraction(state.media);
         musicSeekPreviewFraction=musicSeekOnHandle(x,state.media)?musicSeekStartFraction:musicSeekPressFraction(x,state.media);
-    }else if(action==MusicVolume){
+    }else if(action==MusicVolume || action==MusicMute){
         if(!musicVolumeEnabled())return false;
-        musicDrag=MusicDrag::Volume;
-        musicVolumeBase=state.controls.volume;musicVolumePreview=musicVolumeBase;
-        musicVolumePreview=musicVolumePressValue(y,musicVolumeBase);
+        musicVolumeStart=state.media.volume;
+        musicVolumeSource=state.media.source;
+        musicDrag=action==MusicMute?MusicDrag::Mute:MusicDrag::Volume;
+        if(musicDrag==MusicDrag::Volume)changeMusicVolume(musicVolumeAt(x));
     }else return false;
     SetTimer(activeIsland->hwnd,MusicDragPoll,40,nullptr);
     render(*activeIsland);
@@ -299,17 +304,17 @@ bool beginMusicDrag(int action,float x,float y){
 }
 void finishMusicDrag(bool cancel){
     auto drag=musicDrag;if(drag==MusicDrag::None)return;
-    if(cancel){
-        // Nothing was applied during the drag; the old volume remains untouched.
-    }else if(drag==MusicDrag::Progress){
-        if(musicSeekEnabled() && musicSeekShouldCommit(musicSeekStartFraction,musicSeekPreviewFraction))
+    if(drag==MusicDrag::Progress){
+        if(!cancel && musicSeekEnabled() && musicSeekShouldCommit(musicSeekStartFraction,musicSeekPreviewFraction))
             sendMusic(Command::Seek,musicSeekPreviewFraction);
-    }else if(drag==MusicDrag::Volume){
-        if(musicVolumeEnabled() && musicVolumePreview!=musicVolumeBase)sendMusic(Command::Volume,musicVolumePreview);
+    }else if(sameMusicVolume()){
+        if(cancel && drag==MusicDrag::Volume)changeMusicVolume(musicVolumeStart.level,musicVolumeStart.muted);
+        if(!cancel && drag==MusicDrag::Mute)changeMusicVolume(state.media.volume.level,!state.media.volume.muted);
     }
     musicDrag=MusicDrag::None;
     musicSeekStartFraction=musicSeekPreviewFraction=0;
-    musicVolumeBase=musicVolumePreview=-1;
+    musicVolumeStart={};
+    musicVolumeSource.clear();
     activeIsland->pressed=0;pressedNoticeSerial=0;
     KillTimer(activeIsland->hwnd,MusicDragPoll);
     if(GetCapture()==activeIsland->hwnd)ReleaseCapture();
@@ -317,21 +322,21 @@ void finishMusicDrag(bool cancel){
     render(*activeIsland);
 }
 void cancelMusicDrag(){finishMusicDrag(true);}
-void updateMusicDrag(float x,float y){
+void updateMusicDrag(float x){
     if(musicDrag==MusicDrag::Progress){
         if(!musicSeekEnabled()){cancelMusicDrag();return;}
         musicSeekPreviewFraction=musicSeekFractionAt(x);
     }else if(musicDrag==MusicDrag::Volume){
-        if(!musicVolumeEnabled()){cancelMusicDrag();return;}
-        int next=musicVolumeAt(y,musicVolumeBase);
-        if(next!=musicVolumePreview)musicVolumePreview=next;
+        if(!sameMusicVolume()){cancelMusicDrag();return;}
+        changeMusicVolume(musicVolumeAt(x));
+        return;
     }else return;
     render(*activeIsland);
 }
 void pollMusicDrag(){
     if(musicDrag==MusicDrag::None){KillTimer(activeIsland->hwnd,MusicDragPoll);return;}
     if(page!=Page::Music || (GetAsyncKeyState(VK_ESCAPE)&0x8000))cancelMusicDrag();
-    else if(musicDrag==MusicDrag::Progress?!musicSeekEnabled():!musicVolumeEnabled())cancelMusicDrag();
+    else if(musicDrag==MusicDrag::Progress?!musicSeekEnabled():!sameMusicVolume())cancelMusicDrag();
 }
 std::wstring playerControlLabel(int action,const music::ui::State& p){
     switch(action){
@@ -396,28 +401,26 @@ void drawCard(Canvas& c){
             std::clamp(m.position+(m.playing?double(GetTickCount64()-m.updated)/1000*m.rate:0),0.,dur);
         float end=MusicSeekX+(dur?float(pos/dur)*MusicSeekW:0);
         c.box(MusicSeekX,MusicSeekTrackY,MusicSeekW,3,1.5f,backdrop?0x65ffffff:line);
-        if(seekOn){c.box(MusicSeekX,MusicSeekTrackY,end-MusicSeekX,3,1.5f,musicInk());c.box(end-3,119,6,13,3,musicInk());hit(Seek,MusicSeekX,MusicSeekHitY,MusicSeekHitW,MusicSeekHitH);}
+        if(seekOn){c.box(MusicSeekX,MusicSeekTrackY,end-MusicSeekX,3,1.5f,musicInk());c.box(end-3,MusicSeekTrackY-5,6,13,3,musicInk());hit(Seek,MusicSeekX,MusicSeekHitY,MusicSeekW,MusicSeekHitH);}
         else c.box(MusicSeekX,MusicSeekTrackY,MusicSeekW,3,1.5f,0x35ffffff);
-        c.text(elapsed(pos),MusicSeekX,139,65,19,11,seekOn?muted:0xff6e6e73);
-        c.text(L"−"+elapsed(dur-pos),280,139,56,19,11,seekOn?muted:0xff6e6e73,false,true);
-        int volume=musicDrag==MusicDrag::Volume?musicVolumePreview:state.controls.volume;
-        int volumeBase=musicDrag==MusicDrag::Volume?musicVolumeBase:volume;
-        bool volumeOn=musicVolumeEnabled();
-        c.box(MusicVolumeX,MusicVolumeTop,4,MusicVolumeBottom-MusicVolumeTop,2,volumeOn?line:0x35ffffff);
-        if(volumeBase>=100)c.box(MusicVolumeX,MusicVolumeTop,4,MusicVolumeCenter-MusicVolumeTop,2,0x35ffffff);
-        if(volumeBase<=0)c.box(MusicVolumeX,MusicVolumeCenter,4,MusicVolumeBottom-MusicVolumeCenter,2,0x35ffffff);
-        c.box(MusicVolumeX-2,MusicVolumeCenter-1,8,2,1.0f,volumeOn?0x65ffffff:0x35ffffff);
-        if(volumeOn && volume>=0){
-            float handleY=musicVolumeHandleY(volume,volumeBase);
-            float top=std::min(handleY,MusicVolumeCenter),bottom=std::max(handleY,MusicVolumeCenter);
-            if(bottom-top>.5f)c.box(MusicVolumeX,top,4,bottom-top,2,musicInk());
-            c.box(MusicVolumeX-6,handleY-2,12,4,2,white);
-            hit(MusicVolume,MusicVolumeHitX,MusicVolumeHitY,MusicVolumeHitW,MusicVolumeHitH);
+        c.text(elapsed(pos),MusicSeekX,134,65,20,11,seekOn?muted:0xff96969a);
+        c.text(L"−"+elapsed(dur-pos),319,134,66,20,11,seekOn?muted:0xff96969a,false,true);
+        const auto& volume=m.volume;
+        const bool enabled=musicVolumeEnabled();
+        const bool adjusting=enabled && (v.hot==MusicVolume || musicDrag==MusicDrag::Volume);
+        const float thickness=adjusting?5.f:3.f;
+        const float fill=enabled?MusicVolumeW*volume.level/100.f:0.f;
+        const Ink ink=enabled && !volume.muted?musicInk():0xff96969a;
+        const wchar_t speaker=volume.muted?0xe74f:volume.level<=0?0xe992:volume.level<34?0xe993:volume.level<67?0xe994:0xe995;
+        c.glyph(speaker,105,131,26,26,14,enabled && v.hot==MusicMute?white:ink);
+        c.box(MusicVolumeX,MusicVolumeY-thickness/2,MusicVolumeW,thickness,thickness/2,enabled?0x55ffffff:0x28ffffff);
+        c.box(MusicVolumeX,MusicVolumeY-thickness/2,fill,thickness,thickness/2,ink);
+        if(adjusting)c.box(MusicVolumeX+fill-4,MusicVolumeY-4,8,8,4,white);
+        c.text(enabled?percent(volume.level):L"—",264,134,36,20,10.5f,adjusting?white:muted,false,true);
+        if(enabled){
+            hit(MusicMute,103,130,28,28);
+            hit(MusicVolume,131,130,132,28);
         }
-        std::wstring volumeLabel=volumeOn?L"VOL "+percent(volume):state.controls.muted?L"MUTED":L"VOL —";
-        if(volumeOn && musicDrag==MusicDrag::Volume && volume!=volumeBase)
-            volumeLabel=percent(volumeBase)+L" → "+percent(volume);
-        c.text(volumeLabel,336,94,48,12,8.0f,volumeOn?muted:0xff6e6e73,false,true);
         c.box(362,3,24,21,9,tile);icon(Palette,0xe790,362,3,24,21,13);
         break;}
     case Page::Notices:{
@@ -579,7 +582,7 @@ void drawCard(Canvas& c){
         // Closing the browser is an icon, not a footer phrase: the power button
         // sits left of Sync exactly while a pane process exists. The strip's own
         // dash still only hides the pane.
-        if(player.paneAlive)playerIcon(PlayerQuitBrowser,0xe7e8,music::ui::PowerX);
+        if(player.paneAlive || music::runtime::playbackPending())playerIcon(PlayerQuitBrowser,0xe7e8,music::ui::PowerX);
 
         // The progress bar is an interactive time line: press and drag preview a
         // position, and the card's time follows the drag before one seek is sent.
@@ -832,11 +835,14 @@ void drawCard(Canvas& c){
                 const float x=(music::ui::PageWidth-w-(scrollable?18.f:0.f))*.5f;
                 const float top=listTop+(shortRoller?tops3[offset+1]:tops5[offset+2]);
                 const auto& playlist=player.library.lists()[index];
+                const bool active=player.track.has && player.track.playing &&
+                    !playlist.id.empty() && playlist.id==player.track.playlistId;
                 if(v.hot==PlayerRowFirst+index)c.box(x,top,w,h,13,hover);
                 else if(distance==0)c.box(x,top,w,h,14,tile);
-                const Ink ink=distance==0?white:(distance==1?0xffc8c4be:0xff918e96);
+                const Ink ink=active?0xffcdb7e6:distance==0?white:(distance==1?0xffc8c4be:0xff918e96);
                 const float size=distance==0?12.5f:(distance==1?11.f:10.f);
                 const float titleW=w-126.f;
+                if(active)c.text(playlist.title,x+18,top+(h-19)*.5f+.65f,titleW,19,size,0x459768bf,distance==0);
                 c.text(playlist.title,x+18,top+(h-19)*.5f,titleW,19,size,ink,distance==0);
                 std::wstring tag=playlist.both?L"Both":playlist.origin==L"video"?L"YouTube":L"YouTube Music";
                 c.text(tag,x+w-102,top+(h-16)*.5f,88,16,distance==0?9.f:8.f,

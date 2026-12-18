@@ -654,13 +654,13 @@ bool Session::navigate(const std::wstring& url, std::wstring& error, int timeout
     return false;
 }
 
-bool Session::newTarget(const std::wstring& url, std::wstring& targetId, std::wstring& error) {
+bool Session::newTarget(const std::wstring& url, std::wstring& targetId, std::wstring& error, bool hidden) {
     if (!impl_ || !impl_->alive) {
         error = L"DevTools is not connected";
         return false;
     }
     // Target domain works on a page connection in flat mode.
-    std::string params = "{\"url\":" + jsonString(url) + ",\"background\":true}";
+    std::string params = "{\"url\":" + jsonString(url) + (hidden ? ",\"background\":true,\"hidden\":true}" : ",\"background\":true}");
     Node result;
     if (!impl_->callRaw("Target.createTarget", params, L"", &result, error, 8000)) return false;
     const Node* id = result.find("targetId");
@@ -735,6 +735,28 @@ std::vector<std::wstring> Session::pageTargets() {
         out.push_back(url && url->kind == Node::Kind::String ? fromUtf8(url->text) : std::wstring());
     }
     return out;
+}
+
+// Only the dedicated player browser is connected here. Leave its playback,
+// sign-in and library targets alone.
+void Session::dismissInspector() {
+    if (!impl_ || !impl_->alive) return;
+    Node result;
+    std::wstring error;
+    if (!impl_->callRaw("Target.getTargets", "{}", L"", &result, error, 1000)) return;
+    const Node* list = result.find("targetInfos");
+    if (!list || list->kind != Node::Kind::Array) return;
+    for (const auto& target : list->items) {
+        const auto* url = target.find("url");
+        const auto* id = target.find("targetId");
+        if (url && url->text.starts_with("devtools://devtools/") && id && !id->text.empty())
+            closeTarget(fromUtf8(id->text));
+    }
+}
+
+bool Session::bringToFront() {
+    std::wstring error;
+    return call(L"Page.bringToFront", L"{}", nullptr, error, 1000);
 }
 
 bool Session::closeTarget(const std::wstring& targetId) {

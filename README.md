@@ -16,7 +16,7 @@ Edge Island is a Windows shell replacement that turns the taskbar into a rounded
 
 ## Install
 
-1. Download **`EdgeIsland-1.5.5-win64.zip`** from the release.
+1. Download **`EdgeIsland-1.5.6-win64.zip`** from the release.
 2. Extract **`EdgeIslandSetup.exe`** anywhere and run it.
 3. Edge Island opens on the taskbar. That is the whole install.
 
@@ -84,6 +84,7 @@ Open **Island settings** from the island's gear button, the bell or clock right-
 | Windows toast cleanup (best effort) | **Island settings → Don't show Windows toasts** (off by default) | Edge Island reads the toast, attempts to hide the active banner with `ToastNotifier.Hide`, and keeps the original in Windows Notification Center. The notification also appears in Edge Island's Notices card; use **Allowed apps → Choose** to let a chosen app keep its own banner. This is a post-hoc dismissal, not a pre-display filter, and cross-app hiding is not guaranteed. |
 | App menu on right-click | Right-click any app icon in the dock | A rounded Edge Island menu with the app's Windows-recorded recent destinations, its live windows, and graceful **Close window** / **Close all windows**. See [Right-clicking an app icon](#right-clicking-an-app-icon). |
 | Windows notification centre | Left-click the dock's bell or clock | Opens Windows' own notification centre: **Win+A** on Windows 10 (Action Center) or **Win+N** on Windows 11 (Notification Center), falling back to `ms-actioncenter:`. **Shift-click** the bell for Edge Island's own Notices. **Right-click** the bell or clock for the one small menu that holds Island settings, Quick controls, Music, notices and Exit. |
+| Now Playing volume | First tab of the top island | Click, drag or scroll the line between the timestamps to adjust the source app. Click the speaker to mute it. Tabs sharing a Windows audio session share a level. |
 | Music player | Island **Music** page (the existing `0xe774` tab), the island cover **Music** tile, or the bell/clock **Music** row | Opens the one player page: YouTube transport, shuffle/repeat, YouTube volume, now playing, Sync, both libraries and first-run / per-origin sign-in. The Brave pane stays hidden for playback and survives hide and island restart. |
 | Island/taskbar right-click | Right-click the island, its bars or an empty part of the dock | Nothing. The island context menu is gone. The four commands it held are in the bell/clock menu; Exit is also on the tray icon. |
 
@@ -162,11 +163,11 @@ The allow list stores exact AUMIDs under `[Notifications]` in `settings.ini`; it
 
 | File | Contents |
 | --- | --- |
-| `EdgeIsland-1.5.5-win64.zip` | **`EdgeIslandSetup.exe`** only. This is the complete per-user installer. |
-| `EdgeIsland-1.5.5-source.zip` | Source, tests, package assets, build scripts, LICENSE and this README. |
+| `EdgeIsland-1.5.6-win64.zip` | **`EdgeIslandSetup.exe`** only. This is the complete per-user installer. |
+| `EdgeIsland-1.5.6-source.zip` | Source, tests, package assets, build scripts, LICENSE and this README. |
 | `SHA256SUMS.txt` | SHA-256 of both release archives. |
 
-The app reports its version in **Island settings** (next to the title) and in the tray icon tooltip: **Edge Island 1.5.5**. Setup and the app executable report **1.5.5** in their Windows file properties.
+The app reports its version in **Island settings** (next to the title) and in the tray icon tooltip: **Edge Island 1.5.6**. Setup and the app executable report **1.5.6** in their Windows file properties.
 
 ## Build from source
 

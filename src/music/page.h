@@ -113,6 +113,9 @@ void seek(double fraction);
 void toggleShuffle();
 void cycleLoop();
 void togglePane();
+void requestVideo(HWND owner);
+void restoreVideo();
+void hidePaneForIsland(HWND owner);
 // Failure-card action: show an existing pane instead of toggling it closed. A
 // person who clicks Open browser must never get the opposite result.
 void openPane();

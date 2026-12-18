@@ -99,7 +99,13 @@ const wchar_t* extractScript = LR"JS((async () => {
         if (bottom && !continuation && stable >= 4 && (rows.size || empty)) {
             return 'ok|' + [...rows].map(([id,t]) => t + String.fromCharCode(31) + id).join(String.fromCharCode(30));
         }
+        const oldTop = scroller.scrollTop;
         scroller.scrollTop += Math.max(1, scroller.clientHeight * 0.85);
+        // Hidden targets can update scrollTop without delivering a scroll frame.
+        if (scroller.scrollTop !== oldTop) {
+            const target = scroller === document.scrollingElement ? document : scroller;
+            target.dispatchEvent(new Event('scroll', {bubbles: target === document}));
+        }
         await new Promise(resolve => setTimeout(resolve, 250));
     }
     return '';
@@ -157,49 +163,61 @@ struct Page {
     const wchar_t* host;
 };
 
-// One background page for the whole sync: creating a page in an app-mode
-// browser creates a window, so both libraries are read by navigating the same
-// one and it is closed once at the end.
+// One session-owned hidden target reads both libraries without opening a Brave window.
 struct Scrape {
     std::wstring targetId;
     std::wstring sessionId;
-    bool open{};
 };
 
-// Moves the scrape window past the right edge of every monitor and keeps it in
-// the normal state. A minimized window makes its page hidden, and a hidden page
-// is exactly the case that produced an empty read.
-void park(cdp::Session& session, const std::wstring& targetId) {
-    std::string windowResult;
-    std::wstring scratch;
-    std::wstring params = L"{\"targetId\":\"" + targetId + L"\"}";
-    if (!session.call(L"Browser.getWindowForTarget", params, &windowResult, scratch, 4000)) return;
-    auto at = windowResult.find("\"windowId\":");
-    if (at == std::string::npos) return;
-    long long id = atoll(windowResult.c_str() + at + 11);
-    const int parked = GetSystemMetrics(SM_CXVIRTUALSCREEN) + GetSystemMetrics(SM_XVIRTUALSCREEN) + 64;
-    std::wstring bounds = L"{\"windowId\":" + std::to_wstring(id) + L",\"bounds\":{\"left\":" +
-                          std::to_wstring(parked) + L",\"top\":0,\"width\":1024,\"height\":768,\"windowState\":\"normal\"}}";
-    session.call(L"Browser.setWindowBounds", bounds, nullptr, scratch, 4000);
-}
+// A windowless Brave page may never get a compositor frame. Give the library's
+// layout callbacks a timer fallback, cancelling whichever delivery loses.
+const wchar_t* libraryFrames = LR"JS((() => {
+    if (window !== top || !['https://www.youtube.com/feed/playlists',
+        'https://music.youtube.com/library/playlists'].includes(location.origin + location.pathname)) return;
+    const request = window.requestAnimationFrame.bind(window);
+    const cancel = window.cancelAnimationFrame.bind(window);
+    const pending = new Map();
+    window.requestAnimationFrame = callback => {
+        const id = request(time => {
+            clearTimeout(pending.get(id));
+            pending.delete(id);
+            callback(time);
+        });
+        pending.set(id, setTimeout(() => {
+            cancel(id);
+            pending.delete(id);
+            callback(performance.now());
+        }, 50));
+        return id;
+    };
+    window.cancelAnimationFrame = id => {
+        clearTimeout(pending.get(id));
+        pending.delete(id);
+        cancel(id);
+    };
+})())JS";
 
 bool openScrape(cdp::Session& session, Scrape& scrape, std::wstring& error) {
-    if (!session.newTarget(L"about:blank", scrape.targetId, error)) return false;
+    if (!session.newTarget(L"about:blank", scrape.targetId, error, true)) return false;
     if (!session.attach(scrape.targetId, scrape.sessionId, error)) {
         session.closeTarget(scrape.targetId);
         return false;
     }
-    // The scrape page is hidden, and a hidden page is a page YouTube's main
-    // site may never render: its playlists page came back as an empty document
-    // (no title, no links) while YouTube Music's rendered in the same window.
-    // A focused, non-minimized page that is only parked off every monitor keeps
-    // both sites rendering, and nobody sees it.
+    // A target without a window has no desktop viewport to lay out the grid.
+    if (!session.callIn(scrape.sessionId, L"Emulation.setDeviceMetricsOverride",
+                        LR"({"width":1024,"height":768,"deviceScaleFactor":1,"mobile":false})", error, 4000)) {
+        session.closeTarget(scrape.targetId);
+        return false;
+    }
     std::wstring scratch;
     session.callIn(scrape.sessionId, L"Emulation.setFocusEmulationEnabled", L"{\"enabled\":true}", scratch,
                    4000);
-    park(session, scrape.targetId);
-    session.callIn(scrape.sessionId, L"Page.enable", L"{}", scratch, 4000);
-    scrape.open = true;
+    const auto script = L"{\"source\":" + widen(cdp::jsonString(libraryFrames)) + L"}";
+    if (!session.callIn(scrape.sessionId, L"Page.enable", L"{}", error, 4000) ||
+        !session.callIn(scrape.sessionId, L"Page.addScriptToEvaluateOnNewDocument", script, error, 4000)) {
+        session.closeTarget(scrape.targetId);
+        return false;
+    }
     return true;
 }
 
@@ -414,7 +432,7 @@ bool syncFromPane(cdp::Session& session, std::wstring& detail) {
         if (read.origin == L"video") video = &read;
         if (read.origin == L"music") musicRead = &read;
     }
-    const bool videoNeedsSignIn = video && (video->marker == L"out" || !video->ok);
+    const bool videoNeedsSignIn = video && video->marker == L"out";
 
     std::lock_guard<std::mutex> lock(gate);
     state.busy = false;
@@ -435,11 +453,13 @@ bool syncFromPane(cdp::Session& session, std::wstring& detail) {
     else state.auth = AuthState::Unknown;
     if (ok && state.auth == AuthState::SignedOut) {
         state.status = L"YouTube Music is signed out.";
-    } else if (ok && state.auth == AuthState::SignedIn) {
+    } else if (musicRead && musicRead->ok && state.auth == AuthState::SignedIn) {
         state.setLists(std::move(merged));
         state.everSynced = true;
         state.syncedAt = stamp;
-        if (state.lists().empty()) {
+        if (!ok) {
+            state.status = L"YouTube Music loaded. The YouTube library could not be read.";
+        } else if (state.lists().empty()) {
             state.status = L"No playlists on this account yet.";
         } else if (videoNeedsSignIn) {
             wchar_t line[160]{};

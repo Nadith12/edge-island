@@ -39,6 +39,8 @@ std::mutex stateGate;
 unsigned long long volumeRevision{};
 int pendingVolume{-1};
 std::atomic<unsigned long long> modeRevision{};
+std::atomic<bool> closingBrowser{};
+std::atomic<unsigned long long> seekRevision{};
 std::thread pollThread;
 std::atomic<bool> pollQuit{};
 std::atomic<ULONGLONG> pollActiveUntil{};
@@ -149,7 +151,7 @@ void startPoll() {
             for (int i = 0; i < 15 && !pollQuit; ++i) {
                 // Apply a pane click within 100 ms instead of waiting out the
                 // whole 1.5 s tick. The request itself is still serviced here.
-                if (runtime::visibilityPending()) break;
+                if (runtime::visibilityPending() && runtime::paneAlivePublished()) break;
                 Sleep(100);
             }
             if (pollQuit) break;
@@ -388,6 +390,7 @@ void libraryWorker() {
 }
 
 void doTransport(Transport command) {
+    if (closingBrowser) return;
     enqueueAction([command]() {
         std::wstring note;
         if (!runtime::transport(command, note)) {
@@ -416,6 +419,7 @@ void finishMode(State& page, bool shuffle, int confirmed) {
 }
 
 void queueMode(bool shuffle) {
+    if (closingBrowser) return;
     {
         std::lock_guard<std::mutex> lock(stateGate);
         State* page = &current;
@@ -525,7 +529,7 @@ void initialize(HWND island) {
     runtime::install() = detectBrave();
     // The strip must belong to the island's UI thread: its own timer and mouse
     // messages cannot run on the pane's worker threads.
-    runtime::pane().prepareStrip();
+    runtime::pane().prepareStrip(island);
     library::load();
     runtime::refreshFilters();
     {
@@ -710,6 +714,7 @@ void playIndex(int index) {
     }
 #endif
     Playlist chosen;
+    if (closingBrowser) { setNotice(L"Brave is closing. Select a playlist when it closes."); return; }
     {
         std::lock_guard<std::mutex> lock(stateGate);
         // A row click is the click: centre it and start it. A second click is
@@ -736,6 +741,7 @@ void transport(Transport command) {
 }
 
 void seek(double fraction) {
+    if (closingBrowser) return;
     fraction = std::clamp(fraction, 0.0, 1.0);
 #ifdef EDGE_ISLAND_TEST_HOOKS
     if (testMode) {
@@ -755,7 +761,9 @@ void seek(double fraction) {
             current.track.position = fraction * current.track.duration;
     }
     postChanged();
-    enqueueAction([fraction]() {
+    const auto revision = ++seekRevision;
+    enqueueAction([fraction, revision]() {
+        if (closingBrowser || revision != seekRevision) return;
         std::wstring note;
         if (!runtime::seek(fraction, note)) {
             setNotice(note.empty() ? L"The player could not seek." : note);
@@ -775,6 +783,27 @@ void cycleLoop() {
     queueMode(false);
 }
 
+void hidePaneForIsland(HWND owner) {
+    if (isPaneIsland(owner) && !runtime::pane().floating()) runtime::hidePane();
+}
+
+void requestVideo(HWND owner) {
+    if (closingBrowser || signingIn) return;
+    enqueueAction([owner] {
+        if (!isPaneIsland(owner) || runtime::pane().floating()) return;
+        const int chrome = runtime::prepareVideo();
+        if (chrome < 0) {
+            setNotice(L"Play a video in Brave first.");
+            return;
+        }
+        if (!PostMessageW(owner, PaneModeMessage, chrome + 1, 0)) runtime::restoreVideo();
+    });
+}
+
+void restoreVideo() {
+    enqueueAction([] { runtime::restoreVideo(); });
+}
+
 void togglePane() {
 #ifdef EDGE_ISLAND_TEST_HOOKS
     if (testMode) {
@@ -782,6 +811,12 @@ void togglePane() {
         return;
     }
 #endif
+    if (closingBrowser) return;
+    if (!runtime::paneAlivePublished() && runtime::playbackPending()) {
+        runtime::showPane();
+        setNotice(L"Opening Brave…");
+        return;
+    }
     if (!runtime::paneAlivePublished()) {
         startPane(true);
         return;
@@ -805,6 +840,12 @@ void openPane() {
         return;
     }
 #endif
+    if (closingBrowser) return;
+    if (!runtime::paneAlivePublished() && runtime::playbackPending()) {
+        runtime::showPane();
+        setNotice(L"Opening Brave…");
+        return;
+    }
     if (!runtime::paneAlivePublished()) {
         startPane(true);
         return;
@@ -822,6 +863,7 @@ bool paneKeepsIslandOpen() {
 #ifdef EDGE_ISLAND_TEST_HOOKS
     if (testMode) return testState.paneVisible || testState.starting || testState.signingIn;
 #endif
+    if (runtime::pane().floating()) return false;
     return starting.load() || (signingIn.load() && !signInPaneSeen.load()) ||
            runtime::paneVisiblePublished();
 }
@@ -862,7 +904,22 @@ void quitBrowser() {
         return;
     }
 #endif
-    if (!runtime::paneAlivePublished()) return;
+    if ((!runtime::paneAlivePublished() && !runtime::playbackPending()) || closingBrowser.exchange(true)) return;
+    runtime::cancelPlaylistSwitches();
+    {
+        std::lock_guard<std::mutex> lock(actionGate);
+        actionQueue.clear();
+    }
+    {
+        std::lock_guard<std::mutex> lock(stateGate);
+        ++volumeRevision;
+        ++modeRevision;
+        pendingVolume = -1;
+        current.shufflePending = current.repeatPending = false;
+        current.notice = L"Closing Brave…";
+        noticeUntil = GetTickCount64() + 30000;
+    }
+    postChanged();
     signingIn = false;
     signInPaneSeen = false;
     signInStartedAt = 0;
@@ -877,6 +934,7 @@ void quitBrowser() {
             current.notice = L"Browser closed; the next playlist starts it again.";
             noticeUntil = GetTickCount64() + 8000;
         }
+        closingBrowser = false;
     });
 }
 
@@ -908,6 +966,7 @@ void openBrave() {
 }
 
 void setVolume(int percent) {
+    if (closingBrowser) return;
     percent = std::clamp(percent, 0, 100);
     const auto request = requestVolume(percent);
 #ifdef EDGE_ISLAND_TEST_HOOKS
@@ -918,6 +977,7 @@ void setVolume(int percent) {
     }
 #endif
     enqueueAction([percent, request]() {
+        if (closingBrowser || request != beginVolumeRead()) return;
         const int previous = runtime::settings().volume;
         // The person's choice wins over the one-time adoption: claim it before
         // the page call, so a poll tick cannot adopt a default on top of it.

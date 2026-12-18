@@ -1,4 +1,5 @@
 #pragma once
+bool checkControlsDuringPlaylistLoad();
 
 // Called only by music-fixture.mjs, against its fresh about:blank target.
 // A random marker and an isolated settings directory are required before
@@ -23,6 +24,36 @@ int runMusicBridgeFixture(int port, const char* marker) {
         if (!ok) ++failures;
     };
     auto flags = runtime::playerFlags();
+    std::wstring inspector;
+    auto inspectorOpen = [&] {
+        for (const auto& url : browser.pageTargets())
+            if (url.starts_with(L"devtools://devtools/")) return true;
+        return false;
+    };
+    bool created = browser.newTarget(L"devtools://devtools/bundled/devtools_app.html", inspector, error);
+    for (int i=0; created && i<20 && !inspectorOpen(); ++i) Sleep(50);
+    verify(created && inspectorOpen(), "inspector frontend present in isolated player");
+    browser.dismissInspector();
+    for (int i=0; i<20 && inspectorOpen(); ++i) Sleep(50);
+    verify(!inspectorOpen() && read(L"window.fixtureMarker")==std::wstring(markerText.begin(),markerText.end()),
+           "dismiss inspector without closing playback");
+    std::wstring hidden, attached;
+    bool hiddenReady = browser.newTarget(L"about:blank", hidden, error, true) &&
+        browser.attach(hidden, attached, error) &&
+        browser.evaluateIn(attached, L"document.body.innerHTML='<p>library</p>'; document.body.innerText", &result, error) &&
+        result == L"library";
+    verify(hiddenReady && read(L"document.visibilityState") == L"visible",
+           "library target renders independently while playback stays visible");
+    if (!hidden.empty()) verify(browser.closeTarget(hidden), "close hidden library target");
+    std::wstring other;
+    if (browser.newTarget(L"about:blank", other, error)) {
+        verify(browser.call(L"Target.activateTarget", L"{\"targetId\":\"" + other + L"\"}", nullptr, error, 2000),
+               "switch fixture to another tab");
+        verify(browser.bringToFront() && read(L"document.visibilityState") == L"visible",
+               "opening the pane selects the tab controlled by the island");
+        browser.closeTarget(other);
+    } else verify(false, "create a second fixture tab");
+    verify(checkControlsDuringPlaylistLoad(), "controls and cancellation during a stalled playlist load");
     verify(flags.sampled && flags.shuffleKnown && !flags.shuffle && flags.loop == 0, "initial off/off");
     verify(read(L"String(!media.paused && media.currentTime>0)") == L"true", "playlist member is playing");
     verify(runtime::changeMode(true, error) == 1 && runtime::playerFlags().shuffle, "shuffle on");

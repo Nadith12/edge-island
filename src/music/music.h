@@ -1,5 +1,6 @@
 #pragma once
 #include <windows.h>
+#include <atomic>
 #include <mutex>
 #include <memory>
 #include <string>
@@ -47,6 +48,7 @@ struct Track {
     ULONGLONG stamp{};
     std::wstring playbackIssue;
     std::wstring videoId;
+    std::wstring playlistId;
 };
 
 struct BraveInstall {
@@ -133,6 +135,8 @@ struct PaneOptions {
 };
 
 enum class PaneSide { Right, Below };
+constexpr UINT PaneModeMessage = WM_APP + 157;
+enum class StripAction { None, Minimize, Video, Drag, Resize };
 const wchar_t* paneSideName(PaneSide side);
 
 struct PanePlacement {
@@ -185,11 +189,14 @@ public:
     bool showForSignIn();
     bool hide();
     // The Edge Island strip covering Chromium's own chrome band. It is a
-    // separate tool window (no taskbar/Alt+Tab) with one dash control; its
+    // separate tool window (no taskbar/Alt+Tab) with video and minimize controls. Its
     // WndProc owns the drag and collapse gestures.
     // Called once from the island's UI thread before any pane starts, so the
     // strip's timer and mouse messages are pumped by the app's message loop.
-    void prepareStrip();
+    void prepareStrip(HWND primary = nullptr);
+    bool floating() const { return floating_.load(); }
+    void floatVideo(int chrome);
+    void dockVideo();
     // Raise the strip when the pane becomes foreground; the island owns it so
     // it also survives a pane close/crash and can be reused by the next start.
     void raiseStrip();
@@ -246,25 +253,37 @@ private:
     bool warmupLayered_{};
     bool mediaPrimed_{};
     HWND strip_{};
+    HWND fallbackIsland_{};
     int stripHeight_{};
     int desiredHeight_{};
     PaneSide side_{PaneSide::Right};
     RECT stripApplied_{};
-    bool collapsePressed_{};
+    std::atomic<bool> floating_{};
+    RECT floatingRect_{};
+    POINT dragOffset_{};
+    POINT lastPointer_{};
+    ULONGLONG controlsUntil_{};
+    int chrome_{};
+    StripAction pressed_{};
     bool geometryTimer_{};
-    bool stripHover_{};
+    StripAction stripHover_{};
+    HWND videoSurface_{};
+    HANDLE videoThumb_{};
+    void layoutVideo();
     void ensureStrip();
     void hideStrip();
     bool layoutPanel();
     void geometryTick();
     friend LRESULT CALLBACK paneStripProc(HWND, UINT, WPARAM, LPARAM);
     friend void paintPaneStrip(HWND, HDC);
+    friend struct PaneFixture;
 };
 
 // The island's own window (class EdgeIsland.Native), largest visible one, or
 // nullptr when the island is not running. Read-only: nothing here edits it.
 HWND islandWindow();
 void setPaneIsland(HWND island);
+bool isPaneIsland(HWND island);
 
 std::mutex& cdpGate();
 
@@ -303,7 +322,7 @@ public:
 
     // A second, background page in the same profile for reading a library page
     // without disturbing whatever is playing in the pane.
-    bool newTarget(const std::wstring& url, std::wstring& targetId, std::wstring& error);
+    bool newTarget(const std::wstring& url, std::wstring& targetId, std::wstring& error, bool hidden = false);
     bool attach(const std::wstring& targetId, std::wstring& sessionId, std::wstring& error);
     bool evaluateIn(const std::wstring& sessionId, const std::wstring& expression, std::wstring* text,
                     std::wstring& error, int timeoutMs = 15000);
@@ -311,6 +330,8 @@ public:
     bool callIn(const std::wstring& sessionId, const std::wstring& method, const std::wstring& params,
                 std::wstring& error, int timeoutMs = 8000);
     bool closeTarget(const std::wstring& targetId);
+    bool bringToFront();
+    void dismissInspector();
     // Names of the open page targets, so a leak shows up as a growing list.
     std::vector<std::wstring> pageTargets();
 
@@ -384,6 +405,8 @@ bool paneVisible();
 // cold launch. Everything the page paints comes from these.
 bool paneAlivePublished();
 bool paneVisiblePublished();
+int prepareVideo();
+void restoreVideo();
 // A show/hide from the page is a request, not a window call. The page poller
 // applies it on its own thread (servicePaneVisibility), so a browser that has
 // stopped responding can never block the island's message loop.
@@ -448,6 +471,7 @@ void rearmDocumentScript();
 // accumulate renderers, windows or history entries.
 void playPlaylistAsync(const Playlist& playlist, bool mute);
 void stopPlaylistWorker();
+void cancelPlaylistSwitches();
 void openPlaylist(const Playlist& playlist, bool mute);
 // Opens an arbitrary page in the pane (used by the YouTube sign-in row). It
 // returns false and fills *error when the pane itself could not be started.

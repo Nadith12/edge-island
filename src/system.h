@@ -5,12 +5,14 @@
 #include <memory>
 #include <map>
 #include "monitor.h"
+#include "source-volume.h"
 
 constexpr UINT SystemChanged = WM_APP + 1;
 enum class Command { Previous, PlayPause, Next, Seek, Refresh, Controls, Volume, Mute, Brightness, Wifi, Bluetooth, Power };
 struct Media {
     bool active{}, playing{}, canToggle{}, canPrev{}, canNext{}, canSeek{};
     std::wstring title, artist, source;
+    SourceVolume volume;
     double position{}, duration{}, rate{1};
     ULONGLONG updated{};
     std::shared_ptr<std::vector<unsigned char>> art;
@@ -31,6 +33,7 @@ bool systemPower(PowerAction action);
 void startSystem(HWND receiver);
 void stopSystem();
 void sendCommand(Command command, double value = 0);
+void setSourceVolume(const std::wstring& source, const SourceVolume& volume, bool muteOnly);
 // Select the display whose brightness Controls/Brightness operate on. The
 // string is a GDI display source (MONITORINFOEXW::szDevice), never a monitor
 // index, so it stays valid when displays are rearranged.

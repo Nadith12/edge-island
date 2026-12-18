@@ -313,6 +313,8 @@ HWND islandWindow() {
     return search.music ? search.music : search.best;
 }
 
+bool isPaneIsland(HWND island) { return island && paneIsland.load() == island; }
+
 void setPaneIsland(HWND island) { paneIsland = island; }
 
 const wchar_t* paneSideName(PaneSide side) {
@@ -347,13 +349,23 @@ namespace {
 constexpr wchar_t PaneStripClass[] = L"EdgeIsland.PaneStrip";
 constexpr UINT_PTR PaneStripTimer = 1;
 
-void shapePaneStrip(HWND strip, int width, int height) {
+int videoBar(HWND window) { return MulDiv(26, GetDpiForWindow(window), 96); }
+
+void shapePaneStrip(HWND strip, int width, int height, int videoHeight = 0) {
     if (!strip || width <= 0 || height <= 0) return;
     const int diameter = std::min(width, std::max(2, height / 2));
     HRGN region = CreateRoundRectRgn(0, 0, width, height + diameter, diameter, diameter);
     HRGN bounds = CreateRectRgn(0, 0, width, height);
-    if (region && bounds && CombineRgn(region, region, bounds, RGN_AND) != ERROR &&
-        SetWindowRgn(strip, region, TRUE)) region = nullptr;
+    if (region && bounds && CombineRgn(region, region, bounds, RGN_AND) != ERROR) {
+        // Leave the entire picture interactive except for the resize corner.
+        if (videoHeight) {
+            const int bottom = height + videoHeight;
+            const int grip = MulDiv(20,height,26);
+            SetRectRgn(bounds,width-grip,bottom-grip,width,bottom);
+            CombineRgn(region,region,bounds,RGN_OR);
+        }
+        if (SetWindowRgn(strip, region, TRUE)) region = nullptr;
+    }
     if (region) DeleteObject(region);
     if (bounds) DeleteObject(bounds);
 }
@@ -361,7 +373,25 @@ void shapePaneStrip(HWND strip, int width, int height) {
 bool overPaneCollapse(HWND window, POINT point) {
     RECT client{};
     GetClientRect(window, &client);
+    auto* pane = reinterpret_cast<Pane*>(GetWindowLongPtrW(window,GWLP_USERDATA));
+    if (pane && pane->floating()) client.bottom = videoBar(window);
     return PtInRect(&client, point) && point.x >= client.right - MulDiv(46, client.bottom, 36);
+}
+
+StripAction stripAction(HWND window, POINT point, bool floating) {
+    RECT client{};
+    GetClientRect(window, &client);
+    if (!PtInRect(&client, point)) return StripAction::None;
+    if (floating) {
+        const int bar = videoBar(window);
+        const int grip = MulDiv(20,bar,26);
+        if (point.x >= client.right-grip && point.y >= client.bottom-grip) return StripAction::Resize;
+        if (point.y >= bar) return StripAction::None;
+        client.bottom = bar;
+    }
+    if (overPaneCollapse(window, point)) return StripAction::Minimize;
+    if (point.x >= client.right - MulDiv(86, client.bottom, 36)) return StripAction::Video;
+    return floating ? StripAction::Drag : StripAction::None;
 }
 
 void lockPaneFrame(HWND window) {
@@ -381,20 +411,22 @@ void paintPaneStrip(HWND strip, HDC dc) {
     RECT client{};
     GetClientRect(strip, &client);
     const int width = client.right - client.left;
-    const int height = client.bottom - client.top;
-    HBRUSH background = CreateSolidBrush(RGB(21, 21, 21));
+    auto* pane = reinterpret_cast<Pane*>(GetWindowLongPtrW(strip, GWLP_USERDATA));
+    const int height = pane && pane->floating() ? videoBar(strip) : client.bottom;
+    HBRUSH background = CreateSolidBrush(pane && pane->floating() ? RGB(32,32,32) : RGB(21,21,21));
     FillRect(dc, &client, background);
     DeleteObject(background);
-    auto* pane = reinterpret_cast<Pane*>(GetWindowLongPtrW(strip, GWLP_USERDATA));
     const auto scaled = [height](int value){return MulDiv(value, height, 36);};
     const int dashX = width - scaled(30);
     const int dashY = height / 2;
-    const bool hovered = pane && pane->stripHover_;
-    if (hovered) {
+    const int videoX = width - scaled(66);
+    const auto hover = pane ? pane->stripHover_ : StripAction::None;
+    if (hover == StripAction::Minimize || hover == StripAction::Video) {
+        const int center = hover == StripAction::Video ? videoX : dashX + scaled(6);
         HBRUSH hot = CreateSolidBrush(RGB(42, 42, 46));
         HGDIOBJ old = SelectObject(dc, hot);
         HGDIOBJ oldPen = SelectObject(dc, GetStockObject(NULL_PEN));
-        RoundRect(dc, dashX - scaled(10), dashY - scaled(10), dashX + scaled(20),
+        RoundRect(dc, center - scaled(15), dashY - scaled(10), center + scaled(15),
                   dashY + scaled(10), scaled(8), scaled(8));
         SelectObject(dc, oldPen);
         SelectObject(dc, old);
@@ -404,6 +436,22 @@ void paintPaneStrip(HWND strip, HDC dc) {
     HGDIOBJ oldPen = SelectObject(dc, dash);
     MoveToEx(dc, dashX, dashY, nullptr);
     LineTo(dc, dashX + scaled(12), dashY);
+    HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
+    Rectangle(dc, videoX-scaled(9), dashY-scaled(6), videoX+scaled(9), dashY+scaled(6));
+    SelectObject(dc, oldBrush);
+    const bool floating = pane && pane->floating();
+    if (floating) {
+        for (int length : {12,20}) {
+            MoveToEx(dc,width-scaled(length),client.bottom-scaled(6),nullptr);
+            LineTo(dc,width-scaled(6),client.bottom-scaled(length));
+        }
+    }
+    const int left = videoX + scaled(floating ? -6 : -1);
+    const int top = dashY + scaled(floating ? -3 : -1);
+    RECT inset{left, top, left+scaled(7), top+scaled(5)};
+    HBRUSH fill = CreateSolidBrush(RGB(240,237,231));
+    FillRect(dc, &inset, fill);
+    DeleteObject(fill);
     SelectObject(dc, oldPen);
     DeleteObject(dash);
 }
@@ -426,13 +474,34 @@ LRESULT CALLBACK paneStripProc(HWND window, UINT message, WPARAM wParam, LPARAM 
         POINT point{};
         GetCursorPos(&point);
         ScreenToClient(window, &point);
-        SetCursor(LoadCursorW(nullptr, overPaneCollapse(window, point) ? IDC_HAND : IDC_ARROW));
+        const auto action = stripAction(window, point, pane && pane->floating());
+        SetCursor(LoadCursorW(nullptr, action == StripAction::Resize ? IDC_SIZENWSE :
+                              action == StripAction::Drag ? IDC_SIZEALL :
+                              action == StripAction::None ? IDC_ARROW : IDC_HAND));
         return TRUE;
     }
     case WM_MOUSEMOVE: {
         if (!pane) return 0;
         POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
-        const bool hover = overPaneCollapse(window, point);
+        if (pane->pressed_ == StripAction::Resize && GetCapture() == window && pane->floating()) {
+            auto& rect = pane->floatingRect_;
+            // Project both pointer axes onto the 16:9 diagonal.
+            const int w = point.x + pane->dragOffset_.x;
+            const int h = point.y + pane->dragOffset_.y - videoBar(window);
+            rect.right = rect.left + (256*w + 144*h + 168)/337;
+            pane->layoutVideo();
+            return 0;
+        }
+        if (pane->pressed_ == StripAction::Drag && GetCapture() == window && pane->floating()) {
+            POINT cursor = point;
+            ClientToScreen(window, &cursor);
+            auto& rect = pane->floatingRect_;
+            OffsetRect(&rect, cursor.x - pane->dragOffset_.x - rect.left,
+                       cursor.y - pane->dragOffset_.y - rect.top);
+            pane->layoutVideo();
+            return 0;
+        }
+        const auto hover = stripAction(window, point, pane->floating());
         if (hover != pane->stripHover_) {
             pane->stripHover_ = hover;
             InvalidateRect(window, nullptr, FALSE);
@@ -442,30 +511,49 @@ LRESULT CALLBACK paneStripProc(HWND window, UINT message, WPARAM wParam, LPARAM 
         return 0;
     }
     case WM_MOUSELEAVE:
-        if (pane && pane->stripHover_) {
-            pane->stripHover_ = false;
+        if (pane && pane->stripHover_ != StripAction::None) {
+            pane->stripHover_ = StripAction::None;
             InvalidateRect(window, nullptr, FALSE);
         }
         return 0;
     case WM_LBUTTONDOWN: {
         if (!pane) return 0;
         POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
-        pane->collapsePressed_ = overPaneCollapse(window, point);
-        if (pane->collapsePressed_) SetCapture(window);
+        pane->pressed_ = stripAction(window, point, pane->floating());
+        if (pane->pressed_ == StripAction::Drag) pane->dragOffset_ = point;
+        if (pane->pressed_ == StripAction::Resize) {
+            RECT client{};
+            GetClientRect(window,&client);
+            pane->dragOffset_ = {client.right-point.x,client.bottom-point.y};
+        }
+        if (pane->pressed_ != StripAction::None) SetCapture(window);
         return 0;
     }
     case WM_LBUTTONUP: {
         if (!pane) return 0;
         POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
-        const bool collapse = pane->collapsePressed_ && overPaneCollapse(window, point);
-        pane->collapsePressed_ = false;
+        const auto pressed = pane->pressed_;
+        const auto released = stripAction(window, point, pane->floating());
+        pane->pressed_ = StripAction::None;
         if (GetCapture() == window) ReleaseCapture();
-        if (collapse) pane->hide();
+        if (pressed != released) return 0;
+        if (pressed == StripAction::Minimize) {
+            if (pane->floating()) runtime::hidePane();
+            else pane->hide();
+        }
+        if (pressed == StripAction::Video) {
+            HWND owner = paneIsland.load();
+            if (!IsWindow(owner)) {
+                owner = pane->fallbackIsland_;
+                setPaneIsland(owner);
+            }
+            if (IsWindow(owner)) PostMessageW(owner, PaneModeMessage, 0, 0);
+        }
         return 0;
     }
     case WM_CAPTURECHANGED:
         if (pane) {
-            pane->collapsePressed_ = false;
+            pane->pressed_ = StripAction::None;
         }
         return 0;
     case WM_TIMER:
@@ -700,7 +788,7 @@ bool Pane::start(const PaneOptions& options) {
     // The strip is created once on the island's UI thread and reused. Keep the
     // pointer here: DestroyWindow may only be called from its owning thread.
     stripHeight_ = 0;
-    collapsePressed_ = false;
+    pressed_ = StripAction::None;
 
     std::error_code ec;
     std::filesystem::create_directories(profile_, ec);
@@ -720,7 +808,9 @@ bool Pane::start(const PaneOptions& options) {
                            // 1080p, so it is the default; GpuAccel=1 puts it back.
                            L" --disable-gpu --renderer-process-limit=2 --no-service-autorun" +
                            L" --metrics-recording-only" +
-                           L" --disable-features=MediaRouter,Translate,OptimizationHints," +
+                           // The floating player renders an offscreen, non-minimized source.
+                           L" --disable-backgrounding-occluded-windows --disable-renderer-backgrounding" +
+                           L" --disable-features=CalculateNativeWinOcclusion,MediaRouter,Translate,OptimizationHints," +
                            L"AutofillServerCommunication,InterestFeedContentSuggestions";
     if (options.gpuAccel) {
         const std::wstring disabled = L" --disable-gpu";
@@ -908,7 +998,7 @@ HWND Pane::window() {
 
 bool Pane::visible() {
     HWND window = ensureWindow() ? hwnd_ : nullptr;
-    return window && IsWindowVisible(window);
+    return window && !warmupLayered_ && IsWindowVisible(window);
 }
 
 bool Pane::responding() {
@@ -945,7 +1035,7 @@ void Pane::adopt() {
     lockPaneFrame(window);
     // The WS_EX_TOPMOST bit is a mirror, not a switch: topmost is set with
     // SetWindowPos, so the pane keeps the island's z-order band only that way.
-    const bool topmost = island && (GetWindowLongPtrW(island, GWL_EXSTYLE) & WS_EX_TOPMOST);
+    const bool topmost = floating() || (island && (GetWindowLongPtrW(island, GWL_EXSTYLE) & WS_EX_TOPMOST));
     if (topmost)
         SetWindowPos(window, HWND_TOPMOST, 0, 0, 0, 0,
                      SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
@@ -999,6 +1089,7 @@ void Pane::ensureStrip() {
 }
 
 void Pane::hideStrip() {
+    dockVideo();
     // The strip is island-owned and created on the island UI thread. It is
     // deliberately never destroyed here: hiding it keeps the next pane from
     // creating a worker-owned window with no message pump.
@@ -1007,12 +1098,118 @@ void Pane::hideStrip() {
         KillTimer(strip_, PaneStripTimer);
     }
     stripHeight_ = 0;
-    stripHover_ = false;
-    collapsePressed_ = false;
+    stripHover_ = StripAction::None;
+    pressed_ = StripAction::None;
     geometryTimer_ = false;
 }
 
+void Pane::floatVideo(int chrome) {
+    if (floating() || !strip_ || !visible()) return;
+    RECT body = bodyRect();
+    // Brave enforces its own minimum size and can replace its window region.
+    // Keep a stable render target and composite just its picture into our popup.
+    if (!IsWindow(videoSurface_))
+        videoSurface_ = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"STATIC", L"",
+            WS_POPUP | SS_BLACKRECT, 0,0,1,1,nullptr,nullptr,GetModuleHandleW(nullptr),nullptr);
+    if (!videoSurface_ || FAILED(DwmRegisterThumbnail(videoSurface_,hwnd_,&videoThumb_))) return;
+    const int dpi = GetDpiForWindow(strip_);
+    const int width = std::min(int(body.right-body.left), MulDiv(520, dpi, 96));
+    controlsUntil_ = GetTickCount64() + 1400;
+    chrome_ = chrome > 0 ? MulDiv(chrome, 96, GetDpiForWindow(hwnd_)) : 36;
+    floatingRect_ = {body.left, body.top, body.left+width, body.top+MulDiv(width,9,16)};
+    floating_ = true;
+    stripApplied_ = {};
+    SetWindowLongPtrW(strip_, GWLP_HWNDPARENT, 0);
+    layoutVideo();
+    InvalidateRect(strip_, nullptr, FALSE);
+}
+
+void Pane::dockVideo() {
+    if (!floating_.exchange(false)) return;
+    if (videoThumb_) DwmUnregisterThumbnail(videoThumb_);
+    videoThumb_ = nullptr;
+    if (videoSurface_) ShowWindow(videoSurface_, SW_HIDE);
+    stripApplied_ = {};
+    if (strip_ && GetCapture()==strip_) ReleaseCapture();
+    if (strip_) InvalidateRect(strip_, nullptr, FALSE);
+}
+
+void Pane::layoutVideo() {
+    auto& rect = floatingRect_;
+    MONITORINFO monitor{sizeof(monitor)};
+    const auto screen = pressed_ == StripAction::Resize
+        ? MonitorFromPoint({rect.left,rect.top}, MONITOR_DEFAULTTONEAREST)
+        : MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST);
+    if (!GetMonitorInfoW(screen, &monitor)) return;
+    const RECT& work = monitor.rcWork;
+    const int dpi = GetDpiForWindow(strip_);
+    const int bar = videoBar(strip_);
+    const int limit = std::max(1,std::min({MulDiv(960,dpi,96),int(work.right-work.left),
+                                           int(work.bottom-work.top-bar)*16/9}));
+    const int width = std::clamp(int(rect.right-rect.left),std::min(limit,MulDiv(128,dpi,96)),limit);
+    const int height = MulDiv(width,9,16);
+    rect.right = rect.left + width;
+    rect.bottom = rect.top + height;
+    if (pressed_ != StripAction::Drag) {
+        const LONG x = std::clamp(rect.left, work.left, std::max(work.left,work.right-width));
+        const LONG y = std::clamp(rect.top, work.top, std::max(work.top,work.bottom-height-bar));
+        OffsetRect(&rect, x-rect.left, y-rect.top);
+    }
+    const RECT body{rect.left,rect.top+bar,rect.right,rect.bottom+bar};
+    const RECT header{rect.left,rect.top,rect.right,rect.top+bar};
+    // Keep the browser rendering outside the entire virtual desktop. It never
+    // moves or resizes during a drag, including below Chromium's minimum size.
+    const int sourceDpi = GetDpiForWindow(hwnd_);
+    const int caption = MulDiv(chrome_,sourceDpi,96);
+    // Leave an overscan margin for browser borders and fractional DPI rounding.
+    const int sourceW = 1344, sourceH = 756;
+    const int parked = GetSystemMetrics(SM_XVIRTUALSCREEN)-sourceW-64;
+    RECT source{};
+    GetWindowRect(hwnd_,&source);
+    const bool park = source.left!=parked || source.top!=0 ||
+        source.right-source.left!=sourceW || source.bottom-source.top!=sourceH+caption;
+    if (park && responding())
+        SetWindowPos(hwnd_,HWND_NOTOPMOST,parked,0,sourceW,sourceH+caption,SWP_NOACTIVATE|SWP_ASYNCWINDOWPOS);
+    const bool raise = !(GetWindowLongPtrW(videoSurface_, GWL_EXSTYLE) & WS_EX_TOPMOST);
+    POINT cursor{};
+    GetCursorPos(&cursor);
+    const auto now = GetTickCount64();
+    if (cursor.x != lastPointer_.x || cursor.y != lastPointer_.y) {
+        lastPointer_ = cursor;
+        controlsUntil_ = now + 1400;
+    }
+    const RECT video{rect.left,header.bottom,rect.right,body.bottom};
+    const bool controls = GetCapture()==strip_ || PtInRect(&header,cursor) ||
+                          (PtInRect(&video,cursor) && cursor.x>=video.right-bar && cursor.y>=video.bottom-bar) ||
+                          (PtInRect(&video,cursor) && now < controlsUntil_);
+    const bool changed = !EqualRect(&header,&stripApplied_);
+    if (!park && !raise && !changed && controls==bool(IsWindowVisible(strip_))) return;
+    DWM_THUMBNAIL_PROPERTIES props{};
+    props.dwFlags = DWM_TNP_RECTSOURCE | DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE;
+    props.fVisible = TRUE;
+    // Exclude rounded frame edges while retaining the picture's aspect ratio.
+    const int inset = 32, vertical = 18;
+    props.rcSource = {inset,caption+vertical,sourceW-inset,caption+sourceH-vertical};
+    props.rcDestination = {0,0,width,height};
+    if (FAILED(DwmUpdateThumbnailProperties(videoThumb_,&props))) return;
+    if (stripApplied_.right-stripApplied_.left != width || stripHeight_ != bar) {
+        shapePaneStrip(strip_,width,bar,height);
+        stripHeight_ = bar;
+    }
+
+    // Both windows now belong to Edge Island's UI thread.
+    HDWP batch = BeginDeferWindowPos(2);
+    if (batch) batch = DeferWindowPos(batch,videoSurface_,HWND_TOPMOST,body.left,body.top,
+                                      width,height,SWP_NOACTIVATE|SWP_SHOWWINDOW);
+    if (batch) {
+        UINT flags = SWP_NOACTIVATE | (controls ? SWP_SHOWWINDOW : SWP_HIDEWINDOW);
+        batch = DeferWindowPos(batch,strip_,HWND_TOPMOST,header.left,header.top,width,bar+height,flags);
+    }
+    if (batch && EndDeferWindowPos(batch)) stripApplied_ = header;
+}
+
 bool Pane::layoutPanel() {
+    if (floating()) return true;
     HWND window = ensureWindow() ? hwnd_ : nullptr;
     HWND island = islandWindow();
     if (!window || !island) return false;
@@ -1083,9 +1280,14 @@ bool Pane::layoutPanel() {
 void Pane::geometryTick() {
     HWND window = ensureWindow() ? hwnd_ : nullptr;
     if (!window) {
+        dockVideo();
         if (strip_ && IsWindowVisible(strip_)) ShowWindow(strip_, SW_HIDE);
         KillTimer(strip_, PaneStripTimer);
         geometryTimer_ = false;
+        return;
+    }
+    if (floating()) {
+        layoutVideo();
         return;
     }
     HWND islandHandle = islandWindow();
@@ -1108,12 +1310,15 @@ void Pane::geometryTick() {
     layoutPanel();
 }
 
-void Pane::prepareStrip() { ensureStrip(); }
+void Pane::prepareStrip(HWND primary) {
+    fallbackIsland_ = primary;
+    ensureStrip();
+}
 
 void Pane::raiseStrip() {
     if (!strip_ || !IsWindow(strip_) || !IsWindowVisible(strip_)) return;
     HWND island = islandWindow();
-    const bool topmost = island && (GetWindowLongPtrW(island, GWL_EXSTYLE) & WS_EX_TOPMOST);
+    const bool topmost = floating() || (island && (GetWindowLongPtrW(island, GWL_EXSTYLE) & WS_EX_TOPMOST));
     SetWindowPos(strip_, topmost ? HWND_TOPMOST : HWND_TOP, 0, 0, 0, 0,
                  SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
 }
@@ -1124,6 +1329,10 @@ bool Pane::stripVisible() { return strip_ && IsWindowVisible(strip_); }
 
 RECT Pane::bodyRect() {
     RECT result{};
+    if (floating()) {
+        GetWindowRect(videoSurface_,&result);
+        return result;
+    }
     HWND window = ensureWindow() ? hwnd_ : nullptr;
     if (window) GetWindowRect(window, &result);
     return result;
@@ -1351,6 +1560,7 @@ bool Pane::hide() {
     // here, and never close the window. Async so the caller cannot sit inside a
     // browser that is not pumping messages.
     ShowWindowAsync(window, SW_HIDE);
+    dockVideo();
     if (strip_) ShowWindow(strip_, SW_HIDE);
     KillTimer(strip_, PaneStripTimer);
     geometryTimer_ = false;

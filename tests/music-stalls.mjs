@@ -11,12 +11,30 @@ const video = {paused:false, currentTime:180, duration:240};
 let time = 0, plays = 0, pauses = 0, confirmations = 0, id = 'a', state = 1, dialogs = [];
 const player = {querySelector:() => video, getPlayerState:() => state,
     getVideoData:() => ({video_id:id}), playVideo:() => ++plays, pauseVideo:() => ++pauses};
-const ctx = {window:{}, performance:{now:() => time}, navigator:{},
+const ctx = {URL, window:{}, performance:{now:() => time}, navigator:{},
     document:{title:'fixture', querySelector:() => player, querySelectorAll:() => dialogs},
     getComputedStyle:() => ({visibility:'visible'})};
 const sample = () => runInNewContext(script('trackScript'), ctx).split('\x1f');
 const toggle = () => runInNewContext(script('toggleScript'), ctx);
 assert.equal(sample()[0], '1');
+// Keep the same video throughout. Only its actual playback queue can
+// identify the row, even when a different playlist is open for browsing.
+ctx.document.location = new URL('https://music.youtube.com/playlist?list=browsing');
+player.getPlaylistId = () => 'playlist-A';
+assert.equal(sample()[7], 'playlist-A');
+player.getPlaylistId = () => 'playlist-B';
+assert.equal(sample()[7], 'playlist-B');
+video.paused = true;
+assert.equal(sample()[7], '');
+video.paused = false;
+delete player.getPlaylistId;
+assert.equal(sample()[7], '');
+player.getVideoUrl = () => 'https://music.youtube.com/watch?v=other&list=wrong';
+assert.equal(sample()[7], '');
+player.getVideoUrl = () => 'https://music.youtube.com/watch?v=a&list=playlist-C';
+assert.equal(sample()[7], 'playlist-C');
+delete player.getVideoUrl;
+console.log('PASS exact active playlist, shared song, browse-only list, standalone and paused playback');
 time = 6000;
 video.currentTime++;
 sample();

@@ -91,6 +91,7 @@ int wmain(int argc,wchar_t** argv){
     HWND prehidden=fixture(L"Shell_SecondaryTrayWnd",false);
     if(!shell || !primary || !secondary || !prehidden)return 2;
     check(runPortable(L"--taskbar-guard 0 0")==1,"release entry point refuses invalid parent");
+    check(runPortable(L"--early-start")==0,"a logon launch ignores a different installation's startup entry");
     HANDLE singleton=CreateMutexW(nullptr,FALSE,L"Local\\EdgeIsland.Desktop.v1");
     check(singleton && runPortable(L"")==0,"release entry point exits on existing instance");
     if(singleton)CloseHandle(singleton);
@@ -104,6 +105,7 @@ int wmain(int argc,wchar_t** argv){
     check(visible(primary,false) && visible(secondary,false),"both visible bars hidden");
     check(!GetPropW(prehidden,ownerProperty),"no ownership of previously hidden bar");
     ShowWindow(secondary,SW_SHOWNOACTIVATE);
+    refreshTaskbarGuard();
     check(visible(secondary,false),"reshown secondary bar is hidden again");
     DestroyWindow(secondary);secondary=fixture(L"Shell_SecondaryTrayWnd",true);
     check(visible(secondary,false),"recreated bar is supervised");

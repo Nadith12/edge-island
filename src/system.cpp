@@ -14,6 +14,7 @@
 #include <condition_variable>
 #include <deque>
 #include <mutex>
+#include <optional>
 #include <thread>
 
 using namespace winrt;
@@ -29,6 +30,8 @@ std::condition_variable changed;
 std::thread worker;
 struct Queued { Command command; double value; std::wstring source; };
 std::deque<Queued> pending;
+struct VolumeRequest { std::wstring source; SourceVolume volume; bool muteOnly; };
+std::optional<VolumeRequest> pendingVolume;
 std::wstring brightnessTarget;
 int dirty{};
 bool stopping{};
@@ -212,22 +215,26 @@ struct Player {
 void run() {
     init_apartment(apartment_type::multi_threaded);
     Player player; Devices devices; Snapshot state;
+    source_volume::Mixer mixer;
     for (;;) {
         std::deque<Queued> commands;
+        std::optional<VolumeRequest> request;
         std::wstring selectedBrightness;
         int flags;
         {
             std::unique_lock lock(gate);
-            changed.wait(lock,[]{return stopping || dirty || !pending.empty();});
+            changed.wait(lock,[]{return stopping || dirty || !pending.empty() || pendingVolume;});
             if (stopping) break;
             flags = std::exchange(dirty,0); commands.swap(pending); selectedBrightness=brightnessTarget;
+            request = std::exchange(pendingVolume, std::nullopt);
         }
+        bool refreshVolume = request.has_value();
         bool seekFailed=false;
         for (auto const& queued : commands) {
             auto cmd=queued.command;
             auto value=queued.value;
             auto source=queued.source.empty()?selectedBrightness:queued.source;
-            if(cmd==Command::Refresh){flags |= Playback;continue;}
+            if(cmd==Command::Refresh){flags |= Playback;refreshVolume=true;continue;}
             try {
                 if (cmd <= Command::Seek) {
                     bool accepted=player.action(cmd,value,state.media);
@@ -245,7 +252,23 @@ void run() {
                 if(cmd==Command::Seek){seekFailed=true;std::lock_guard lock(gate);state.media.canSeek=false;state.controls.message=L"Player could not seek";++state.controls.revision;}
             }
         }
-        try { if (flags) player.read(state.media,flags); } catch (hresult_error const&) { state.media = {}; }
+        try {
+            if (flags) player.read(state.media,flags);
+            auto& media = state.media;
+            if (media.active && (refreshVolume || (flags & (Rebind | Track)))) {
+                // A new transport can become current before its Rebind event arrives.
+                // A queued write must belong to both the displayed and live source.
+                if (request) {
+                    auto current = player.manager.GetCurrentSession();
+                    if (!current || current.SourceAppUserModelId() != request->source || media.source != request->source) {
+                        request.reset();
+                        signal(Rebind);
+                    }
+                }
+                media.volume = request ? mixer.sync(media.source, &request->volume, request->muteOnly)
+                                       : mixer.sync(media.source);
+            }
+        } catch (hresult_error const&) { state.media = {}; }
         // The read above can rediscover a seek capability that just refused the
         // write; keep the bar disabled until the next Refresh retries it.
         if(seekFailed){std::lock_guard lock(gate);state.media.canSeek=false;}
@@ -259,9 +282,12 @@ void run() {
             notify=last.active!=m.active || last.playing!=m.playing || last.title!=m.title || last.source!=m.source ||
                 last.artist!=m.artist || last.art!=m.art || last.canToggle!=m.canToggle ||
                 last.canPrev!=m.canPrev || last.canNext!=m.canNext || last.canSeek!=m.canSeek ||
-                last.duration!=m.duration || published.controls.revision!=state.controls.revision ||
+                last.duration!=m.duration || last.volume!=m.volume || published.controls.revision!=state.controls.revision ||
                 (!m.playing && last.position!=m.position) || !commands.empty();
             published = state;
+            // An older readback must not undo a newer drag or wheel step.
+            if (pendingVolume && pendingVolume->source == m.source && pendingVolume->volume.instance == m.volume.instance)
+                published.media.volume = pendingVolume->volume;
         }
         if(notify) PostMessage(target,SystemChanged,0,0);
     }
@@ -286,6 +312,18 @@ void sendCommand(Command cmd,double value) {
     changed.notify_one();
 }
 Snapshot getSnapshot() { std::lock_guard lock(gate); return published; }
+void setSourceVolume(const std::wstring& source, const SourceVolume& volume, bool muteOnly) {
+    {
+        std::lock_guard lock(gate);
+        auto& media = published.media;
+        if (!media.active || !volume.available() || media.source != source || media.volume.instance != volume.instance) return;
+        if (pendingVolume && pendingVolume->volume.instance == volume.instance && !pendingVolume->muteOnly)
+            muteOnly = false;
+        pendingVolume = VolumeRequest{source, volume, muteOnly};
+        media.volume = volume;
+    }
+    changed.notify_one();
+}
 bool systemPower(PowerAction action) {
     // Interactive users normally hold SeShutdownPrivilege; enable it before the call.
     HANDLE token{};

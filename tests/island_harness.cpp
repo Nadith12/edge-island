@@ -22,6 +22,12 @@ static NoticeRoute testCentre(){++centreCalls;return NoticeRoute::Shortcut;}
 #include <iterator>
 #include <vector>
 
+namespace music {
+struct PaneFixture {
+    static void setWindow(Pane& pane, HWND body) { pane.hwnd_ = body; }
+};
+}
+
 namespace {
 int passed{}, failed{};
 void check(bool condition, const char* name) {
@@ -63,6 +69,11 @@ std::vector<std::wstring> monitorDevices() {
 // hardware write is reachable from these tests.
 std::vector<Command> harnessCommands;
 std::vector<double> harnessValues;
+struct VolumeWrite { std::wstring source; SourceVolume volume; bool muteOnly; };
+std::vector<VolumeWrite> harnessVolumeWrites;
+void setSourceVolume(const std::wstring& source, const SourceVolume& volume, bool muteOnly) {
+    harnessVolumeWrites.push_back({source,volume,muteOnly});
+}
 std::wstring harnessBrightnessTarget;
 int noticeShellCalls{};
 notices::Kind lastNoticeKind{notices::Kind::None};
@@ -84,7 +95,160 @@ void setBrightnessTarget(const std::wstring& source) {
 #include "music_bridge_fixture.h"
 int runPlaylistBurstFixture();
 
+void testSourceVolume(View& view) {
+    using source_volume::match;
+    using source_volume::Match;
+    check(match(L"Brave.music.youtube.com_/.braveprofile.Default",L"",L"",L"C:\\Browser\\brave.exe")==Match::Name &&
+          match(L"Chrome",L"",L"",L"C:\\Browser\\CHROME.EXE")==Match::Name &&
+          match(L"MSEdge._crx_123",L"",L"",L"msedge.exe")==Match::Name &&
+          match(L"308046B0AF4A39CB",L"",L"",L"firefox.exe")==Match::Name,
+          "browser, profile and web app IDs resolve to the corresponding audio process");
+    check(match(L"Chrome",L"",L"",L"brave.exe")==Match::None &&
+          match(L"ChromeHelper",L"",L"",L"chrome.exe")==Match::None &&
+          match(L"MSEdge",L"",L"",L"msedgewebview2.exe")==Match::None &&
+          match(L"",L"",L"",L"player.exe")==Match::None,
+          "unrelated browsers, helpers and unidentified sources cannot take a volume write");
+    check(match(L"Package_123!App",L"",L"Package_123!App",L"worker.exe")==Match::Exact &&
+          match(L"Package_123!App",L"player.exe",L"Other_123!App",L"player.exe")==Match::None &&
+          match(L"Opaque",L"C:\\App\\Audio.exe",L"",L"c:\\app\\audio.exe")==Match::Exact &&
+          match(L"Player.exe",L"",L"",L"C:\\Music\\player.exe")==Match::Name,
+          "packaged identities, resolved shell links and desktop executable names are supported");
+
+    const auto saved=state;
+    view.pageIndex=int(Page::Music);
+    focusIsland(view);
+    state.controls.volume=89;
+    state.controls.muted=true;
+    auto& media=state.media;
+    media={};
+    media.active=media.canSeek=true;
+    media.title=L"Midnight";
+    media.artist=L"Fixture artist";
+    media.duration=392;
+    media.position=98;
+    media.source=L"Chrome";
+    media.volume={L"session-a",64,false};
+    render(view);
+    if(GetEnvironmentVariableW(L"EDGEISLAND_PLAYER_PREVIEW",nullptr,0)){
+        CLSID png{};
+        CLSIDFromString(L"{557cf406-1a04-11d3-9a73-0000f81ef32e}",&png);
+        const SIZE size{LONG(view.width),LONG(view.height)};
+        std::vector<BYTE> pixels(size.cx*size.cy*4);
+        paintSurface(view,size,pixels.data());
+        Bitmap snapshot(size.cx,size.cy,size.cx*4,PixelFormat32bppPARGB,pixels.data());
+        check(snapshot.Save(L"source-volume-preview.png",&png)==Ok,"saved the Now Playing volume preview");
+    }
+    const int left=int(cardLeft());
+    const int x=left+int(MusicVolumeX), y=int(MusicVolumeY);
+    check(view.at(float(x),float(y))==MusicVolume && view.at(float(x+120),float(y))==MusicVolume &&
+          view.at(float(x),MusicSeekTrackY)==Seek && view.at(float(x-19),float(y))==MusicMute,
+          "source level, mute and seek have distinct targets even with master audio muted");
+    auto pointer=[&](UINT message,int px){
+        SendMessageW(view.hwnd,message,message==WM_LBUTTONUP?0:MK_LBUTTON,MAKELPARAM(px,y));
+    };
+    harnessCommands.clear();
+    harnessVolumeWrites.clear();
+    pointer(WM_LBUTTONDOWN,x+30);
+    check(media.volume.level==25 && GetCapture()==view.hwnd,"clicking the line sets an absolute source level");
+    pointer(WM_MOUSEMOVE,x-25);
+    check(media.volume.level==0,"dragging past the start reaches zero");
+    pointer(WM_LBUTTONUP,x+150);
+    check(media.volume.level==100 && GetCapture()!=view.hwnd && !harnessVolumeWrites.empty() &&
+          harnessVolumeWrites.back().source==L"Chrome" && harnessVolumeWrites.back().volume.instance==L"session-a",
+          "the captured drag reaches full volume on release and targets only the selected audio session");
+    pointer(WM_LBUTTONDOWN,x-19);
+    pointer(WM_LBUTTONUP,x-19);
+    check(media.volume.muted && !harnessVolumeWrites.empty() && harnessVolumeWrites.back().muteOnly,
+          "speaker clicks only toggle source mute");
+    pointer(WM_LBUTTONDOWN,x+60);
+    check(media.volume.level==50 && !media.volume.muted,"dragging a muted source adjusts and unmutes it");
+    SendMessageW(view.hwnd,WM_KEYDOWN,VK_ESCAPE,0);
+    check(media.volume.muted && media.volume.level==100 && musicDrag==MusicDrag::None,
+          "cancelling restores the source's previous scalar and mute");
+    POINT point{x+60,y};
+    ClientToScreen(view.hwnd,&point);
+    auto wheel=[&](short amount){
+        SendMessageW(view.hwnd,WM_MOUSEWHEEL,MAKEWPARAM(0,amount),MAKELPARAM(point.x,point.y));
+    };
+    wheel(-60);
+    check(media.volume.level==100 && media.volume.muted,"a partial wheel detent waits for more input");
+    wheel(-60);wheel(-240);
+    check(media.volume.level==94 && !media.volume.muted,"precision scrolling applies each two-percent step once");
+    pointer(WM_LBUTTONDOWN,x+60);
+    const size_t beforeSwitch=harnessVolumeWrites.size();
+    media.source=L"Spotify";
+    media.volume={L"session-b",37,false};
+    pointer(WM_MOUSEMOVE,x+80);
+    pointer(WM_LBUTTONUP,x+90);
+    check(media.volume.level==37 && harnessVolumeWrites.size()==beforeSwitch && musicDrag==MusicDrag::None,
+          "a source change cancels a captured volume drag without writing to its replacement");
+    pointer(WM_LBUTTONDOWN,x+80);
+    media.volume={L"session-c",42,false};
+    pointer(WM_LBUTTONUP,x+50);
+    check(media.volume.level==42 && musicDrag==MusicDrag::None,
+          "an output switch within the same app cannot inherit a pending gesture");
+    media.volume={};
+    render(view);
+    check(view.at(float(x+60),float(y))==None && view.at(float(x-19),float(y))==None &&
+          harnessCommands.empty() && state.controls.volume==89 && state.controls.muted,
+          "unmatched sources disable the controls and all media gestures bypass master volume");
+    state=saved;
+    view.pageIndex=int(Page::Network);
+    view.hot=None;
+    focusIsland(view);
+}
+
 int main(int argc,char** argv) {
+    if(argc==3 && std::string(argv[1])=="--video-surface"){
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        HWND source=reinterpret_cast<HWND>(_strtoui64(argv[2],nullptr,10));
+        wchar_t title[256]{};
+        GetWindowTextW(source,title,256);
+        if(!wcsstr(title,L"EdgeIslandVideoFixture"))return 2;
+        auto& pane=music::runtime::pane();
+        music::PaneFixture::setWindow(pane,source);
+        pane.prepareStrip();
+        pane.maintain();
+        int chrome=0;
+        swscanf_s(title,L"EdgeIslandVideoFixture %d",&chrome);
+        printf("measured chrome %d\n",chrome);
+        pane.floatVideo(chrome);
+        HWND strip=pane.stripWindow();
+        auto pump=[&]{
+            for(int i=0;i<25;++i){
+                MSG m{};
+                while(PeekMessageW(&m,nullptr,0,0,PM_REMOVE)){TranslateMessage(&m);DispatchMessageW(&m);}
+                SendMessageW(strip,WM_TIMER,1,0);
+                Sleep(40);
+            }
+        };
+        bool ok=pane.floating();
+        for(int size : {0,-2000,5000}){
+            if(size){
+                RECT r{};GetClientRect(strip,&r);
+                ShowWindow(strip,SW_SHOWNOACTIVATE);
+                SendMessageW(strip,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(r.right-5,r.bottom-5));
+                SendMessageW(strip,WM_MOUSEMOVE,MK_LBUTTON,MAKELPARAM(size,size));
+                SendMessageW(strip,WM_LBUTTONUP,0,0);
+            }
+            pump();
+            RECT r=pane.bodyRect(),s{};GetWindowRect(source,&s);
+            ok &= s.right<=GetSystemMetrics(SM_XVIRTUALSCREEN);
+            printf("surface %ld x %ld, browser right %ld size %ld x %ld\n",r.right-r.left,r.bottom-r.top,s.right,s.right-s.left,s.bottom-s.top);
+            HDC dc=GetDC(nullptr);
+            GetWindowTextW(source,title,256);
+            wprintf(L"%s\n",title);
+            for(int y : {int(r.top+1),int((r.top+r.bottom)/2),int(r.bottom-2)}){
+                auto pixel=GetPixel(dc,(r.left+r.right)/2,y);
+                printf("green sample %d blue %d\n",int(GetGValue(pixel)),int(GetBValue(pixel)));
+                ok &= GetGValue(pixel)>180 && GetRValue(pixel)<60;
+            }
+            ReleaseDC(nullptr,dc);
+        }
+        pane.hide();
+        music::PaneFixture::setWindow(pane,nullptr);
+        return ok?0:1;
+    }
     if(argc==2 && std::string(argv[1])=="--playlist-burst")return runPlaylistBurstFixture();
     if(argc==2 && std::string(argv[1])=="--native-toast-fixture"){
         winrt::init_apartment(winrt::apartment_type::single_threaded);
@@ -1452,6 +1616,7 @@ int main(int argc,char** argv) {
                 WS_POPUP, 0, 0, 1, 1, nullptr, nullptr, instance, &playerView);
             check(playerWindow != nullptr, "created a layered player for the hover check");
             if (playerWindow) {
+                testSourceVolume(playerView);
                 render(playerView);
                 const int playerLeft = int((playerView.width - music::ui::PageWidth) / 2.f);
                 const int transportY = int(music::ui::TransportY);
@@ -1573,6 +1738,79 @@ int main(int argc,char** argv) {
                 checkTopEdge(outside);
                 SendMessageW(playerWindow, WM_TIMER, Collapse, 0);
                 check(playerView.goal == 1, "both auto-collapse paths keep the island open while Brave is visible");
+                {
+                    auto& pane=music::runtime::pane();
+                    HWND body=CreateWindowExW(WS_EX_TOOLWINDOW,L"STATIC",L"",WS_POPUP|WS_VISIBLE,
+                                              100,100,720,480,nullptr,nullptr,GetModuleHandleW(nullptr),nullptr);
+                    music::PaneFixture::setWindow(pane,body);
+                    pane.prepareStrip();
+                    check(pane.show(false),"fixture pane docks to its requesting island");
+                    HWND strip=pane.stripWindow();
+                    auto videoButton=[&]{
+                        RECT bar{};GetClientRect(strip,&bar);
+                        if (pane.floating()) bar.bottom=MulDiv(26,GetDpiForWindow(strip),96);
+                        LPARAM at=MAKELPARAM(bar.right-MulDiv(66,bar.bottom,36),bar.bottom/2);
+                        SendMessageW(strip,WM_LBUTTONDOWN,MK_LBUTTON,at);
+                        SendMessageW(strip,WM_LBUTTONUP,0,at);
+                        MSG request{};
+                        return PeekMessageW(&request,playerWindow,music::PaneModeMessage,music::PaneModeMessage,PM_REMOVE)!=0;
+                    };
+                    check(videoButton(),"video-only icon is distinct from minimize");
+                    SendMessageW(playerWindow,music::PaneModeMessage,31,0);
+                    SendMessageW(strip,WM_TIMER,1,0);
+                    check(pane.floating() && !playerView.goal && !IsWindowVisible(playerWindow) &&
+                          IsWindowVisible(body) && (GetWindowLongPtrW(strip,GWL_EXSTYLE)&WS_EX_TOPMOST) &&
+                          !GetWindow(strip,GW_OWNER),"video floats above windows after its island closes");
+                    const auto beforeDrag=pane.bodyRect();
+                    const auto header=pane.stripRect();
+                    const int dpi=GetDpiForWindow(strip), barHeight=MulDiv(26,dpi,96);
+                    check(header.bottom==beforeDrag.bottom &&
+                          header.top+barHeight==beforeDrag.top,"compact header sits above the video");
+                    RECT parked{};
+                    GetWindowRect(body,&parked);
+                    check(parked.right<=GetSystemMetrics(SM_XVIRTUALSCREEN),
+                          "Brave caption and frame are outside the desktop");
+                    ShowWindow(strip,SW_SHOWNOACTIVATE);
+                    SendMessageW(strip,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(12,10));
+                    SendMessageW(strip,WM_MOUSEMOVE,MK_LBUTTON,MAKELPARAM(12,85));
+                    SendMessageW(strip,WM_LBUTTONUP,0,MAKELPARAM(12,10));
+                    check(pane.bodyRect().top==beforeDrag.top+75 && pane.floating(),
+                          "dragging the floating strip moves the body without docking");
+                    check(pane.stripRect().top+barHeight==pane.bodyRect().top,
+                          "strip and clipped video stay aligned after dragging");
+                    auto resizeVideo=[&](int delta,int expected){
+                        RECT r{};GetClientRect(strip,&r);
+                        const auto corner=MAKELPARAM(r.right-5,r.bottom-5);
+                        SendMessageW(strip,WM_LBUTTONDOWN,MK_LBUTTON,corner);
+                        SendMessageW(strip,WM_MOUSEMOVE,MK_LBUTTON,MAKELPARAM(delta,delta));
+                        SendMessageW(strip,WM_LBUTTONUP,0,corner);
+                        GetClientRect(strip,&r);
+                        return r.right==expected && r.bottom==barHeight+MulDiv(expected,9,16) &&
+                            pane.bodyRect().bottom==pane.stripRect().bottom;
+                    };
+                    MONITORINFO screen{sizeof(screen)};
+                    GetMonitorInfoW(MonitorFromWindow(strip,MONITOR_DEFAULTTONEAREST),&screen);
+                    const RECT work=screen.rcWork;
+                    check(resizeVideo(-2000,MulDiv(128,dpi,96)),"floating video stops at minimum size");
+                    check(resizeVideo(5000,std::min({MulDiv(960,dpi,96),int(work.right-work.left),
+                          int(work.bottom-work.top-barHeight)*16/9})),"floating video stops at monitor-safe maximum");
+                    SetWindowPos(body,nullptr,100,100,300,200,SWP_NOACTIVATE|SWP_NOZORDER);
+                    SendMessageW(strip,WM_TIMER,1,0);
+                    RECT restored{};
+                    GetWindowRect(body,&restored);
+                    check(restored.right<=GetSystemMetrics(SM_XVIRTUALSCREEN) &&
+                          restored.right-restored.left==parked.right-parked.left,
+                          "a browser frame reset restores the offscreen source");
+                    check(videoButton(),"floating strip still exposes the return control");
+                    SendMessageW(playerWindow,music::PaneModeMessage,0,0);
+                    SendMessageW(strip,WM_TIMER,1,0);
+                    check(!pane.floating() && playerView.goal && playerView.playerPanePinned &&
+                          IsWindowVisible(playerWindow) && GetWindow(strip,GW_OWNER)==playerWindow,
+                          "return reopens the original island and restores pane ownership");
+                    pane.hide();
+                    music::PaneFixture::setWindow(pane,nullptr);
+                    DestroyWindow(body);
+                }
                 paneState.paneVisible = false;
                 music::ui::testSetState(paneState);
                 checkTopEdge(outside);
@@ -2087,8 +2325,8 @@ int main(int argc,char** argv) {
               "the Brave download page opens without blocking the UI thread");
         check(pageText.find("takePlaybackError") != std::string::npos,
               "a failed playlist start is reported on the page");
-        check(runtimeText.find("currentSettings.volume") != std::string::npos &&
-                  runtimeText.find("setPlayerVolume(currentSettings.volume") != std::string::npos,
+        check(runtimeText.find("window.__eimVolume=%d") != std::string::npos &&
+                  runtimeText.find("p.setVolume(vol)") != std::string::npos,
               "cold and warm starts restore the saved page volume");
         check(runtimeText.find("bool settlePlayerVolume()") != std::string::npos &&
                   runtimeText.find("SilentVolume") != std::string::npos &&
@@ -2129,7 +2367,7 @@ int main(int argc,char** argv) {
         check(braveText.find("PaneStripClass") != std::string::npos &&
                   braveText.find("WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE") != std::string::npos,
               "the pane's one-control strip is a separate tool window");
-        check(pageText.find("pane().prepareStrip()") != std::string::npos,
+        check(pageText.find("pane().prepareStrip(island)") != std::string::npos,
               "the strip is created on the island UI thread before any pane worker");
         check(braveText.find("IsWindowVisible(window) || mediaPrimed_") != std::string::npos,
               "media warm-up does not hide the strip of an already visible pane");

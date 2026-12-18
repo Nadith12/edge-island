@@ -4,6 +4,26 @@
 #include <future>
 #include <cstdio>
 
+// The caller has already verified the marker in the isolated Brave session.
+bool checkControlsDuringPlaylistLoad() {
+    using namespace music;
+    using namespace music::runtime;
+    Playlist missing;
+    missing.id = L"fixture-deliberately-unavailable";
+    int version;
+    { std::lock_guard<std::mutex> lock(queueGate); version = queueVersion; }
+    auto loading = std::async(std::launch::async, [&] { return startPlaylist(missing, version); });
+    const bool waiting = loading.wait_for(std::chrono::milliseconds(300)) == std::future_status::timeout;
+    const auto start = std::chrono::steady_clock::now();
+    const auto flags = playerFlags();
+    cancelPlaylistSwitches();
+    const bool cancelled = loading.wait_for(std::chrono::seconds(2)) == std::future_status::ready;
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - start).count();
+    std::printf("Control read and switch cancellation took %lld ms\n", static_cast<long long>(elapsed));
+    return waiting && flags.valid && cancelled && !loading.get() && elapsed < 2000;
+}
+
 int runPlaylistBurstFixture() {
     using namespace music;
     using namespace music::runtime;

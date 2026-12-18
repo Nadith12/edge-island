@@ -11,8 +11,8 @@ using Windows.Management.Deployment;
 [assembly: AssemblyTitle("Edge Island Setup")]
 [assembly: AssemblyDescription("Edge Island Setup")]
 [assembly: AssemblyProduct("Edge Island")]
-[assembly: AssemblyInformationalVersion("1.5.5")]
-[assembly: AssemblyFileVersion("1.5.5.0")]
+[assembly: AssemblyInformationalVersion("1.5.6")]
+[assembly: AssemblyFileVersion("1.5.6.0")]
 
 internal static class DesktopSetup
 {
@@ -301,6 +301,14 @@ internal static class DesktopSetup
 
     static void RemoveStartup()
     {
+        try
+        {
+            dynamic service = Activator.CreateInstance(Type.GetTypeFromProgID("Schedule.Service"));
+            service.Connect();
+            using (var identity = System.Security.Principal.WindowsIdentity.GetCurrent())
+                service.GetFolder(@"\").DeleteTask("Edge Island - " + identity.User.Value, 0);
+        }
+        catch (COMException) { } // Task Scheduler may be unavailable or the task already removed.
         using (var run = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(
             @"Software\Microsoft\Windows\CurrentVersion\Run", true))
         {

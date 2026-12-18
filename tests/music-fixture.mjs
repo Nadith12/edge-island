@@ -28,14 +28,14 @@ try {
     let serial = 0;
     const replies = new Map();
     socket.onmessage = e => { const m = JSON.parse(e.data); replies.get(m.id)?.(m); };
-    const call = (method, params = {}) => new Promise((resolve, reject) => {
+    const call = (method, params = {}, sessionId) => new Promise((resolve, reject) => {
         const id = ++serial;
         const timeout = setTimeout(() => reject(Error(method + ' timed out')), 30000);
         replies.set(id, m => { clearTimeout(timeout); replies.delete(id); m.error ? reject(Error(m.error.message)) : resolve(m.result); });
-        socket.send(JSON.stringify({id, method, params}));
+        socket.send(JSON.stringify({id, method, params, sessionId}));
     });
-    async function evaluate(expression) {
-        const reply = await call('Runtime.evaluate', {expression, userGesture:true, returnByValue:true, awaitPromise:true});
+    async function evaluate(expression, sessionId) {
+        const reply = await call('Runtime.evaluate', {expression, userGesture:true, returnByValue:true, awaitPromise:true}, sessionId);
         assert.ok(!reply.exceptionDetails, reply.exceptionDetails?.exception?.description);
         return reply.result.value;
     }
@@ -79,6 +79,34 @@ try {
         'ready'
     `);
     const source = readFileSync('src/music/runtime.cpp','utf8');
+    const videoScript = name => source.split(name + '[] = LR"JS(')[1].split(')JS";')[0];
+    const enterVideo = () => evaluate(`(location=>${videoScript('videoOnlyScript')})(new URL('https://music.youtube.com/watch'))`);
+    assert.equal(await enterVideo(), '', 'no video keeps the normal page');
+    await evaluate(`
+        const frame = document.createElement('canvas');
+        frame.width=320; frame.height=180;
+        const renderer = document.createElement('video');
+        const host = document.querySelector('#movie_player');
+        host.style.cssText='transform:translate(10px, 10px);overflow:hidden;width:100px;height:40px';
+        host.append(renderer);
+        renderer.muted=true;
+        renderer.srcObject=frame.captureStream(10);
+        frame.getContext('2d').fillRect(0,0,320,180);
+        renderer.play()
+    `);
+    assert.ok(await enterVideo());
+    assert.ok(await enterVideo());
+    assert.deepEqual(await evaluate(`(() => {
+        const rect=renderer.getBoundingClientRect();
+        return [rect.x,rect.y,rect.width===innerWidth,rect.height===innerHeight,
+            getComputedStyle(renderer).visibility,getComputedStyle(bar).visibility,
+            document.querySelectorAll('#edge-island-video-only').length,renderer.paused];
+    })()`), [0,0,true,true,'visible','hidden',1,false]);
+    await evaluate(videoScript('restoreVideoScript'));
+    assert.deepEqual(await evaluate('[getComputedStyle(bar).visibility,renderer.paused,host.contains(renderer)]'),
+        ['visible',false,true]);
+    await evaluate("renderer.srcObject.getTracks().forEach(track=>track.stop());renderer.remove();host.removeAttribute('style')");
+    console.log('PASS video-only layout, repeated entry, uninterrupted media and normal page restoration');
     const start = source.split('std::string script = R"JS(')[1].split(')JS";')[0].replace('__WANT__','"fixture"');
     assert.equal(await evaluate(start),'header');
     await wait(350);
@@ -107,7 +135,9 @@ try {
             if (await evaluate('window.ends===' + i + ' && media.currentTime>0 && !media.paused')) break;
         }
         assert.equal(await evaluate('window.ends'),i);
-        assert.equal((await evaluate(sample)).split('\x1f')[0],'1');
+        const playingMember = (await evaluate(sample)).split('\x1f');
+        assert.equal(playingMember[0],'1');
+        assert.equal(playingMember[7],'fixture');
     }
     console.log('PASS four automatic playlist transitions with real Brave media playback');
     // Freeze only the bridge's clock reading. The restart still goes through
@@ -136,7 +166,26 @@ try {
     await evaluate('delete window.ytcfg');
     assert.equal(await markerOn('https://music.youtube.com'),'unknown');
     console.log('PASS signed in, signed out, unknown and official login origin');
-    await evaluate(`
+    const {targetId} = await call('Target.createTarget', {url:'about:blank', background:true, hidden:true});
+    const {sessionId} = await call('Target.attachToTarget', {targetId, flatten:true});
+    const metrics = library.match(/Emulation\.setDeviceMetricsOverride",\s*LR"\((\{[^}]+\})\)"/);
+    assert.ok(metrics, 'library reader configures its viewport');
+    await call('Emulation.setDeviceMetricsOverride', JSON.parse(metrics[1]), sessionId);
+    await call('Emulation.setFocusEmulationEnabled', {enabled:true}, sessionId);
+    const inLibrary = expression => evaluate(expression, sessionId);
+    const frames = script('libraryFrames');
+    await inLibrary(`
+        window.requestAnimationFrame = (() => { let id = 0; return () => ++id; })();
+        window.cancelAnimationFrame = () => {};
+        (location => ${frames})(new URL('https://www.youtube.com/feed/playlists'));
+        window.frameCount = 0;
+        cancelAnimationFrame(requestAnimationFrame(() => frameCount += 10));
+        requestAnimationFrame(() => frameCount++);
+    `);
+    assert.equal(await inLibrary('new Promise(resolve => setTimeout(() => resolve(frameCount), 150))'), 1);
+    console.log('PASS hidden library receives a frame and honors cancellation with a stalled compositor');
+    await inLibrary(`
+        if (innerWidth < 800 || innerHeight < 600) throw Error('library grid has no desktop layout');
         document.body.innerHTML='<ytmusic-browse-response style="display:block;overflow:auto;height:80px"></ytmusic-browse-response>';
         const root=document.querySelector('ytmusic-browse-response');
         const link=(id,title)=>{const a=document.createElement('a');a.href='https://music.youtube.com/playlist?list='+id;a.textContent=title;a.style.display='block';root.append(a)};
@@ -146,16 +195,17 @@ try {
             root.dataset.loaded='1';setTimeout(()=>link('Plazy','Late fixture'),200);
         }};
     `);
-    const extract = () => evaluate(`(location=>${script('extractScript')})(new URL('https://music.youtube.com/library/playlists'))`);
+    const extract = () => inLibrary(`(location=>${script('extractScript')})(new URL('https://music.youtube.com/library/playlists'))`);
     const extracted = await extract();
     assert.ok(extracted.startsWith('ok|'));
     const rows = extracted.slice(3).split('\x1e');
     assert.equal(rows.length,19);
     assert.ok(rows.includes('Late fixture\x1fPlazy') && rows.includes('Fixture 0\x1fP0'));
-    await evaluate("root.innerHTML='<yt-music-library-empty-state-renderer></yt-music-library-empty-state-renderer>'");
+    await inLibrary("root.innerHTML='<yt-music-library-empty-state-renderer></yt-music-library-empty-state-renderer>'");
     assert.equal(await extract(),'ok|');
-    await evaluate('root.remove()');
+    await inLibrary('root.remove()');
     assert.equal(await extract(),'');
+    await call('Target.closeTarget', {targetId});
     console.log('PASS lazy continuation, duplicate anchors, title preference, radio exclusion, confirmed empty and missing library');
     await call('Browser.close');
 } finally {
