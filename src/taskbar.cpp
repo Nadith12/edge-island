@@ -88,6 +88,36 @@ HWND tooltips{};
 int columns=1,unit=46,hovered=-1;
 ULONGLONG deepCaptureAt{};
 bool invoking{};
+HWND traySource{};
+struct TrayContext {
+    bool waiting{};
+    ULONGLONG until{};
+    bool keep(bool open,ULONGLONG now){
+        if(!waiting)return false;
+        // Allow asynchronous UIA dispatch and short gaps between submenus.
+        if(open)until=now+120;
+        return now<until;
+    }
+} trayContext;
+
+bool trayPopupOpen(){
+    GUITHREADINFO info{sizeof(info)};
+    if(GetGUIThreadInfo(0,&info) && (info.flags&(GUI_INMENUMODE|GUI_POPUPMENUMODE)))return true;
+    // Non-activating menus need not belong to the foreground thread.
+    for(HWND menu=nullptr;(menu=FindWindowExW(nullptr,menu,L"#32768",nullptr));)
+        if(IsWindowVisible(menu))return true;
+    HWND fg=GetForegroundWindow();
+    if(!fg || fg==drawer || fg==opened || fg==traySource || !IsWindowVisible(fg))return false;
+    LONG_PTR style=GetWindowLongPtrW(fg,GWL_STYLE);
+    if(!(style&WS_POPUP) || (style&WS_CAPTION) || fg==GetShellWindow())return false;
+    // Don't mistake a borderless game or a desktop window for a custom menu.
+    RECT bounds{};
+    MONITORINFO display{sizeof(display)};
+    return GetWindowRect(fg,&bounds) &&
+           GetMonitorInfoW(MonitorFromWindow(fg,MONITOR_DEFAULTTONEAREST),&display) &&
+           bounds.right-bounds.left < display.rcWork.right-display.rcWork.left &&
+           bounds.bottom-bounds.top <= display.rcWork.bottom-display.rcWork.top;
+}
 void invalidateTrayHover(){
     if(drawer)InvalidateRect(drawer,nullptr,FALSE);
     for(auto child:trayControls)InvalidateRect(child,nullptr,FALSE);
@@ -112,6 +142,7 @@ void beginTrayRefresh(){
     buttons.clear();
 }
 void hideDrawer(){
+    trayContext={};
     clearTrayHover();
     if(drawer){KillTimer(drawer,1);ShowWindow(drawer,SW_HIDE);}
 }
@@ -195,6 +226,7 @@ void activateTrayButton(int i,bool context){
     clearTrayHover();
     if(i<0 || size_t(i)>=buttons.size() || !IsWindow(opened))return;
     invoking=true;
+    if(context)trayContext={true,GetTickCount64()+1200};
     auto element=buttons[i].element;
     // The flyout is parked off-screen while its buttons are read; put it back where
     // Explorer expects it before asking the icon to act (menus anchor to it).
@@ -215,7 +247,13 @@ void activateTrayButton(int i,bool context){
     if(FAILED(result)){
         // Leave the interactive shell buttons exposed so the user's click can go directly to the app.
         hideDrawer();SetForegroundWindow(opened);
-    }else{hideDrawer();ShowWindowAsync(opened,SW_HIDE);}
+    }else{
+        // Only put Explorer's backing flyout away. Keep our drawer and its
+        // originating dock visible while the icon owner handles the menu.
+        ShowWindowAsync(opened,SW_HIDE);
+        if(context && IsWindowVisible(drawer))SetTimer(drawer,1,32,nullptr);
+        else hideDrawer();
+    }
     invoking=false;
 }
 LRESULT CALLBACK trayButtonProc(HWND w,UINT msg,WPARAM wp,LPARAM lp,UINT_PTR,DWORD_PTR index){
@@ -300,9 +338,15 @@ LRESULT CALLBACK drawerProc(HWND w,UINT msg,WPARAM wp,LPARAM lp){
     case WM_LBUTTONUP:case WM_RBUTTONUP:activateTrayButton(i,msg==WM_RBUTTONUP);return 0;
     case WM_TIMER:{
         syncTrayHover();
+        if(invoking)return 0;
+        if(trayContext.waiting){
+            if(trayContext.keep(trayPopupOpen(),GetTickCount64()))return 0;
+            hideDrawer();
+            return 0;
+        }
         // Explorer can change foreground ownership after its XAML host closes.
         // Dismiss on an actual outside press, including clicks on nonactivating windows.
-        if(!invoking && ((GetAsyncKeyState(VK_LBUTTON)|GetAsyncKeyState(VK_RBUTTON))&0x8000)){
+        if((GetAsyncKeyState(VK_LBUTTON)|GetAsyncKeyState(VK_RBUTTON))&0x8000){
             POINT p{};GetCursorPos(&p);HWND at=GetAncestor(WindowFromPoint(p),GA_ROOT);
             wchar_t cls[64]{};GetClassNameW(at,cls,64);
             if(at!=w && wcscmp(cls,L"EdgeIsland.Native")!=0)hideDrawer();
@@ -596,13 +640,18 @@ HWND waitForOverflow(){
     }
     return nullptr;
 }
+bool trayOverflowActive(HWND source){
+    return source && source==traySource && (invoking || (drawer && IsWindowVisible(drawer)));
+}
 void closeTrayOverflow(){
+    traySource=nullptr;
     hideDrawer();resetTrayControls();buttons.clear();
     opened=nullptr;
 }
-void showTrayOverflow(HWND owner,POINT anchor,bool below,float scale,int recoveryAttempt){
+void showTrayOverflow(HWND owner,HWND source,POINT anchor,bool below,float scale,int recoveryAttempt){
     if(drawer && IsWindowVisible(drawer)){closeTrayOverflow();return;}
     closeTrayOverflow();
+    traySource=source;
     trayProblem=L"No tray icons available";
     bool resumeReplacement=false;
     HWND w=overflow();

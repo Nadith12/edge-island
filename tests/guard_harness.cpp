@@ -162,6 +162,34 @@ int wmain(int argc,wchar_t** argv){
     SendMessageW(trayControls[3],WM_KEYDOWN,VK_TAB,0);
     check(GetFocus()==trayControls[0],"Tab wraps across the tray grid");
     resetTrayControls();
+    drawer=keyboard;
+    traySource=keyboard;
+    trayContext={true,1200};
+    check(trayOverflowActive(keyboard) && !trayOverflowActive(nullptr),"only the source dock stays open for the drawer");
+    check(trayContext.keep(false,250),"a delayed UIA menu has time to appear");
+    check(trayContext.keep(true,10000) && trayContext.keep(false,10060) && trayContext.keep(true,10100),
+          "an open menu and submenu transition retain the drawer without a time limit");
+    check(!trayContext.keep(false,10250),"the hold ends once the menu closes");
+    // Drive a real Windows popup on the private desktop. The menu loop
+    // dispatches this timer before it returns from TrackPopupMenu.
+    HMENU menu=CreatePopupMenu();
+    AppendMenuW(menu,MF_STRING,1,L"Fixture action");
+    static bool heldDuringMenu=false;
+    SetForegroundWindow(keyboard);
+    trayContext={true,0};
+    UINT_PTR probe=SetTimer(nullptr,0,70,[](HWND,UINT,UINT_PTR id,DWORD){
+        KillTimer(nullptr,id);
+        drawerProc(drawer,WM_TIMER,1,0);
+        heldDuringMenu=trayOverflowActive(drawer) && trayContext.waiting;
+        EndMenu();
+    });
+    if(probe)TrackPopupMenu(menu,TPM_RETURNCMD|TPM_NONOTIFY,10,10,0,keyboard,nullptr);
+    DestroyMenu(menu);
+    check(heldDuringMenu,"a real popup suppresses tray dismissal even after the opening grace expires");
+    trayContext.until=0;
+    drawerProc(drawer,WM_TIMER,1,0);
+    check(!trayOverflowActive(keyboard) && !trayContext.waiting,"dismissing the drawer clears the dock hold");
+    drawer=traySource=nullptr;
     DestroyWindow(keyboard);
     std::printf("guard and tray: %d passed, %d failed\n",passed,failed);
     return failed?1:0;

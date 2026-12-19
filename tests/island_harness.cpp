@@ -5,12 +5,16 @@
 #include "../src/apps.h"
 #include "private_desktop.h"
 static int centreCalls{};
+static WORD sentModifier{},sentKey{};
+static void captureShellKeys(WORD modifier,WORD key){sentModifier=modifier;sentKey=key;}
+#define shellKeys captureShellKeys
 static NoticeRoute testCentre(){++centreCalls;return NoticeRoute::Shortcut;}
 #define openNotificationCentre testCentre
 #define wWinMain EdgeIslandProductionWinMain
 #include "../src/main.cpp"
 #undef wWinMain
 #undef openNotificationCentre
+#undef shellKeys
 #include "../src/monitor.h"
 
 #include <cstdio>
@@ -286,7 +290,7 @@ int main(int argc,char** argv) {
     cls.lpszClassName = L"EdgeIsland.Native";
     check(RegisterClassW(&cls) != 0, "registered the real EdgeIsland window class");
     geometry();
-    std::printf("geometry\n");
+    std::printf("geometry, primary refresh %.2f Hz\n",1000./dock.frameMs);
 
     {
         StartKeyState keys;
@@ -842,6 +846,117 @@ int main(int argc,char** argv) {
         RECT rendered{};GetWindowRect(extraDockWindow,&rendered);
         check(extraDockView.width>1 && rendered.bottom-rendered.top==LONG(std::ceil(DockHeight*extraDockView.scale)),
               "primary full screen does not block secondary dock rendering");
+        const bool wasReplacing=replacement;
+        replacement=true;
+        auto& bar=extraDockView;
+        ShowWindow(extraDockWindow,SW_SHOWNOACTIVATE);
+        POINT startPoint{LONG(32*bar.scale),LONG(32*bar.scale)};
+        ClientToScreen(extraDockWindow,&startPoint);
+        SendMessageW(extraDockWindow,WM_CONTEXTMENU,WPARAM(extraDockWindow),MAKELPARAM(startPoint.x,startPoint.y));
+        check(sentModifier==VK_LWIN && sentKey=='X',"right-click Start dispatches Win+X on a secondary dock");
+        stopPowerMenuWatch();
+        {
+            View sample(Surface::Dock);
+            for(auto area:{RECT{0,0,1920,1080},RECT{1920,3,3840,1203},RECT{-1920,0,0,1080}}){
+                sample.screen.rcWork=area;
+                for(float scale:{1.f,1.25f,1.5f}){
+                    sample.scale=scale;
+                    for(int length:{480,840}){
+                        LONG width=LONG(length*scale), center=(area.left+area.right)/2;
+                        sample.frame={center-width/2,area.bottom-LONG(56*scale),center+width/2,area.bottom};
+                        POINT pos=powerMenuPosition(sample,204,586);
+                        check(pos.x+102==sample.frame.left+std::lround(35*scale) &&
+                              pos.y+586==sample.frame.top-std::lround(5*scale),
+                              "the native menu follows the Start glyph across widths, displays and DPI");
+                    }
+                }
+            }
+            sample.frame={-1920,300,-1100,390};
+            auto corner=powerMenuPosition(sample,204,586);
+            check(corner.x==-1920 && corner.y==0,"a constrained Start menu stays inside its own work area");
+        }
+        // On the isolated desktop the test process stands in for Explorer.
+        // TrackPopupMenu creates a real system popup with its own menu loop.
+        powerMenu.source=extraDockWindow;
+        powerMenu.shell=GetCurrentProcessId();
+        powerMenu.deadline=GetTickCount64()+1500;
+        static bool moved=false;
+        HMENU native=CreatePopupMenu();
+        for(int i=1;i<=18;++i)AppendMenuW(native,MF_STRING,i,L"Menu item");
+        SetForegroundWindow(extraDockWindow);
+        UINT_PTR probe=SetTimer(nullptr,0,80,[](HWND,UINT,UINT_PTR id,DWORD){
+            KillTimer(nullptr,id);
+            auto* source=reinterpret_cast<View*>(GetWindowLongPtrW(powerMenu.source,GWLP_USERDATA));
+            if(source){
+                updatePowerMenu(*source);
+                RECT popup{};
+                if(powerMenu.popup && GetWindowRect(powerMenu.popup,&popup)){
+                    POINT target=powerMenuPosition(*source,popup.right-popup.left,popup.bottom-popup.top);
+                    moved=popup.left==target.x && popup.top==target.y;
+                }
+            }
+            EndMenu();
+        });
+        if(probe)TrackPopupMenu(native,TPM_RETURNCMD|TPM_NONOTIFY,100,100,0,extraDockWindow,nullptr);
+        DestroyMenu(native);
+        check(moved,"a live Windows popup moves from a different location to above Start");
+        updatePowerMenu(bar);
+        check(!powerMenu.source,"closing the native menu releases the dock");
+        stopPowerMenuWatch();
+        showDock(bar,false);
+        const double began=bar.phaseAt;
+        advanceDock(bar,began+50);
+        showDock(bar,false);
+        check(bar.phaseAt==began && bar.phase==DockPhase::Collapse && bar.morph<1,
+              "the 50 ms auto-hide poll cannot restart a collapse");
+        float previous=bar.morph;
+        bool monotone=true;
+        for(int ms=51;ms<=DockCollapseMs;++ms){
+            advanceDock(bar,began+ms);
+            monotone&=bar.morph<=previous && bar.morph>=0;
+            previous=bar.morph;
+        }
+        check(monotone && bar.morph==0 && bar.phase==DockPhase::Drop && bar.slide==1,
+              "the outline contracts continuously before the drop");
+        for(float scale:{1.f,1.25f,2.f}){
+            bar.scale=scale;
+            SIZE size{LONG(std::ceil(bar.width*scale)),LONG(std::ceil(bar.height*scale))};
+            std::vector<BYTE> pixels(size.cx*size.cy*4);
+            paintSurface(bar,size,pixels.data());
+            int minX=size.cx,maxX=-1,minY=size.cy,maxY=-1,count=0;
+            for(int y=0;y<size.cy;++y)for(int x=0;x<size.cx;++x){
+                if(pixels[(y*size.cx+x)*4+3]<128)continue;
+                minX=std::min(minX,x);maxX=std::max(maxX,x);
+                minY=std::min(minY,y);maxY=std::max(maxY,y);++count;
+            }
+            float diameter=DockDropDiameter*scale;
+            check(std::abs(maxX-minX+1-diameter)<2 && std::abs(maxY-minY+1-diameter)<2 &&
+                  std::abs(count/(diameter*diameter)-.7854f)<.04f && bar.hits.empty(),
+                  "the last frame is a round, non-interactive drop at each DPI");
+        }
+        const double falling=bar.phaseAt;
+        advanceDock(bar,falling+DockDropMs/2);
+        check(std::abs(bar.slide-.75f)<.001f && bar.morph==0,"a circular drop accelerates downward");
+        showDock(bar,true);
+        check(bar.phase==DockPhase::Rise && bar.phaseFrom==bar.slide,"a reversal starts at the current drop height");
+        advanceDock(bar,bar.phaseAt+DockRiseMs);
+        advanceDock(bar,bar.phaseAt+DockExpandMs);
+        check(bar.phase==DockPhase::Idle && bar.slide==1 && bar.morph==1,"reversal restores the full dock");
+        bar.scale=1.25f;
+        for(double hz:{60.,120.,144.,240.}){
+            bar.frameMs=1000./hz;
+            bar.nextFrame=0;
+            bar.pointerDirty=true;
+            tickDock(bar,100.);
+            bar.pointerDirty=true;
+            double next=tickDock(bar,101.);
+            check(std::abs(next-100.-bar.frameMs)<.0001 && bar.pointerDirty,
+                  "pointer frames coalesce to the monitor interval");
+            tickDock(bar,100.+3.5*bar.frameMs);
+            check(!bar.pointerDirty && std::abs(bar.nextFrame-100.-4*bar.frameMs)<.0001,
+                  "late frames keep the same cadence without a burst");
+        }
+        replacement=wasReplacing;
         MSG stale{};
         while (PeekMessageW(&stale, nullptr, WM_QUIT, WM_QUIT, PM_REMOVE)) {}
         proc(extraDockWindow, WM_CLOSE, 0, 0);
@@ -1423,11 +1538,13 @@ int main(int argc,char** argv) {
     }
 
     // Item 12: the island context menu is gone. Every right-click resolves to
-    // an app menu, the bell/clock menu, a capture-slot clear, or nothing.
+    // Start, an app menu, the bell/clock menu, a capture-slot clear, or nothing.
     {
         using K = Surface;
         constexpr size_t None = size_t(-1);
         constexpr int NoAction = -1;
+        check(contextTarget(K::Dock, Start, None, 4, false)==ContextTarget::PowerUserMenu &&
+              contextTarget(K::Island, Start, None, 4, false)==ContextTarget::None,"only dock Start opens the Windows power-user menu");
         check(contextTarget(K::Dock, AppFirst, 0, 4, false) == ContextTarget::AppMenu, "an app icon right-click opens the app menu");
         check(contextTarget(K::Dock, AppFirst + 3, 3, 4, false) == ContextTarget::AppMenu, "the last app icon opens the app menu");
         check(contextTarget(K::Dock, AppFirst + 4, 4, 4, false) == ContextTarget::None, "an empty app slot raises nothing");
