@@ -32,7 +32,7 @@ bool copyFiles(const std::vector<Path>& files);
 void addFiles(const std::vector<Path>& files);
 void dragFile(const Path& path);
 std::vector<Path> pickFiles(HWND owner,bool multiple);
-Path pickFolder(HWND owner,const Path& current);
+Path pickFolder(HWND owner,const Path& current,const wchar_t* title=L"Choose a capture folder");
 std::shared_ptr<Gdiplus::Bitmap> captureScreen(int display=-1);
 bool copyImage(std::shared_ptr<Gdiplus::Bitmap> image);
 Path saveImage(std::shared_ptr<Gdiplus::Bitmap> image);

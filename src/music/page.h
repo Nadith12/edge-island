@@ -1,12 +1,15 @@
 #pragma once
 
 #include "music.h"
+#include "downloads.h"
 
 // The island's Music page (still the Network tab slot internally) owns the
 // player's page state, starts the pane lazily (hidden), and exposes the actions
 // the page draws. It is deliberately UI-agnostic: the island paints the page in
 // cards.inl, while the pane and library stay in the engine.
 namespace music::ui {
+struct PlaylistOrder;
+enum class PlaylistEdit { Move, Pin, Unpin, Archive, Restore };
 
 // The page keeps the island's 400 px card width. The height is measured content:
 // the blurred now-playing card, the YouTube volume row, and five roller rows.
@@ -59,6 +62,13 @@ struct State {
     library::Store library;
     bool paneAlive{};
     bool paneVisible{};
+    bool localPlayback{}, localVideo{}, folderChosen{};
+    std::wstring localArt;
+    std::shared_ptr<const std::vector<downloads::Status>> copies;
+    const downloads::Status* copy(const std::wstring& id) const {
+        if (copies) for (const auto& item : *copies) if (item.playlist.id == id) return &item;
+        return nullptr;
+    }
     bool starting{};
     bool syncing{};
     bool shufflePending{}, repeatPending{};
@@ -74,6 +84,12 @@ struct State {
     // clicking the centred row starts that playlist.
     int selected{};
     std::wstring selectedId;
+    std::shared_ptr<const PlaylistOrder> order;
+    std::shared_ptr<const std::vector<Playlist>> sourceRows;
+    int pinnedCount{}, archivedCount{};
+    bool showingArchive{};
+    std::wstring mainSelection;
+    void applyOrder();
     void refreshLibrary(library::Store next);
 };
 
@@ -95,9 +111,11 @@ void shutdown();
 void open();
 // Called from the island's one-second card timer while any island shows the
 // player page. Reads the player only; painting uses the cached state.
-void tick();
+void tick(bool keepPolling = true);
 
 bool scroll(int delta);
+bool editPlaylist(const std::wstring& id, PlaylistEdit edit, const std::wstring& destination = {});
+void toggleArchive();
 void syncNow();
 // True once a page operation has consumed its visible budget. Kept pure so the
 // deadline is testable without starting Brave or waiting eight real seconds.
@@ -106,6 +124,9 @@ bool checkTimedOut(bool active, ULONGLONG started, ULONGLONG now);
 // never hide a library the page already has on disk.
 void showCached();
 void playIndex(int index);
+void playOnlineOnce(const Playlist& playlist);
+void refreshDownloads();
+void message(std::wstring text);
 void transport(Transport command);
 // Seeks the pane's own player to a fraction of the current track. The page
 // paints the target time during the drag; this sends the one seek on release.

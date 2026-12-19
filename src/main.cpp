@@ -14,6 +14,7 @@
 #include "preview.h"
 #include "version.h"
 #include "music/page.h"
+#include "music/local-player.h"
 #include <dwmapi.h>
 #include <shellscalingapi.h>
 #pragma comment(lib,"shcore.lib")
@@ -62,6 +63,15 @@ struct View {
     bool hint{}, reveal{}, topHoverPending{}, openedFromEdge{}, playerPanePinned{};
     int pressed{}, hot{};
     int playerFocus{}, wheelRemainder{}, playlistCount{}, rollerSlots{};
+    music::Playlist downloadPlaylist;
+    bool choosingFormat{};
+    int downloadIssue{-1};
+    std::array<music::Playlist,5> drawnPlaylists{};
+    int drawnSelection{};
+    std::wstring pressedPlaylistId;
+    int moveFrom{-1},moveTo{-1};
+    float moveY{};
+    std::wstring moveTarget;
     float rollerTop{}, rollerHeight{}, thumbTop{}, thumbHeight{}, thumbGrip{};
     int sliderPreview{-1}, brightness{-1};
     int pageIndex{};
@@ -145,6 +155,7 @@ struct PlayerArtwork {
     std::wstring title, artist, videoId;
     std::shared_ptr<Bitmap> cover, backdrop;
     std::weak_ptr<Bitmap> previousCover;
+    std::wstring file;
 
     bool matches(const music::Track& track) const {
         return track.has && title == track.title && artist == track.artist &&
@@ -190,6 +201,7 @@ void dismiss();
 void hideIslandHint(View& v);
 void hideIslandHints();
 void renderIslands();
+void playlistMenu(View&,const music::Playlist&,POINT);
 void syncIslands();
 bool anyIslandOpen();
 void focusIsland(View& v);
@@ -402,6 +414,7 @@ void drawCover(Canvas& c,float x,float y,float size,float alpha=1.f,Bitmap* imag
         c.g.Restore(saved);
     }else c.glyph(0xe8d6,x,y,size,size,size*.47f,tone(white));
 }
+void makeArtwork(Bitmap& original,std::shared_ptr<Bitmap>& resultCover,std::shared_ptr<Bitmap>& resultBackdrop);
 void loadCover(){
     if(sourceId!=state.media.source){
         sourceIcon.reset();sourceId=state.media.source;
@@ -420,13 +433,16 @@ void loadCover(){
     stream.Attach(SHCreateMemStream(lastArt->data(),UINT(lastArt->size())));
     if(!stream) return;
     Bitmap original(stream.Get());
+    makeArtwork(original,cover,backdrop);
+}
+void makeArtwork(Bitmap& original,std::shared_ptr<Bitmap>& resultCover,std::shared_ptr<Bitmap>& resultBackdrop){
     if(original.GetLastStatus()!=Ok || !original.GetWidth() || !original.GetHeight()) return;
     int side=int(std::min(original.GetWidth(),original.GetHeight()));
     int sx=(int(original.GetWidth())-side)/2, sy=(int(original.GetHeight())-side)/2;
     int res=std::min(side,384);
-    cover=std::make_shared<Bitmap>(res,res,PixelFormat32bppPARGB);
+    resultCover=std::make_shared<Bitmap>(res,res,PixelFormat32bppPARGB);
     {
-        Graphics art(cover.get());art.SetInterpolationMode(InterpolationModeHighQualityBicubic);
+        Graphics art(resultCover.get());art.SetInterpolationMode(InterpolationModeHighQualityBicubic);
         art.DrawImage(&original,Rect(0,0,res,res),sx,sy,side,side,UnitPixel);
     }
     // Sample the cover once per track, then Gaussian-blur both axes with extended edges.
@@ -444,15 +460,22 @@ void loadCover(){
         for(int k=-radius;k<=radius;++k){auto p=pass?a[std::clamp(y+k,0,bh-1)*bw+x]:a[y*bw+std::clamp(x+k,0,bw-1)];
             float weight=weights[k+radius];v.r+=p.r*weight;v.g+=p.g*weight;v.b+=p.b*weight;}
         b[y*bw+x]=v;}a.swap(b);}
-    backdrop=std::make_shared<Bitmap>(bw,bh,PixelFormat32bppPARGB);
+    resultBackdrop=std::make_shared<Bitmap>(bw,bh,PixelFormat32bppPARGB);
     for(int y=0;y<bh;++y)for(int x=0;x<bw;++x){auto v=a[y*bw+x];float gain=.70f-.39f*y/(bh-1);
-        backdrop->SetPixel(x,y,Color(255,BYTE(v.r*gain),BYTE(v.g*gain),BYTE(v.b*gain)));}
+        resultBackdrop->SetPixel(x,y,Color(255,BYTE(v.r*gain),BYTE(v.g*gain),BYTE(v.b*gain)));}
 
 }
-void updatePlayerArtwork(const music::Track& track){
+void updatePlayerArtwork(const music::Track& track,const std::wstring& file={}){
     // Windows can withdraw or switch its media session on pause. Keep one
     // matching artwork pair for the built-in player while its track survives.
     if(!track.has) return;
+    if(!file.empty()){
+        if(playerArtwork.matches(track) && playerArtwork.file==file)return;
+        playerArtwork={track.title,track.artist,track.videoId,{},{},{},file};
+        Bitmap original(file.c_str());
+        makeArtwork(original,playerArtwork.cover,playerArtwork.backdrop);
+        return;
+    }
     const bool sameTrack=playerArtwork.matches(track);
     const bool sameMetadata=playerArtwork.title==track.title && playerArtwork.artist==track.artist;
     if(!sameTrack){
@@ -467,6 +490,10 @@ void updatePlayerArtwork(const music::Track& track){
         playerArtwork.cover=cover;
         playerArtwork.backdrop=backdrop;
     }
+}
+void refreshPlayerArtwork(){
+    const auto player=music::ui::state();
+    updatePlayerArtwork(player.track,player.localArt);
 }
 int visibleApps(const View& v){return std::min(int(apps.size()),v.limit);}
 float dockWidth(const View& v){return 62.f+docklayout::systemSpan(dockMetrics())+44.f*(visibleApps(v)+(int(apps.size())>v.limit))+v.progress*(wave ? 18.f : 0.f);}
@@ -1982,11 +2009,94 @@ void movePlaylistThumb(View& v,float y){
     if(music::ui::scroll(target-music::ui::state().selected))render(v);
 }
 
+void playlistMenu(View& v,const music::Playlist& row,POINT point){
+    using music::ui::PlaylistEdit;
+    const auto id=row.id;
+    const auto player=music::ui::state();
+    const auto& rows=player.library.lists();
+    auto found=std::find_if(rows.begin(),rows.end(),[&](const auto& p){return p.id==id;});
+    if(found==rows.end())return;
+    const int index=int(found-rows.begin());
+    const bool pinned=index<player.pinnedCount;
+    HMENU menu=CreatePopupMenu();
+    if(!menu)return;
+    enum { Pin=1,Up,Down,Archive,ViewArchive };
+    if(!player.showingArchive){
+        AppendMenuW(menu,MF_STRING,Pin,pinned?L"Unpin playlist":L"Pin to top");
+        const int first=pinned?0:player.pinnedCount;
+        const int last=pinned?player.pinnedCount:int(rows.size());
+        AppendMenuW(menu,MF_STRING|(index==first?MF_GRAYED:0),Up,L"Move up");
+        AppendMenuW(menu,MF_STRING|(index+1==last?MF_GRAYED:0),Down,L"Move down");
+        AppendMenuW(menu,MF_SEPARATOR,0,nullptr);
+    }
+    AppendMenuW(menu,MF_STRING,Archive,player.showingArchive?L"Restore playlist":L"Archive playlist");
+    if(player.archivedCount)AppendMenuW(menu,MF_STRING,ViewArchive,player.showingArchive?L"Back to playlists":L"View archive");
+    menuOpen=true;
+    const int choice=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_RIGHTBUTTON,point.x,point.y,0,v.hwnd,nullptr);
+    DestroyMenu(menu);menuOpen=false;
+    if(choice==Pin)music::ui::editPlaylist(id,pinned?PlaylistEdit::Unpin:PlaylistEdit::Pin);
+    if(choice==Archive)music::ui::editPlaylist(id,player.showingArchive?PlaylistEdit::Restore:PlaylistEdit::Archive);
+    if(choice==ViewArchive)music::ui::toggleArchive();
+    if(choice==Up || choice==Down){
+        const int target=index+(choice==Up?-1:1);
+        if(target>=0 && target<int(rows.size()))music::ui::editPlaylist(id,PlaylistEdit::Move,rows[target].id);
+    }
+    v.hot=v.playerFocus=0;settleMusicDragHover();renderIslands();
+}
+
+void cancelPlaylistMove(View& v){
+    KillTimer(v.hwnd,PlaylistScrollTimer);
+    v.moveFrom=v.moveTo=-1;
+    v.moveTarget.clear();
+    v.pressedPlaylistId.clear();
+    v.pressed=0;
+    if(GetCapture()==v.hwnd)ReleaseCapture();
+    settleMusicDragHover();render(v);
+}
+
+void previewPlaylistMove(View& v,float y,bool timer=false){
+    if(!playlistHandle(v.pressed) || v.pressedPlaylistId.empty())return;
+    const auto p=music::ui::state();
+    const auto& rows=p.library.lists();
+    if(p.showingArchive || v.pageIndex!=int(Page::Network) || !v.playlistCount ||
+       int(rows.size())!=v.playlistCount){cancelPlaylistMove(v);return;}
+    if(v.moveFrom<0){
+        if(std::abs(y-pressPoint.y/v.scale)<4.f)return;
+        const auto from=std::find_if(rows.begin(),rows.end(),[&](const auto& row){return row.id==v.pressedPlaylistId;});
+        if(from==rows.end()){cancelPlaylistMove(v);return;}
+        v.moveFrom=int(from-rows.begin());
+        v.hot=0;
+        KillTimer(v.hwnd,Collapse);
+    }
+    if(v.moveFrom>=int(rows.size()) || rows[v.moveFrom].id!=v.pressedPlaylistId){cancelPlaylistMove(v);return;}
+    const bool pinned=v.moveFrom<p.pinnedCount;
+    const int first=pinned?0:p.pinnedCount, last=(pinned?p.pinnedCount:int(rows.size()))-1;
+    v.moveY=y;
+    int slot=0;
+    float nearest=FLT_MAX;
+    for(const auto& h:v.hits)if(h.action>=PlayerRowFirst){
+        const float d=std::abs(y-h.rect.Y-h.rect.Height*.5f);
+        if(d<nearest){nearest=d;slot=h.action-PlayerRowFirst-v.drawnSelection;}
+    }
+    const int direction=y<v.rollerTop+12?-1:y>v.rollerTop+v.rollerHeight-12?1:0;
+    int target=std::clamp(p.selected+slot,first,last);
+    if(direction && target+direction>=first && target+direction<=last){
+        if(timer && music::ui::scroll(direction))target+=direction;
+        if(!timer)SetTimer(v.hwnd,PlaylistScrollTimer,195,nullptr);
+    }else KillTimer(v.hwnd,PlaylistScrollTimer);
+    if(target!=v.moveTo){
+        v.moveTo=target;v.moveTarget=rows[target].id;
+        render(v);
+    }
+    SetCursor(LoadCursor(nullptr,IDC_SIZENS));
+}
+
 bool playerKey(View& v,WPARAM key){
     const auto player=music::ui::state();
     std::vector<int> actions;
     for(const auto& h:v.hits){
-        if(h.action<PlayerPrevious || h.action==PlayerScrollbar)continue;
+        if((h.action<PlayerPrevious && h.action!=PlayerArchive) || h.action==PlayerScrollbar)continue;
+        if(downloadAction(h.action) && h.action!=PlayerDownloadFirst+2)continue;
         const int action=h.action>=PlayerRowFirst?PlayerRowFirst:h.action;
         if(std::find(actions.begin(),actions.end(),action)==actions.end())actions.push_back(action);
     }
@@ -1997,8 +2107,11 @@ bool playerKey(View& v,WPARAM key){
         int index=focus==actions.end()?(backwards?0:-1):int(focus-actions.begin());
         const int size=int(actions.size());
         v.playerFocus=actions[(index+(backwards?-1:1)+size)%size];
-    }else if((!v.playerFocus || v.playerFocus==PlayerRowFirst) && v.playlistCount>0){
-        if(key==VK_RETURN || key==VK_SPACE)music::ui::playIndex(player.selected);
+    }else if((!v.playerFocus || v.playerFocus==PlayerRowFirst || downloadAction(v.playerFocus)) && v.playlistCount>0){
+        if(key==VK_RETURN || key==VK_SPACE){
+            if(downloadAction(v.playerFocus)){cardAction(v.playerFocus);return true;}
+            music::ui::playIndex(player.selected);
+        }
         else{
             int delta;
             switch(key){
@@ -2009,7 +2122,7 @@ bool playerKey(View& v,WPARAM key){
             }
             music::ui::scroll(delta);
         }
-        v.playerFocus=PlayerRowFirst;
+        if(!downloadAction(v.playerFocus))v.playerFocus=PlayerRowFirst;
     }else if(focus!=actions.end() && (v.playerFocus==PlayerVolume || v.playerFocus==PlayerSeek)){
         if(key!=VK_LEFT && key!=VK_RIGHT)return false;
         const int direction=key==VK_RIGHT?1:-1;
@@ -2022,6 +2135,7 @@ bool playerKey(View& v,WPARAM key){
 
 void playerContextMenu(View& v,POINT screenPoint){
     const auto p=music::ui::state();
+    const auto playlists=v.drawnPlaylists;
     HMENU menu=CreatePopupMenu();
     if(!menu)return;
     const auto add=[&](int action,const std::wstring& label){
@@ -2031,7 +2145,7 @@ void playerContextMenu(View& v,POINT screenPoint){
     std::vector<int> added;
     for(const auto& h:v.hits){
         const int id=h.action;
-        if(id<PlayerPrevious || id==PlayerScrollbar || std::find(added.begin(),added.end(),id)!=added.end())continue;
+        if((id<PlayerPrevious && id!=PlayerArchive) || id==PlayerScrollbar || std::find(added.begin(),added.end(),id)!=added.end())continue;
         added.push_back(id);
         if(id>=PlayerRowFirst){
             const int index=id-PlayerRowFirst;
@@ -2039,12 +2153,17 @@ void playerContextMenu(View& v,POINT screenPoint){
             std::wstring title=p.library.lists()[index].title;
             for(size_t i=0;(i=title.find(L'&',i))!=title.npos;i+=2)title.insert(i,1,L'&');
             add(id,L"Play "+title);
+        }else if(downloadAction(id)){
+            const auto& row=playlists[id-PlayerDownloadFirst];
+            if(!row.id.empty())add(id,playerControlLabel(id,p)+L" — "+row.title);
         }else if(id==PlayerVolume){
             add(VolumeDown,L"Volume down 5%");add(VolumeUp,L"Volume up 5%");
         }else if(id==PlayerSeek){
             add(SeekBack,L"Back 5 seconds");add(SeekAhead,L"Forward 5 seconds");
         }else add(id,playerControlLabel(id,p));
     }
+    if(std::find(added.begin(),added.end(),DownloadLocation)==added.end())
+        add(DownloadLocation,playerControlLabel(DownloadLocation,p));
     menuOpen=true;
     const int chosen=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_RIGHTBUTTON,screenPoint.x,screenPoint.y,0,v.hwnd,nullptr);
     DestroyMenu(menu);menuOpen=false;
@@ -2053,6 +2172,11 @@ void playerContextMenu(View& v,POINT screenPoint){
     if(chosen==VolumeDown || chosen==VolumeUp)music::ui::setVolume(std::clamp(now.flags.volume+(chosen==VolumeUp?5:-5),0,100));
     else if(chosen==SeekBack || chosen==SeekAhead){
         if(now.track.duration>0)music::ui::seek((now.track.position+(chosen==SeekAhead?5:-5))/now.track.duration);
+    }else if(downloadAction(chosen)){
+        manageDownload(v,playlists[chosen-PlayerDownloadFirst]);
+        render(v);
+    }else if(chosen==DownloadLocation){
+        downloadCommand(v,chosen);renderIslands();
     }else if(chosen>=PlayerRowFirst){
         const auto& wanted=p.library.lists()[chosen-PlayerRowFirst].id;
         const auto& rows=now.library.lists();
@@ -2144,6 +2268,7 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
                 }
                 return 0;
             }
+            if(playlistHandle(v->pressed))return 0;
             int delta=GET_WHEEL_DELTA_WPARAM(wp)>0?-1:1;
             if(page==Page::Clips)clipOffset+=delta;else if(page==Page::Notices)noticeOffset+=delta;
             else if(page==Page::Shelf)shelfIndex+=delta;else if(page==Page::Network){
@@ -2183,8 +2308,22 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
             music::runtime::showPane();
         }else music::ui::requestVideo(hwnd);
         return 0;}
+    case music::local::ReturnMessage:
+        focusIsland(*v);
+        v->openedFromEdge=true;
+        v->hint=v->reveal=false;
+        v->started=0;
+        v->goal=v->progress=1;
+        selectPage(Page::Network);
+        render(*v);return 0;
+    case music::downloads::ChangedMessage:
+        music::ui::refreshDownloads();
+        renderIslands();return 0;
     case music::ui::ChangedMessage:
-        updatePlayerArtwork(music::ui::state().track);
+        music::ui::tick(false);
+        [[fallthrough]];
+    case music::local::ChangedMessage:
+        refreshPlayerArtwork();
         renderIslands();return 0;
     case content::Changed:
         for(auto& n:instruments::takeNotices())content::notice(std::move(n.title),std::move(n.body),std::move(n.logo),std::move(n.action));
@@ -2205,6 +2344,7 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
     case WM_CLIPBOARDUPDATE:if(v==&island){clipRetries=0;SetTimer(hwnd,ClipCapture,ClipDelay,nullptr);}return 0;
     case WM_MOUSEMOVE:{
         if(v->kind==Surface::Island)focusIsland(*v);
+        if(playlistHandle(v->pressed)){previewPlaylistMove(*v,y);return 0;}
         if(v->kind==Surface::Island && v->pressed==ShelfDrag && !startingDrag && !content::shelf.empty() &&
            (abs(GET_X_LPARAM(lp)-pressPoint.x)>6 || abs(GET_Y_LPARAM(lp)-pressPoint.y)>6)){
             auto path=content::shelf[shelfIndex];v->pressed=0;ReleaseCapture();startingDrag=true;content::dragFile(path);startingDrag=false;return 0;
@@ -2242,7 +2382,7 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
         // only needs a new frame when the pointer changes hit targets.
         if(v->kind==Surface::Island && (page==Page::Network || page==Page::Music) && !controlsTab && v->hot!=previousHot)
             render(*v);
-        SetCursor(LoadCursor(nullptr,v->hot?IDC_HAND:IDC_ARROW)); return 0;
+        SetCursor(LoadCursor(nullptr,playlistHandle(v->hot) && v->hot<PlayerMoreFirst?IDC_SIZENS:v->hot?IDC_HAND:IDC_ARROW)); return 0;
     }
     case WM_MOUSELEAVE:{
         if(v->kind==Surface::Dock)preview::left();
@@ -2250,13 +2390,16 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
             && !v->controlsPage && v->hot!=None;
         v->tracking=false;v->hot=0;v->pointer=-1000;KillTimer(hwnd,HoverOpen);
         if(clearPlayerHover)render(*v);
-        if(v->kind==Surface::Island && (musicDrag!=MusicDrag::None||playerSeekDrag||playerVolumePreview>=0)) KillTimer(hwnd,Collapse);
+        if(v->kind==Surface::Island && (playlistHandle(v->pressed)||musicDrag!=MusicDrag::None||playerSeekDrag||playerVolumePreview>=0)) KillTimer(hwnd,Collapse);
         else if(v!=&panel) SetTimer(hwnd,Collapse,200,nullptr);
         return 0;}
     case WM_LBUTTONDOWN:
         if(v->kind==Surface::Island)focusIsland(*v);
         pressPoint={GET_X_LPARAM(lp),GET_Y_LPARAM(lp)};
         v->pressed=v->at(x,y);
+        v->pressedPlaylistId.clear();
+        if(v->kind==Surface::Island && page==Page::Network)
+            if(const auto* row=drawnPlaylist(*v,v->pressed))v->pressedPlaylistId=row->id;
         pressedNoticeSerial=v->kind==Surface::Island?noticePressSerial(*v):0;
         v->playerFocus=0;
         if(v->pressed==PlayerScrollbar){
@@ -2284,6 +2427,21 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
         }
         return 0;
     case WM_LBUTTONUP:{
+        if(playlistHandle(v->pressed)){
+            const int pressed=v->pressed;
+            const auto id=v->pressedPlaylistId,target=v->moveTarget;
+            const bool moving=v->moveFrom>=0;
+            const bool tap=!moving && pressed==v->at(x,y);
+            cancelPlaylistMove(*v);
+            if(moving && id!=target && !target.empty()){
+                music::ui::editPlaylist(id,music::ui::PlaylistEdit::Move,target);
+                renderIslands();
+            }else if(tap){
+                const auto* row=drawnPlaylist(*v,pressed);
+                if(row && row->id==id)cardAction(pressed);
+            }
+            return 0;
+        }
         if(v->pressed==PlayerScrollbar){
             movePlaylistThumb(*v,y);v->pressed=0;if(GetCapture()==hwnd)ReleaseCapture();render(*v);return 0;
         }
@@ -2301,6 +2459,16 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
             settleMusicDragHover();renderIslands();pressedNoticeSerial=0;return 0;
         }
         int pressed=v->pressed; v->pressed=0; if(GetCapture()==hwnd) ReleaseCapture();
+        if(!v->pressedPlaylistId.empty()){
+            const auto* row=drawnPlaylist(*v,pressed);
+            const bool matches=row && row->id==v->pressedPlaylistId;
+            const auto snapshot=music::ui::state();
+            const auto& rows=snapshot.library.lists();
+            const int index=pressed>=PlayerRowFirst?pressed-PlayerRowFirst:
+                snapshot.selected+pressed-PlayerDownloadFirst-2;
+            if(!matches || index<0 || index>=int(rows.size()) || rows[index].id!=v->pressedPlaylistId)pressed=0;
+            v->pressedPlaylistId.clear();
+        }
         bool dragged=noticeDragged(pressed,GET_X_LPARAM(lp),GET_Y_LPARAM(lp));
         if(pressed && !dragged && (pressed==v->at(x,y) || pressed==Volume || pressed==Brightness || pressed==BrightnessBar))
             invoke(*v,pressed,x,y);
@@ -2309,6 +2477,7 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
         return 0;
     }
     case WM_CAPTURECHANGED:{
+        if(playlistHandle(v->pressed)){cancelPlaylistMove(*v);return 0;}
         if(playerSeekDrag)cancelPlayerSeek();
         if(musicDrag!=MusicDrag::None)cancelMusicDrag();
         const bool cancelledVolume=v->kind==Surface::Island && v->pressed==PlayerVolume && playerVolumePreview>=0;
@@ -2322,6 +2491,9 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
         if(v->kind==Surface::Island && page==Page::Network && !controlsTab && v->goal==1){
             POINT pt{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)};
             if(keyboardContext(lp)){pt={int(v->width*v->scale/2),int(music::ui::TransportY*v->scale)};ClientToScreen(hwnd,&pt);}
+            POINT local=pt;ScreenToClient(hwnd,&local);
+            const int action=keyboardContext(lp)?PlayerRowFirst+v->drawnSelection:v->at(local.x/v->scale,local.y/v->scale);
+            if(const auto* row=drawnPlaylist(*v,action)){playlistMenu(*v,*row,pt);return 0;}
             playerContextMenu(*v,pt);return 0;
         }
         // The keyboard menu key sends (-1,-1); a mouse right-click sends screen
@@ -2349,7 +2521,14 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
         if(v->kind==Surface::Island)focusIsland(*v);
         if(typingCity && v->kind==Surface::Island)return DefWindowProcW(hwnd,msg,wp,lp);
                 if(wp==VK_ESCAPE){
+            if(playlistHandle(v->pressed)){cancelPlaylistMove(*v);return 0;}
+            if(v->kind==Surface::Island && page==Page::Network && v->downloadPlaylist.id.empty() && music::ui::state().showingArchive){
+                cardAction(PlayerArchive);return 0;
+            }
             if(playerSeekDrag){cancelPlayerSeek();return 0;}
+            if(v->kind==Surface::Island && page==Page::Network && !v->downloadPlaylist.id.empty()){
+                v->downloadPlaylist={};v->playerFocus=0;render(*v);return 0;
+            }
             if(musicDrag!=MusicDrag::None){cancelMusicDrag();return 0;}
             if(capturePick!=CapturePick::None){capturePick=CapturePick::None;renderIslands();return 0;}
             if(v->pressed){v->pressed=0;v->sliderPreview=-1;if(GetCapture()==hwnd)ReleaseCapture();render(*v);}
@@ -2361,6 +2540,7 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
         return 0;
     case WM_TIMER:
         switch(wp){
+        case PlaylistScrollTimer:previewPlaylistMove(*v,v->moveY,true);break;
         case CardPulse:pulseCard();break;
         case FocusEnd:KillTimer(hwnd,FocusEnd);deadline=0;content::notice(breakTime?L"Break complete":L"Focus session complete",breakTime?L"Ready for another session":L"Time for a five-minute break");breakTime=!breakTime;timerSeconds=(breakTime?5:minutes)*60;MessageBeep(MB_OK);renderIslands();break;
         case MusicDragPoll:pollMusicDrag();break;
@@ -2382,7 +2562,7 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
                 if(v->playerPanePinned && music::ui::paneKeepsIslandOpen())break;
                 POINT pt{};if(GetCursorPos(&pt) && topCenter(*v,pt))break;
             }
-            if(!v->tracking && musicDrag==MusicDrag::None && v->pressed!=PlayerScrollbar && !playerSeekDrag && playerVolumePreview<0 && !menuOpen &&
+            if(!v->tracking && musicDrag==MusicDrag::None && !playlistHandle(v->pressed) && v->pressed!=PlayerScrollbar && !playerSeekDrag && playerVolumePreview<0 && !menuOpen &&
                !modalCard && !startingDrag && !typingCity &&
                !(v->kind==Surface::Island && panel.visible && isSettings && panel.device==v->device)){
                 if(v->kind==Surface::Island)capturePick=CapturePick::None;
@@ -2445,7 +2625,7 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
             else if(view.device==state.controls.brightnessSource)view.brightness=state.controls.brightness;
         };
         syncBrightness(island);for(auto& i:extraIslands)syncBrightness(*i);syncBrightness(panel);
-        }loadCover();updatePlayerArtwork(music::ui::state().track);syncElapsed();renderDocks();renderIslands();render(panel);return 0;
+        }loadCover();refreshPlayerArtwork();syncElapsed();renderDocks();renderIslands();render(panel);return 0;
     case appmenu::Closed:menuOpen=false;renderDocks();renderIslands();return 0;
     case ForegroundChanged:refreshFront();music::ui::foregroundChanged(reinterpret_cast<HWND>(wp));return 0;
     case TrayMessage:if(lp==WM_RBUTTONUP || lp==WM_LBUTTONUP) showNotificationMenu(dock);return 0;

@@ -1679,6 +1679,68 @@ int main(int argc,char** argv) {
                 };
                 const float railX=(playerView.width-music::ui::PageWidth)*.5f+381;
                 const float top=playerView.rollerTop;
+                {
+                    auto spot=[&](int action){
+                        for(const auto& h:playerView.hits)if(h.action==action)
+                            return pointerAt(h.rect.X+h.rect.Width/2,h.rect.Y+h.rect.Height/2);
+                        return LPARAM(0);
+                    };
+                    const auto priorPlay=music::ui::testPlayIndex();
+                    auto startMove=[&](int action,LPARAM dest){
+                        SendMessageW(playerWindow,WM_LBUTTONDOWN,MK_LBUTTON,spot(action));
+                        SendMessageW(playerWindow,WM_MOUSEMOVE,MK_LBUTTON,dest);
+                    };
+                    // This standalone fixture is outside the application's renderIslands list.
+                    auto drop=[&](LPARAM pos){SendMessageW(playerWindow,WM_LBUTTONUP,0,pos);render(playerView);};
+                    const auto down=spot(PlayerRowFirst+1);
+                    startMove(PlayerGripFirst+2,down);
+                    check(playerView.moveTo==1 && playerView.drawnPlaylists[3].id==L"0" &&
+                          music::ui::state().library.lists()[0].id==L"0","grip previews movement before drop");
+                    drop(down);
+                    check(music::ui::state().library.lists()[1].id==L"0" && GetCapture()!=playerWindow,
+                          "dragging the dotted grip commits the row by ID");
+                    const auto up=spot(PlayerRowFirst);
+                    startMove(PlayerMoreFirst+2,up);drop(up);
+                    check(music::ui::state().library.lists()[0].id==L"0" && music::ui::testPlayIndex()==priorPlay,
+                          "the right handle reorders upward without starting playback");
+                    const auto edge=pointerAt(railX-50,top+144);
+                    startMove(PlayerGripFirst+2,edge);
+                    SendMessageW(playerWindow,WM_TIMER,PlaylistScrollTimer,0);
+                    SendMessageW(playerWindow,WM_TIMER,PlaylistScrollTimer,0);
+                    check(playerView.moveTo>=4,"holding the grip at the edge scrolls past the original rows");
+                    SendMessageW(playerWindow,WM_KEYDOWN,VK_ESCAPE,0);
+                    check(music::ui::state().library.lists()[0].id==L"0" && playerView.moveFrom==-1 &&
+                          GetCapture()!=playerWindow,"Escape cancels a drag without saving a move");
+                    using music::ui::PlaylistEdit;
+                    music::ui::testSetState(preview);
+                    music::ui::editPlaylist(L"20",PlaylistEdit::Pin);
+                    music::ui::editPlaylist(L"18",PlaylistEdit::Pin);
+                    music::ui::editPlaylist(L"19",PlaylistEdit::Archive);
+                    check(music::ui::editPlaylist(L"20",PlaylistEdit::Move,L"18") &&
+                          !music::ui::editPlaylist(L"20",PlaylistEdit::Move,L"21"),
+                          "pinned rows reorder together and stay above ordinary rows");
+                    music::ui::scroll(1);
+                    render(playerView);
+                    check(spot(PlayerArchive) && music::ui::state().archivedCount==1,"archive is accessible after hiding a playlist");
+                    auto saveOrderFrame=[&](const wchar_t* path){
+                        if(!GetEnvironmentVariableW(L"EDGEISLAND_PLAYER_PREVIEW",nullptr,0))return;
+                        Bitmap image(624,564,PixelFormat32bppPARGB);
+                        {Graphics g(&image);g.Clear(Color(shellBackground));g.SetSmoothingMode(SmoothingModeAntiAlias);
+                         g.ScaleTransform(1.5f,1.5f);Canvas canvas{g};playerView.hits.clear();drawCard(canvas);}
+                        CLSID png{};CLSIDFromString(L"{557cf406-1a04-11d3-9a73-0000f81ef32e}",&png);
+                        check(image.Save(path,&png)==Ok,"saved playlist organization preview");
+                    };
+                    saveOrderFrame(L"work/playlist-order.png");
+                    cardAction(PlayerArchive);render(playerView);
+                    check(music::ui::state().showingArchive && playerView.drawnPlaylists[2].id==L"19" &&
+                          !spot(PlayerGripFirst+2),"archive displays only archived rows");
+                    saveOrderFrame(L"work/playlist-archive.png");
+                    auto restoreAt=spot(PlayerMoreFirst+2);
+                    SendMessageW(playerWindow,WM_LBUTTONDOWN,MK_LBUTTON,restoreAt);drop(restoreAt);
+                    check(!music::ui::state().showingArchive && !music::ui::state().archivedCount &&
+                          music::ui::state().selectedId==L"19","restoring the last archived row returns to its original location");
+                    music::ui::testSetState(longList);render(playerView);
+                }
                 check(playerView.at(railX,top+4)==PlayerScrollbar && playerView.thumbHeight>=18,
                       "long lists reserve a hit-testable scrollbar outside the rows");
                 POINT wheelPoint{int(railX*playerView.scale),int((top+5)*playerView.scale)};
@@ -1890,6 +1952,9 @@ int main(int argc,char** argv) {
         check(playerHit(PlayerRowFirst + 1) && playerHit(PlayerRowFirst + 3),
               "a signed-out page keeps three roller rows around its sign-in rows");
         check(!playerHit(PlayerRowFirst + 4), "the roller does not paint through the sign-in rows");
+        check(playerHit(PlayerDownloadFirst+1) && playerHit(PlayerDownloadFirst+2) &&
+              playerHit(PlayerDownloadFirst+3) && !playerHit(PlayerDownloadFirst),
+              "the three-row roller gives each visible playlist a distinct save button");
         check(PlayerPrevious > NoticeBannerOpen && int(PlayerGetBrave) < int(ToastAllowFirst),
               "the player's fixed controls keep clear of the notice and toast menu ids");
         {
@@ -1940,6 +2005,111 @@ int main(int argc,char** argv) {
             check(outer && !playerHit(PlayerRowFirst + 5), "the full roller exposes exactly five playlist rows");
             check(!overflow, "the five rows and every control stay inside the 376 px page");
             check(below, "the five-row page also stays below the tab strip");
+
+            for(int i=0;i<5;++i){
+                const auto arrow=std::find_if(island.hits.begin(),island.hits.end(),
+                    [i](const Hit& h){return h.action==PlayerDownloadFirst+i;});
+                const auto* row=drawnPlaylist(island,PlayerDownloadFirst+i);
+                check(arrow!=island.hits.end() && arrow->rect.Width>=32 && row &&
+                      row->id==five.library.lists()[i].id &&
+                      island.at(arrow->rect.X-1,arrow->rect.Y+10)==PlayerRowFirst+i &&
+                      island.at(arrow->rect.X+2,arrow->rect.Y+10)==PlayerDownloadFirst+i,
+                      "adjacent play and download hit targets resolve to the same playlist");
+            }
+            auto drawDownload=[&](const wchar_t* preview){
+                music::ui::testSetState(five);
+                island.hits.clear();
+                Bitmap frame(624,564,PixelFormat32bppPARGB);
+                {
+                    Graphics g(&frame);g.Clear(Color(shellBackground));g.SetSmoothingMode(SmoothingModeAntiAlias);
+                    g.ScaleTransform(1.5f,1.5f);Canvas pageCanvas{g};drawCard(pageCanvas);
+                }
+                if(preview && GetEnvironmentVariableW(L"EDGEISLAND_PLAYER_PREVIEW",nullptr,0)){
+                    CLSID png{};CLSIDFromString(L"{557cf406-1a04-11d3-9a73-0000f81ef32e}",&png);
+                    check(frame.Save(preview,&png)==Ok,"saved a download sheet preview");
+                }
+            };
+            island.downloadPlaylist={L"Evening Mix",L"3",L"music",true};
+            drawDownload(L"work/playlist-format.png");
+            check(playerHit(DownloadVideo) && playerHit(DownloadAudio) && playerHit(DownloadLocation) &&
+                  playerHit(DownloadBack) && !playerHit(PlayerRowFirst+2) && !island.playlistCount,
+                  "the format picker replaces the wheel while leaving playback available");
+            music::downloads::Status copy;
+            copy.playlist=island.downloadPlaylist;copy.folder=L"C:\\playlist";copy.video=true;
+            copy.busy=true;copy.progress=57;copy.saved=11;copy.total=20;copy.detail=L"Saving track 12 of 20";
+            auto showCopy=[&](const wchar_t* preview=nullptr){
+                five.copies=std::make_shared<const std::vector<music::downloads::Status>>(
+                    std::vector<music::downloads::Status>{copy});
+                drawDownload(preview);
+            };
+            showCopy(L"work/playlist-progress.png");
+            check(playerHit(DownloadPause) && playerHit(DownloadCancel) && !playerHit(DownloadVideo),
+                  "an active download can be paused or cancelled without restarting it");
+            copy.paused=true;copy.busy=false;showCopy();
+            check(playerHit(DownloadResume) && !playerHit(DownloadPause),"paused downloads offer Resume");
+            copy.paused=false;copy.failed=true;
+            copy.issues={{L"Track one",L"Private or sign-in required."},{L"Track two",L"Video with sound unavailable."}};
+            showCopy();
+            check(playerHit(DownloadRetry) && playerHit(DownloadOpen) && playerHit(DownloadChangeFormat),
+                  "partial playlists offer repair, folder and format actions");
+            check(playerHit(DownloadDetails),"an incomplete copy offers per-track reasons");
+            downloadCommand(island,DownloadDetails);showCopy();
+            check(playerHit(DownloadNextIssue) && !playerHit(DownloadPriorIssue),"details start on the first skipped entry");
+            downloadCommand(island,DownloadNextIssue);showCopy();
+            check(playerHit(DownloadPriorIssue) && !playerHit(DownloadNextIssue),"details show the last skipped entry");
+            downloadCommand(island,DownloadBack);
+
+            copy.failed=false;copy.complete=true;copy.saved=96;copy.total=100;copy.unavailable=4;
+            copy.detail=L"Saved for offline playback";
+            copy.issues.assign(4,{L"Unavailable song",L"Unavailable on YouTube.",true});
+            showCopy(L"work/playlist-unavailable.png");
+            check(downloadCounts(copy)==L"96 downloaded · 4 unavailable" &&
+                  playerControlLabel(PlayerDownloadFirst+2,five)==downloadCounts(copy) &&
+                  text::measure(L"Video  ·  "+downloadCounts(copy),10.5f,true)<=320.f,
+                  "the playlist and download sheet report the full saved subset and unavailable count");
+            check(playerHit(DownloadRecheck) && playerHit(DownloadOpen) && playerHit(DownloadDetails) &&
+                  !playerHit(DownloadRetry) && !playerHit(DownloadUpdate) && playerHit(PlayerPlay),
+                  "unavailable tracks keep the saved collection playable and offer a check instead of repair");
+            downloadCommand(island,DownloadDetails);showCopy();
+            check(playerHit(DownloadNextIssue) && !playerHit(DownloadRetry),
+                  "unavailable tracks retain their individual explanations");
+            downloadCommand(island,DownloadBack);
+
+            copy.saved=95;copy.failed=true;copy.complete=false;copy.detail=L"File missing or unfinished.";
+            copy.issues.push_back({L"Missing song",copy.detail,false});
+            showCopy();
+            check(downloadCounts(copy)==L"95 downloaded · 4 unavailable · 1 missing" &&
+                  text::measure(L"Video  ·  "+downloadCounts(copy),10.5f,true)<=320.f &&
+                  playerHit(DownloadRetry) && playerHit(DownloadDetails) && !playerHit(DownloadRecheck),
+                  "a genuinely missing eligible track stays visible and retryable alongside unavailable tracks");
+            copy.saved=0;copy.total=4;copy.failed=false;copy.detail=L"No tracks available on YouTube.";
+            copy.issues.pop_back();showCopy();
+            check(downloadCounts(copy)==L"0 downloaded · 4 unavailable" &&
+                  playerHit(DownloadRecheck) && !playerHit(DownloadRetry) && playerHit(DownloadDetails) &&
+                  playerControlLabel(DownloadRecheck,five)==L"Check availability",
+                  "a fully unavailable playlist offers a recheck without claiming there are missing files");
+            copy.unavailable=0;copy.total=20;
+            copy.issues.clear();
+            copy.failed=false;copy.complete=true;copy.saved=20;copy.update=true;copy.detail=L"2 new tracks, 1 removed";
+            showCopy(L"work/playlist-update.png");
+            check(playerHit(DownloadUpdate) && !playerHit(DownloadRetry) && playerHit(DownloadOnline),
+                  "changed snapshots wait for manual Update and can play online once");
+            downloadCommand(island,DownloadBack);
+            five.localPlayback=true;five.paneAlive=false;five.folderChosen=true;
+            five.library.auth=music::library::AuthState::Unknown;
+            five.library.everSynced=false;
+            showCopy();
+            check(playerHit(PlayerPlay) && playerHit(PlayerVolume) && playerHit(PlayerSeek) &&
+                  playerHit(PlayerQuitBrowser) && playerHit(PlayerRowFirst+2) && !playerHit(PlayerPane),
+                  "offline audio works without a browser or sign-in and leaves the video button disabled");
+            five.localVideo=true;showCopy(L"work/playlist-offline.png");
+            check(playerHit(PlayerPane),"a local video has its own pane control");
+            five.selectedId=L"3";
+            five.refreshLibrary({});
+            check(five.library.lists().size()==1 && five.library.lists().front().id==L"3",
+                  "a saved playlist is discoverable even without a browser cache");
+            five.refreshLibrary(player.library);
+            check(five.library.lists().size()==5 && five.selected==2,"merging by ID keeps the playlist centred and unique");
 
             music::ui::testSetState(player);
         }
@@ -2255,8 +2425,8 @@ int main(int argc,char** argv) {
             check(body.find("speed(stats.") == std::string::npos, "the Network page no longer paints network speeds");
             check(body.find("music::ui::state()") != std::string::npos, "the Network page paints the player state");
             check(body.find("PlayerPlay") != std::string::npos, "the player transport is in the Network page body");
-            check(body.find("L\"Both\"") != std::string::npos, "the playlist list paints its Both tag");
-            check(body.find("L\"YouTube Music\"") != std::string::npos, "the playlist list paints its YouTube Music tag");
+            check(body.find("PlayerDownloadFirst") != std::string::npos, "the roller draws download actions");
+            check(body.find("playlist.both?") == std::string::npos, "playlist rows no longer render origin tags");
             check(body.find("L\"Quit browser\"") == std::string::npos,
                   "the pane closes with an icon, not a Quit browser text button");
             check(body.find("0xe7e8") != std::string::npos,
@@ -2335,10 +2505,11 @@ int main(int argc,char** argv) {
         {
             const size_t unmuteAt = runtimeText.find("if(want>0&&p.isMuted&&p.isMuted()&&p.unMute)p.unMute();");
             const size_t setAt = runtimeText.find("p.setVolume(want);");
+            const size_t restoreAt = runtimeText.find("if(!window.__eimReleaseAudio&&vol>0&&p.isMuted&&p.isMuted()&&p.unMute)p.unMute();");
+            const size_t applyAt = runtimeText.find("p.setVolume(vol);");
             check(unmuteAt != std::string::npos && setAt != std::string::npos && unmuteAt < setAt &&
-                      runtimeText.find("if(vol>0&&p.isMuted&&p.isMuted()&&p.unMute)p.unMute();") !=
-                          std::string::npos,
-                  "a low page volume is set after unmute, because unmute restores the old level");
+                      restoreAt != std::string::npos && applyAt != std::string::npos && restoreAt < applyAt,
+                  "unmute precedes a low volume change and is deferred during local playback");
         }
         check(runtimeText.find("ensurePane(request.mute, error, false)") != std::string::npos,
               "the playlist switch starts the one hidden pane when it is missing");

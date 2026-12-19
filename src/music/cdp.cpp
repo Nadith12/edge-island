@@ -487,8 +487,13 @@ bool Session::open(int port, std::wstring& error) {
             const auto& address = page->text;
             const bool music = address.starts_with("https://music.youtube.com/");
             const bool youtube = address.starts_with("https://www.youtube.com/");
+            // A background playlist tab can linger in /json/list briefly
+            // after closeTarget. Prefer the durable player as the connection
+            // for the next read, even if that tab appears first.
             const bool library = address.starts_with("https://music.youtube.com/library/playlists") ||
-                                 address.starts_with("https://www.youtube.com/feed/playlists");
+                                 address.starts_with("https://www.youtube.com/feed/playlists") ||
+                                 address.starts_with("https://music.youtube.com/playlist?") ||
+                                 address.starts_with("https://www.youtube.com/playlist?");
             const int rank = library ? 1 : address == "about:blank" ? 2 :
                              address.starts_with("https://accounts.google.com/") ? 3 :
                              music || youtube ? 4 : 0;

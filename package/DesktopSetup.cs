@@ -1,9 +1,13 @@
 using System;
+using System.Collections.Generic;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
+using System.IO.Compression;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text;
 using System.Threading;
 using System.Windows.Forms;
 using Windows.Management.Deployment;
@@ -11,8 +15,8 @@ using Windows.Management.Deployment;
 [assembly: AssemblyTitle("Edge Island Setup")]
 [assembly: AssemblyDescription("Edge Island Setup")]
 [assembly: AssemblyProduct("Edge Island")]
-[assembly: AssemblyInformationalVersion("1.5.6")]
-[assembly: AssemblyFileVersion("1.5.6.0")]
+[assembly: AssemblyInformationalVersion("1.5.7")]
+[assembly: AssemblyFileVersion("1.5.7.0")]
 
 internal static class DesktopSetup
 {
@@ -93,6 +97,110 @@ internal static class DesktopSetup
         File.WriteAllBytes(path, bytes);
     }
 
+    static void ExtractMedia(string stage)
+    {
+        string expected = Encoding.ASCII.GetString(Payload("MediaRuntime.zip.sha256"));
+        using (var stream = Assembly.GetExecutingAssembly().GetManifestResourceStream("MediaRuntime.zip"))
+        using (var sha = SHA256.Create())
+        {
+            if (stream == null || BitConverter.ToString(sha.ComputeHash(stream)).Replace("-", "") != expected)
+                throw new InvalidDataException("The media package failed its integrity check.");
+            stream.Position = 0;
+            using (var archive = new ZipArchive(stream, ZipArchiveMode.Read))
+            {
+                foreach (ZipArchiveEntry entry in archive.Entries)
+                {
+                    string path = Path.GetFullPath(Path.Combine(stage, entry.FullName));
+                    if (!path.StartsWith(Path.Combine(stage, "vlc") + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) &&
+                        !path.StartsWith(Path.Combine(stage, "tools") + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+                        throw new InvalidDataException("Unexpected media file path.");
+                    Directory.CreateDirectory(Path.GetDirectoryName(path));
+                    using (var input = entry.Open())
+                    using (var output = new FileStream(path, FileMode.CreateNew, FileAccess.Write))
+                    {
+                        input.CopyTo(output);
+                        if (output.Length != entry.Length) throw new InvalidDataException("Incomplete media file.");
+                    }
+                }
+            }
+        }
+    }
+
+    // Scanners can hold a freshly written executable briefly. Retry only
+    // sharing violations for which the original names are still intact.
+    static void ReplaceFile(string source, string target, string backup)
+    {
+        for (int attempt = 0; ; ++attempt)
+        {
+            try
+            {
+                File.Replace(source, target, backup);
+                return;
+            }
+            catch (IOException error)
+            {
+                int code = error.HResult & 0xffff;
+                if (attempt >= 5 || (code != 32 && code != 33 && code != 1175) ||
+                    !File.Exists(source) || !File.Exists(target) || File.Exists(backup))
+                    throw new IOException("Could not replace " + target + ". " + error.Message, error);
+                Thread.Sleep(100 * (attempt + 1));
+            }
+        }
+    }
+
+    // A detached Brave child can keep the installation directory as its
+    // working directory. Replace the app's own files without renaming that
+    // directory. Put the new executable in place only after its dependencies.
+    static void UpgradeFiles(string stage, string destination, string backup, Stack<string> installed)
+    {
+        var files = new List<string>(Directory.GetFiles(stage, "*", SearchOption.AllDirectories));
+        string exe = Path.Combine(stage, "EdgeIsland.exe");
+        files.Remove(exe);
+        files.Add(exe);
+        foreach (string file in files)
+        {
+            string relative = file.Substring(stage.Length + 1);
+            string path = Path.Combine(destination, relative);
+            string previous = Path.Combine(backup, relative);
+            string directory = Path.GetDirectoryName(path);
+            for (string parent = directory; parent.Length >= destination.Length; parent = Path.GetDirectoryName(parent))
+            {
+                if (Directory.Exists(parent) && (File.GetAttributes(parent) & FileAttributes.ReparsePoint) != 0)
+                    throw new IOException("The installation contains a redirected directory.");
+            }
+            Directory.CreateDirectory(directory);
+            if (File.Exists(path))
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(previous));
+                ReplaceFile(file, path, previous);
+            }
+            else File.Move(file, path);
+            installed.Push(relative);
+        }
+    }
+
+    static void RestoreFiles(string destination, string backup, Stack<string> installed)
+    {
+        Exception failure = null;
+        while (installed.Count > 0)
+        {
+            string relative = installed.Pop();
+            string path = Path.Combine(destination, relative);
+            string previous = Path.Combine(backup, relative);
+            try
+            {
+                if (File.Exists(previous)) ReplaceFile(previous, path, null);
+                else File.Delete(path);
+            }
+            catch (Exception error)
+            {
+                if (failure == null) failure = error;
+                Log("Unable to roll back " + path + ": " + error);
+            }
+        }
+        if (failure != null) throw new IOException("Some files could not be restored. Backup: " + backup, failure);
+    }
+
     static void CloseLegacyMusic()
     {
         foreach (var process in Process.GetProcessesByName("EdgeIslandMusic"))
@@ -143,31 +251,37 @@ internal static class DesktopSetup
 
     static void CloseRunningCopy()
     {
-        var dock = FindWindow("EdgeIsland.Native", "Edge Island Taskbar");
-        if (dock != IntPtr.Zero)
-        {
-            int id;
-            GetWindowThreadProcessId(dock, out id);
-            bool ours = false;
-            try
-            {
-                using (var process = Process.GetProcessById(id)) ours = IsInstalledProcess(process);
-            }
-            catch (Exception) { }
-            if (!ours)
-                throw new InvalidOperationException(
-                    "Exit the running portable Edge Island, then open Setup again.");
-            PostMessage(dock, 0x10, IntPtr.Zero, IntPtr.Zero);
-        }
-
         // The app and the taskbar guard share the same executable. Killing
-        // both would remove the only process able to restore Explorer.
-        var gracefulUntil = DateTime.UtcNow.AddSeconds(12);
-        while (DateTime.UtcNow < gracefulUntil)
+        // both would remove the only process able to restore Explorer. The
+        // guard exits first. The app may still be finishing library reads
+        // on both sites or draining a download before it releases the EXE.
+        var elapsed = Stopwatch.StartNew();
+        int requested = 0;
+        do
         {
+            var dock = FindWindow("EdgeIsland.Native", "Edge Island Taskbar");
+            if (dock != IntPtr.Zero)
+            {
+                int id;
+                GetWindowThreadProcessId(dock, out id);
+                if (id != 0 && id != requested)
+                {
+                    try
+                    {
+                        using (var process = Process.GetProcessById(id))
+                        {
+                            if (!IsInstalledProcess(process))
+                                throw new InvalidOperationException(
+                                    "Exit the running portable Edge Island, then open Setup again.");
+                            if (PostMessage(dock, 0x10, IntPtr.Zero, IntPtr.Zero)) requested = id;
+                        }
+                    }
+                    catch (ArgumentException) { } // The app exited during the lookup.
+                }
+            }
             if (!AnyInstalledProcess()) return;
-            Thread.Sleep(150);
-        }
+            Thread.Sleep(250);
+        } while (elapsed.Elapsed < TimeSpan.FromSeconds(90));
 
         if (AnyInstalledProcess())
             throw new IOException("Edge Island is still running. Exit it from the clock menu and try Setup again.");
@@ -189,8 +303,9 @@ internal static class DesktopSetup
         Step("Creating the Programs folder", () => Directory.CreateDirectory(LocalPrograms));
         string stage = Path.Combine(LocalPrograms, ".EdgeIsland-stage-" + Guid.NewGuid().ToString("N"));
         string backup = Path.Combine(LocalPrograms, ".EdgeIsland-previous-" + Guid.NewGuid().ToString("N"));
-        bool movedOld = false;
-        bool swapped = false;
+        bool newFolder = false;
+        bool restartPrevious = false;
+        var installed = new Stack<string>();
         string shortcut = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory),
                                        "Edge Island.lnk");
         byte[] priorShortcut = File.Exists(shortcut) ? File.ReadAllBytes(shortcut) : null;
@@ -203,9 +318,11 @@ internal static class DesktopSetup
                 Write(Path.Combine(stage, "EdgeIsland.ico"), Payload("EdgeIsland.ico")));
             foreach (var image in new[] { "Island44.png", "Island150.png", "Store.png" })
                 Step("Copying " + image, () => Write(Path.Combine(stage, "Assets", image), Payload(image)));
+            Step("Preparing the video player and playlist downloader", () => ExtractMedia(stage));
 
             // Complete staging before touching the working installation. If a copy
             // fails, the old install remains untouched and the stage is removed.
+            restartPrevious = AnyInstalledProcess();
             Step("Stopping the running copy of Edge Island", CloseRunningCopy);
             // The old music app owned the same Brave profile. Stop it before the
             // new single-exe player starts so two browsers cannot share the
@@ -213,17 +330,13 @@ internal static class DesktopSetup
             Step("Stopping the retired music player", CloseLegacyMusic);
             if (Directory.Exists(Folder))
             {
-                Step("Moving the previous installation aside", () =>
-                {
-                    Directory.Move(Folder, backup);
-                    movedOld = true;
-                });
+                Step("Updating Edge Island", () => UpgradeFiles(stage, Folder, backup, installed));
             }
-            Step("Swapping the new installation into place", () =>
+            else
             {
-                Directory.Move(stage, Folder);
-                swapped = true;
-            });
+                Step("Installing Edge Island", () => Directory.Move(stage, Folder));
+                newFolder = true;
+            }
 
             shortcutTouched = true;
             Step("Creating the desktop shortcut", () => DesktopShortcut(shortcut));
@@ -241,8 +354,9 @@ internal static class DesktopSetup
 
             // The installation has succeeded. The backup is no longer the rollback
             // point; remove it only now so shortcut or launch failures can restore it.
-            swapped = false;
-            movedOld = false;
+            installed.Clear();
+            newFolder = false;
+            restartPrevious = false;
             shortcutTouched = false;
             // Preserve the old player's files and package identity if an
             // upgrade rolls back before the new executable starts.
@@ -253,17 +367,13 @@ internal static class DesktopSetup
         }
         catch
         {
-            // A failure after the directory swap must put the previous installation
-            // back rather than leaving a new folder with no working shortcut.
             try
             {
-                if (swapped && Directory.Exists(Folder)) Directory.Delete(Folder, true);
-            }
-            catch (Exception e) { Log("Failed to remove incomplete upgrade: " + e); }
-            try
-            {
-                if (movedOld && !Directory.Exists(Folder) && Directory.Exists(backup))
-                    Directory.Move(backup, Folder);
+                if (newFolder) Directory.Delete(Folder, true);
+                RestoreFiles(Folder, backup, installed);
+                if (Directory.Exists(backup)) Directory.Delete(backup, true);
+                if (restartPrevious && File.Exists(App) && !AnyInstalledProcess())
+                    Process.Start(new ProcessStartInfo(App) { WorkingDirectory = Folder, UseShellExecute = false });
             }
             catch (Exception e) { Log("Previous installation preserved at " + backup + ": " + e); }
             if (shortcutTouched)
@@ -280,8 +390,6 @@ internal static class DesktopSetup
         finally
         {
             try { if (Directory.Exists(stage)) Directory.Delete(stage, true); }
-            catch { }
-            try { if (!movedOld && Directory.Exists(backup)) Directory.Delete(backup, true); }
             catch { }
         }
     }

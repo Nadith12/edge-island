@@ -68,13 +68,22 @@ int runMusicBridgeFixture(int port, const char* marker) {
     verify(runtime::transport(Transport::Previous, error) && read(L"String(member)") == L"0", "previous member");
     verify(runtime::transport(Transport::Toggle, error) && read(L"String(!media.paused)") == L"true", "resume");
     int actual = -1;
+    // Emulate a player which restores its remembered 5% on unmute.
+    read(L"media.muted=true;document.querySelector('#movie_player').unMute=()=>{media.muted=false;media.volume=.05};'ready'");
+    verify(runtime::setPlayerVolume(3, actual, error) && actual == 3 &&
+           read(L"String(!media.muted && Math.round(media.volume*100)===3)") == L"true",
+           "unmute restores the requested 3 percent even when the page resets it to 5");
     verify(runtime::setPlayerVolume(31, actual, error) && actual == 31 && runtime::playerFlags().volume == 31, "page volume");
     read(L"ignoreRepeat=true;bar.shuffleOn=false;setTimeout(()=>{bar.shuffleOn=true},250);'ready'");
     verify(runtime::changeMode(false, error) < 0 && loadSettings().loop == 0, "unrelated shuffle change cannot confirm repeat");
     read(L"ignoreRepeat=false;bar.repeatMode='NEW_UNKNOWN_MODE';'ready'");
     verify(runtime::playerFlags().loop < 0 && runtime::changeMode(false, error) < 0, "unknown repeat is unavailable");
+    const auto beforeReconnect = read(L"JSON.stringify([shuffleClicks, repeatClicks])");
     browser.close();
-    verify(browser.open(port, error) && runtime::playerFlags().shuffle && runtime::playerFlags().loop < 0,
+    const bool connected = browser.open(port, error);
+    const auto reconnected = runtime::playerFlags();
+    verify(connected && reconnected.sampled && reconnected.shuffleKnown && reconnected.shuffle && reconnected.loop < 0 &&
+           !beforeReconnect.empty() && read(L"JSON.stringify([shuffleClicks, repeatClicks])")==beforeReconnect,
            "reconnect reads live state without pressing either button");
     return failures ? 1 : 0;
 }

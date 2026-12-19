@@ -1384,10 +1384,18 @@ bool Pane::beginMediaWarmUp() {
     KillTimer(strip_, PaneStripTimer);
     geometryTimer_ = false;
     LONG_PTR style = GetWindowLongPtrW(window, GWL_EXSTYLE);
-    SetWindowLongPtrW(window, GWL_EXSTYLE, style | WS_EX_LAYERED);
+    SetWindowLongPtrW(window, GWL_EXSTYLE, style | WS_EX_LAYERED | WS_EX_TRANSPARENT);
     // 1/255 alpha is effectively invisible, but Windows still treats the app
     // window as shown, which is what starts the media pipeline.
     SetLayeredWindowAttributes(window, 0, 1, LWA_ALPHA);
+    // If the island collapsed during launch, layoutPanel could not anchor
+    // the parked browser. Chromium suspends off-screen video in this state.
+    if (!MonitorFromWindow(window,MONITOR_DEFAULTTONULL)) {
+        RECT work{};
+        if (SystemParametersInfoW(SPI_GETWORKAREA,0,&work,0))
+            SetWindowPos(window,nullptr,work.left,work.top,0,0,
+                         SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE|SWP_ASYNCWINDOWPOS);
+    }
     ShowWindowAsync(window, SW_SHOWNOACTIVATE);
     SetWindowPos(window, HWND_TOP, 0, 0, 0, 0,
                  SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS);
@@ -1404,7 +1412,7 @@ void Pane::endMediaWarmUp() {
         // flash on screen for a frame.
         ShowWindowAsync(window, SW_HIDE);
         LONG_PTR style = GetWindowLongPtrW(window, GWL_EXSTYLE);
-        SetWindowLongPtrW(window, GWL_EXSTYLE, style & ~WS_EX_LAYERED);
+        SetWindowLongPtrW(window, GWL_EXSTYLE, style & ~(WS_EX_LAYERED | WS_EX_TRANSPARENT));
     }
     if (strip_) ShowWindow(strip_, SW_HIDE);
     KillTimer(strip_, PaneStripTimer);

@@ -1,4 +1,5 @@
 #pragma once
+#include <functional>
 #include <windows.h>
 #include <atomic>
 #include <mutex>
@@ -383,6 +384,8 @@ std::wstring authMarker(cdp::Session& session, bool video);
 // Blocking. Runs a background page in the pane's profile, reads the visible
 // playlist links on both sites' library pages, closes the page, and merges.
 bool syncFromPane(cdp::Session& session, std::wstring& detail);
+bool readPlaylistRows(const Playlist& list, bool allowLaunch, const std::function<bool()>& cancelled,
+                      std::string& json, std::wstring& error);
 std::wstring urlFor(const Playlist& playlist);
 } // namespace library
 
@@ -424,6 +427,7 @@ bool ensurePane(bool mute, std::wstring& error, bool show);
 // appears, and never again for that pane.
 void maintainMute(bool probe);
 void stopPane(std::wstring* how);
+bool closePlaybackPane();
 // Island exit: drop the DevTools socket and our process handles, leaving the
 // browser and its playback running for the next launch.
 void detachPane();
@@ -469,7 +473,8 @@ void rearmDocumentScript();
 // One queue, one navigation at a time: a second click replaces the pending one
 // instead of starting another page load, so clicking through playlists cannot
 // accumulate renderers, windows or history entries.
-void playPlaylistAsync(const Playlist& playlist, bool mute);
+void playPlaylistAsync(const Playlist& playlist, bool mute, bool fromLocal = false);
+bool releasePlaybackAudio();
 void stopPlaylistWorker();
 void cancelPlaylistSwitches();
 void openPlaylist(const Playlist& playlist, bool mute);
@@ -484,6 +489,8 @@ bool openLibrarySession(cdp::Session& scrape, bool mute, std::wstring& error);
 // True while the one playlist queue is still starting a pane or launching the
 // selected list. The page can say Starting player... while this is true.
 bool playbackPending();
+bool waitingForPreroll();
+bool playbackStarted();
 // A failed cold/warm playlist start. The page takes the text once and shows it
 // instead of leaving a dead-looking row.
 std::wstring takePlaybackError();

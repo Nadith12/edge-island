@@ -162,13 +162,114 @@ void beginCapture(CapturePick kind){
     feedback.clear();messageUntil=0;
     capturePick=kind;renderIslands();
 }
+bool chooseDownloadFolder(View& view){
+    for(const auto& copy:music::downloads::snapshot()){
+        if(copy.busy || copy.paused){
+            music::ui::message(L"Finish or cancel downloads before changing folders.");
+            return false;
+        }
+    }
+    modalCard=true;
+    const auto folder=content::pickFolder(view.hwnd,music::downloads::root(),
+        L"Choose where Edge Island saves and looks for playlists");
+    modalCard=false;
+    if(folder.empty())return false;
+    if(!music::downloads::setRoot(folder.wstring())){
+        music::ui::message(L"Can’t save here. Choose a writable folder.");
+        return false;
+    }
+    music::ui::refreshDownloads();
+    return true;
+}
+void manageDownload(View& v,music::Playlist playlist){
+    if(playlist.id.empty())return;
+    if(music::downloads::root().empty() && !chooseDownloadFolder(v))return;
+    v.downloadPlaylist=std::move(playlist);
+    v.downloadIssue=-1;
+    v.choosingFormat=false;
+    v.playerFocus=0;
+}
+void downloadCommand(View& view,int id){
+    if(id==DownloadLocation){
+        if(chooseDownloadFolder(view)){
+            view.downloadPlaylist={};
+            view.playerFocus=0;
+            music::ui::message(L"Checking your download folder…");
+        }
+        return;
+    }
+    const auto playlist=view.downloadPlaylist;
+    if(playlist.id.empty())return;
+    const auto player=music::ui::state();
+    const auto* saved=player.copy(playlist.id);
+    view.playerFocus=0;
+    switch(id){
+    case DownloadDetails:view.downloadIssue=0;break;
+    case DownloadPriorIssue:view.downloadIssue=std::max(0,view.downloadIssue-1);break;
+    case DownloadNextIssue:++view.downloadIssue;break;
+    case DownloadBack:
+        if(view.downloadIssue>=0){view.downloadIssue=-1;return;}
+        if(view.choosingFormat && saved){view.choosingFormat=false;return;}
+        view.downloadPlaylist={};
+        break;
+    case DownloadChangeFormat:view.choosingFormat=true;break;
+    case DownloadOnline:
+        view.downloadPlaylist={};
+        music::ui::playOnlineOnce(playlist);
+        break;
+    case DownloadRecheck:
+        if(saved && !saved->busy && !saved->paused){
+            music::downloads::checkUpdates(playlist.id);
+            music::ui::message(L"Checking track availability…");
+        }
+        break;
+    case DownloadAudio:case DownloadVideo:case DownloadRetry:case DownloadUpdate:
+        if(saved && (saved->busy || saved->paused))break;
+        if((id==DownloadRetry || id==DownloadUpdate) && !saved)break;
+        music::downloads::start(playlist,id==DownloadVideo || (id!=DownloadAudio && saved && saved->video));
+        view.choosingFormat=false;
+        music::ui::refreshDownloads();
+        break;
+    case DownloadPause:case DownloadResume:music::downloads::pause(playlist.id,id==DownloadPause);break;
+    case DownloadCancel:music::downloads::cancel(playlist.id);break;
+    case DownloadOpen:
+        if(!saved || saved->folder.empty() || reinterpret_cast<INT_PTR>(ShellExecuteW(view.hwnd,L"explore",
+                saved->folder.c_str(),nullptr,nullptr,SW_SHOWNORMAL))<=32)
+            music::ui::message(L"Folder unavailable. Use Change folder to locate it.");
+        break;
+    }
+}
 void cardAction(int id){
+    if(page==Page::Network && id==PlayerArchive){
+        music::ui::toggleArchive();
+        activeIsland->hot=activeIsland->playerFocus=0;
+        renderIslands();return;
+    }
+    if(page==Page::Network && playlistHandle(id)){
+        if(const auto* row=drawnPlaylist(*activeIsland,id)){
+            if(music::ui::state().showingArchive)
+                music::ui::editPlaylist(row->id,music::ui::PlaylistEdit::Restore);
+            else {
+                POINT pt{};GetCursorPos(&pt);
+                playlistMenu(*activeIsland,*row,pt);
+            }
+        }
+        renderIslands();return;
+    }
     auto pick=[&](bool many){modalCard=true;auto paths=content::pickFiles(activeIsland->hwnd,many);modalCard=false;return paths;};
     if(id>=SlotFirst && id<SlotFirst+6){
         auto& path=slots[id-SlotFirst];
         if(path.empty() || GetKeyState(VK_SHIFT)<0){
             auto files=pick(false);if(!files.empty()){path=files[0].wstring();saveCardValue(L"Shortcuts",std::to_wstring(id-SlotFirst),path);}
         }else if((INT_PTR)ShellExecuteW(nullptr,L"open",path.c_str(),nullptr,nullptr,SW_SHOWNORMAL)<=32)cardFeedback(L"Shortcut target is unavailable");
+        renderIslands();return;
+    }
+    if(page==Page::Network && downloadAction(id)){
+        if(const auto* row=drawnPlaylist(*activeIsland,id))manageDownload(*activeIsland,*row);
+        renderIslands();return;
+    }
+    if(page==Page::Network && id>=DownloadBack && id<=DownloadNextIssue){
+        downloadCommand(*activeIsland,id);
         renderIslands();return;
     }
     if(id>=PlayerRowFirst && page==Page::Network){
@@ -250,6 +351,10 @@ void cardAction(int id){
     case PlayerLoop:music::ui::cycleLoop();break;
     case PlayerSync:music::ui::syncNow();break;
     case PlayerPane:case PlayerOpenBrowser:case PlayerSignInMusic:case PlayerSignInVideo:
+        if(id==PlayerPane && music::ui::state().localPlayback){
+            music::local::toggleVideo(activeIsland->hwnd);
+            break;
+        }
         music::setPaneIsland(activeIsland->hwnd);
         activeIsland->playerPanePinned=true;
         if(id==PlayerPane)music::ui::togglePane();

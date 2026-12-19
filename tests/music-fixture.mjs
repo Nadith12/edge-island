@@ -204,6 +204,21 @@ try {
     await inLibrary("root.innerHTML='<yt-music-library-empty-state-renderer></yt-music-library-empty-state-renderer>'");
     assert.equal(await extract(),'ok|');
     await inLibrary('root.remove()');
+    await inLibrary(`
+        setTimeout(() => {
+            root.innerHTML = '';
+            link('stale', 'Initial grid');
+            document.body.append(root);
+            setTimeout(() => {
+                const next = root.cloneNode(false);
+                next.innerHTML = '<a href="https://music.youtube.com/playlist?list=current">Final grid</a>';
+                root.replaceWith(next);
+            }, 500);
+        }, 3300)
+    `);
+    assert.equal(await extract(),'ok|Final grid\x1fcurrent');
+    console.log('PASS slow signed-in library and replacement of its initial grid');
+    await inLibrary("document.querySelector('ytmusic-browse-response').remove()");
     assert.equal(await extract(),'');
     await call('Target.closeTarget', {targetId});
     console.log('PASS lazy continuation, duplicate anchors, title preference, radio exclusion, confirmed empty and missing library');

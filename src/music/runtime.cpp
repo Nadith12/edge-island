@@ -65,6 +65,8 @@ std::atomic<bool> publishedPaneVisible{};
 std::atomic<int> pendingPaneVisibility{-1};
 bool started{};
 std::atomic<bool> playbackPendingFlag{};
+std::atomic<bool> prerollActive{};
+std::atomic<bool> playbackStartedFlag{};
 std::mutex playbackErrorGate;
 std::wstring playbackError;
 
@@ -79,6 +81,28 @@ void rememberPlaybackError(const std::wstring& text) {
 // first instead of launching a second browser or a second page load; recursive
 // so an operation can call ensurePane while it already holds it.
 std::recursive_mutex operationGate;
+// While a saved queue is still playing, hold audio on the destination tab.
+// This is page-local. It never changes a personal Brave session or Windows volume.
+bool holdPlaybackAudio{};
+constexpr wchar_t holdAudioScript[] = LR"JS(
+if (!window.__eimReleaseAudio) {
+    const held = new Set();
+    const silence = e => {
+        const media = e.target;
+        if (!(media instanceof HTMLMediaElement)) return;
+        held.add(media);
+        if (!media.muted) media.muted = true;
+    };
+    const events = ['loadstart', 'play', 'playing', 'volumechange'];
+    for (const event of events) document.addEventListener(event, silence, true);
+    document.querySelectorAll('audio,video').forEach(target => silence({target}));
+    window.__eimReleaseAudio = () => {
+        for (const event of events) document.removeEventListener(event, silence, true);
+        for (const media of held) if (media.isConnected) media.muted = window.__eimVolume === 0;
+        delete window.__eimReleaseAudio;
+    };
+}
+)JS";
 
 // One script, installed in every document of the pane before the page's own
 // scripts, that does three things:
@@ -108,6 +132,7 @@ std::wstring documentScriptSource() {
     swprintf_s(prefs, L"window.__eimPrefs={shuffle:%d,loop:%d};window.__eimVolume=%d;",
                currentSettings.shuffle ? 1 : 0, currentSettings.loop, currentSettings.volume);
     source += prefs;
+    if (holdPlaybackAudio) source += holdAudioScript;
     source += L"{";
     source += ModeHelpers;
     source += RestoreModes;
@@ -120,12 +145,12 @@ std::wstring documentScriptSource() {
               L"if(vol>=0&&p&&p.setVolume&&!window.__eimVolumeApplied){try{"
               // Unmute first: on this player unmute restores its old 5 percent,
               // so calling it after the set would undo a lower saved volume.
-              L"if(vol>0&&p.isMuted&&p.isMuted()&&p.unMute)p.unMute();"
+              L"if(!window.__eimReleaseAudio&&vol>0&&p.isMuted&&p.isMuted()&&p.unMute)p.unMute();"
               L"p.setVolume(vol);"
               L"if(typeof p.getVolume!=='function'||Math.abs(p.getVolume()-vol)<1)window.__eimVolumeApplied=1;}catch(e){}}"
               L"if(vol>=0&&!window.__eimVolumeApplied&&!window.__eimVolumeFallback&&attempts>=8){"
               L"try{var slider=document.querySelector('ytmusic-player-bar #volume-slider,ytmusic-player-bar .volume-slider,#volume-slider');"
-              L"if(slider){if(vol>0&&p&&p.isMuted&&p.isMuted()&&p.unMute)p.unMute();slider.value=vol;slider.dispatchEvent(new Event('input',{bubbles:true}));"
+              L"if(slider){if(!window.__eimReleaseAudio&&vol>0&&p&&p.isMuted&&p.isMuted()&&p.unMute)p.unMute();slider.value=vol;slider.dispatchEvent(new Event('input',{bubbles:true}));"
               L"slider.dispatchEvent(new Event('change',{bubbles:true}));window.__eimVolumeFallback=1;}}catch(e){}}"
               // Do not begin playback at YouTube's default volume while a saved
               // page volume is still being applied. After a bounded wait, leave
@@ -172,6 +197,7 @@ std::wstring liveDocumentScript() {
     std::wstring source = L"if(window===top&&['https://music.youtube.com','https://www.youtube.com'].includes(location.origin)){";
     if (!currentPane.floating()) source += std::wstring(restoreVideoScript) + L";";
     source += prefs;
+    if (holdPlaybackAudio) source += holdAudioScript;
     source += L"try{var add=EventTarget.prototype.addEventListener;"
               L"EventTarget.prototype.addEventListener=function(t,f,o){"
               L"if(t==='beforeunload')return;return add.call(this,t,f,o);};"
@@ -260,6 +286,8 @@ void restoreVideo() {
 cdp::Session& session() { return currentSession; }
 
 bool playbackPending() { return playbackPendingFlag.load(); }
+bool waitingForPreroll() { return playbackPendingFlag && prerollActive; }
+bool playbackStarted() { return playbackStartedFlag.load(); }
 
 std::wstring takePlaybackError() {
     std::lock_guard<std::mutex> lock(playbackErrorGate);
@@ -518,9 +546,12 @@ bool ensurePane(bool mute, std::wstring& error, bool show) {
     // installed app's settings.
     wchar_t measurement[8]{};
     if (GetEnvironmentVariableW(L"EDGEISLAND_MUSIC_PROFILE", measurement, ARRAYSIZE(measurement)) == 0) {
-        currentSettings.debugPort = port;
-        currentSettings.panePid = currentPane.pid();
-        saveSettings(currentSettings);
+        // A library check may have launched this pane while the local player
+        // was saving a new volume or repeat mode. Retain those preferences.
+        auto saved = loadSettings();
+        saved.debugPort = port;
+        saved.panePid = currentPane.pid();
+        saveSettings(saved);
     }
     publishPaneTransition(show);
     refreshFilters();
@@ -615,6 +646,7 @@ void stopPane(std::wstring* how) {
     // Pane::shutdown writes the geometry itself, because the panel's Close and
     // the measurement runs close the pane without coming through here.
     std::lock_guard<std::recursive_mutex> operation(operationGate);
+    holdPlaybackAudio = false;
     documentArmed = false;
     documentScriptId.clear();
     currentSession.close();
@@ -623,6 +655,26 @@ void stopPane(std::wstring* how) {
     publishedPaneVisible = false;
     pendingPaneVisibility = -1;
     started = false;
+}
+
+bool closePlaybackPane() {
+    std::lock_guard<std::recursive_mutex> operation(operationGate);
+    holdPlaybackAudio = false;
+    // An island restart can leave its dedicated browser running. attachExisting
+    // verifies the executable, profile and debugging port before adopting it.
+    if (!currentPane.alive() && currentSettings.panePid && currentSettings.debugPort > 0)
+        currentPane.attachExisting(currentSettings.panePid, currentSettings.debugPort, currentSettings.profileDir);
+    if (!currentPane.alive()) return true;
+    HANDLE process = OpenProcess(SYNCHRONIZE, FALSE, currentPane.pid());
+    if (!process) return false;
+    stopPane(nullptr);
+    const bool stopped = WaitForSingleObject(process, 1000) == WAIT_OBJECT_0;
+    CloseHandle(process);
+    if (stopped) {
+        currentSettings.panePid = 0;
+        currentSettings.debugPort = 0;
+    }
+    return stopped;
 }
 
 void detachPane() {
@@ -658,7 +710,11 @@ bool paneScript(const std::wstring& expression, std::wstring& result) {
 // The transport button and background poll must interpret the same media clock.
 const wchar_t playbackSample[] = LR"JS(
     const p = document.querySelector('#movie_player');
-    const v = p?.querySelector('video') || document.querySelector('video');
+    // YouTube may retain a paused preroll element alongside the content.
+    const first = p?.querySelector('video') || document.querySelector('video');
+    const v = first && (first.paused || first.ended || !first.readyState) && p?.querySelectorAll
+        ? [...p.querySelectorAll('video')].find(media => !media.paused && !media.ended && media.readyState > 0) || first
+        : first;
     const state = p?.getPlayerState?.();
     const visible = el => el.getClientRects().length && getComputedStyle(el).visibility === 'visible';
     const dialog = [...document.querySelectorAll('tp-yt-paper-dialog, [role="alertdialog"], [role="dialog"]')].find(visible);
@@ -699,10 +755,18 @@ const std::wstring trackScript = std::wstring(L"(() => {") + playbackSample + LR
     // another playlist's browse page while this song continues in the bar.
     let playlistId = '';
     if (playing && videoId) {
-        playlistId = p?.getPlaylistId?.() || videoData?.list || '';
+        const queue = p?.getPlaylistId?.() || videoData?.list;
+        if (typeof queue === 'string') playlistId = queue;
         if (!playlistId) {
             try {
                 const watch = new URL(p?.getVideoUrl?.());
+                if (watch.pathname === '/watch' && watch.searchParams.get('v') === videoId)
+                    playlistId = watch.searchParams.get('list') || '';
+            } catch {}
+        }
+        if (!playlistId) {
+            try {
+                const watch = new URL(document.location.href);
                 if (watch.pathname === '/watch' && watch.searchParams.get('v') === videoId)
                     playlistId = watch.searchParams.get('list') || '';
             } catch {}
@@ -959,6 +1023,7 @@ constexpr int DefaultVolume = 70;
 
 bool settlePlayerVolume() {
     std::lock_guard<std::recursive_mutex> operation(operationGate);
+    if (holdPlaybackAudio) return false;
     if (!currentPane.alive() || !currentSession.isOpen()) return false;
     int target = currentSettings.volume;
     bool adopt = false;
@@ -984,6 +1049,25 @@ bool settlePlayerVolume() {
         armDocumentScript(true);
         trace(L"volume.adopted");
     }
+    return true;
+}
+
+bool releasePlaybackAudio() {
+    std::lock_guard<std::recursive_mutex> operation(operationGate);
+    if (!holdPlaybackAudio || !currentPane.alive() || !currentSession.isOpen()) return false;
+    holdPlaybackAudio = false;
+    if (!armDocumentScript(true)) return false;
+    {
+        std::lock_guard<std::mutex> lock(cdpGate());
+        std::wstring error, result;
+        if (!currentSession.evaluate(
+                L"(() => { if(!window.__eimReleaseAudio)return 'lost';window.__eimReleaseAudio();return 'ok'; })()",
+                &result,error,2000) || result!=L"ok") return false;
+    }
+    settlePlayerVolume();
+    // Hiding a watch page while its media is still muted can make Chromium
+    // suspend the video. Release the hold and set volume before hiding it.
+    currentPane.endMediaWarmUp();
     return true;
 }
 
@@ -1056,6 +1140,7 @@ namespace {
 struct Request {
     Playlist playlist;
     bool mute{};
+    bool fromLocal{};
 };
 
 std::mutex queueGate;
@@ -1123,7 +1208,8 @@ var href=document.location.href||'';
 var p=document.querySelector('#movie_player');
 var data=(p&&p.getVideoData)?p.getVideoData():null;
 var vid=(data&&data.video_id)||((href.match(/[?&]v=([^&]+)/)||[])[1]||'');
-var list=(data&&data.list)||((href.match(/[?&]list=([^&]+)/)||[])[1]||'');
+var queue=p?.getPlaylistId?.()||data?.list;
+var list=(typeof queue==='string'&&queue)||((href.match(/[?&]list=([^&]+)/)||[])[1]||'');
 var state=(p&&p.getPlayerState)?p.getPlayerState():99;
 var links=document.querySelectorAll('a[href*="v="]');
 var rows=0,member=false,first='';
@@ -1138,6 +1224,20 @@ for(var i=0;i<links.length;i++){
 }
 var playing=state===1;
 var address=new URL(href);
+// The watch page can show a different first recommendation after navigation.
+// Confirm its actual queue and playing video instead of comparing it to that link.
+var watch=address.pathname==='/watch'&&address.searchParams.get('list')===want&&
+    address.searchParams.get('v')===vid&&list===want;
+if(watch&&p?.classList?.contains('ad-showing')){
+  // A break can span several media files. Only renew the startup timeout
+  // when a real clock advances, never from the ad-showing class alone.
+  var ad=[...p.querySelectorAll('video')].find(v=>!v.paused&&!v.ended&&v.readyState>0);
+  if(!ad)return 'preroll-idle';
+  var last=window.__eimPreroll;
+  window.__eimPreroll={video:ad,time:ad.currentTime};
+  return last&&last.video===ad&&ad.currentTime>last.time?'preroll':'preroll-idle';
+}
+if(playing&&watch&&data?.video_id)return 'done';
 var proven=list===want&&((data&&data.list===want)||member||
     (address.pathname==='/watch'&&address.searchParams.get('v')===vid));
 var clicked=window.__eimClickedFor===want;
@@ -1148,7 +1248,7 @@ if(!clicked&&playing&&vid&&proven&&!hp)return 'done';
 // A selection always starts the list itself, even when its last track is
 // already playing. The guide rail's play button is a different control and
 // only toggles the old queue, so it is never used here.
-if(!clicked&&rows>0){
+if(!watch&&!clicked&&rows>0){
   if(hp&&hp.click){
     window.__eimClickedFor=want;
     window.__eimBeforeVid=vid;
@@ -1171,7 +1271,7 @@ if(!clicked&&rows>0){
 var moved=!!(vid&&((window.__eimBeforeVid&&vid!==window.__eimBeforeVid)||(first&&vid===first)));
 // One fallback if the header control did not take: press the first row of the
 // requested list. Never repeat it, so a slow page cannot be re-triggered.
-if(clicked&&!moved&&rows>0&&first&&window.__eimRowTried!==want&&Date.now()-(window.__eimClickAt||0)>2500){
+if(!watch&&clicked&&!moved&&rows>0&&first&&window.__eimRowTried!==want&&Date.now()-(window.__eimClickAt||0)>2500){
   window.__eimRowTried=want;
   for(var k=0;k<links.length;k++){
     if(new URL(links[k].href).searchParams.get('list')===want&&(links[k].offsetWidth||links[k].offsetHeight)){
@@ -1182,7 +1282,15 @@ if(clicked&&!moved&&rows>0&&first&&window.__eimRowTried!==want&&Date.now()-(wind
 }
 if(playing&&vid&&proven&&(clicked?moved:(!hp)))
   return 'done';
-if(vid&&list===want&&state===2&&p&&p.playVideo){p.playVideo();return 'resume';}
+if(vid&&proven&&p&&p.playVideo&&(state===2||state===-1||state===5)){
+  // A freshly loaded YouTube watch page can be cued or unstarted. Give
+  // it a user-initiated start without repeatedly resetting a buffering page.
+  if(Date.now()-(window.__eimResumeAt||0)>2500){
+    window.__eimResumeAt=Date.now();
+    p.playVideo();
+    return 'resume';
+  }
+}
 return 'wait';
 }catch(e){return 'error';}})())JS";
     const std::string want = cdp::jsonString(playlist.id);
@@ -1193,7 +1301,8 @@ return 'wait';
     // playlist header after the first document load. Keep pressing for long
     // enough to cover that (the page already says Starting player...), but
     // never wait forever on a page that will not produce a player.
-    const unsigned long long deadline = GetTickCount64() + 30000;
+    const auto start = GetTickCount64();
+    auto deadline = start + 30000;
     int polls = 0;
     while (GetTickCount64() < deadline) {
         if (superseded(version)) return false;
@@ -1209,6 +1318,8 @@ return 'wait';
             }
         }
         if (++polls == 1) trace(L"playlist.poll");
+        prerollActive = result == L"preroll" || result == L"preroll-idle";
+        if (result == L"preroll") deadline = std::min(start + 300000, GetTickCount64() + 30000);
         if (result == L"done") {
             trace(L"playlist.playing");
             return true;
@@ -1218,7 +1329,7 @@ return 'wait';
     }
     trace(L"playlist.timeout");
     if (detail)
-        *detail = L"The playlist page opened but did not start a member track (30 s timeout).";
+        *detail = L"The playlist opened but no track started. Try again.";
     return false;
 }
 
@@ -1234,6 +1345,13 @@ void performOpen(const Request& request, int version) {
     } pendingClear{version};
     if (superseded(version)) return;
     std::wstring error;
+    // The local decoder also persists these preferences. Re-read them under
+    // the browser operation lock before creating the next page script.
+    const auto saved = loadSettings();
+    currentSettings.volume = saved.volume;
+    currentSettings.shuffle = saved.shuffle;
+    currentSettings.loop = saved.loop;
+    holdPlaybackAudio = request.fromLocal;
     // Playback belongs behind the island's page. The pane button and the
     // sign-in rows are the only paths that show the browser.
     const bool keepShown = publishedPaneVisible && currentPane.alive() && currentSession.isOpen();
@@ -1243,6 +1361,10 @@ void performOpen(const Request& request, int version) {
     }
     trace(L"switch.pane");
     if (superseded(version)) return;
+    if (request.fromLocal && !armDocumentScript(true)) {
+        switchError(version,L"Could not prepare the browser player.");
+        return;
+    }
     // A pane created hidden has never been shown to Chromium, and its media
     // pipeline stays uninitialized: the playlist header can be pressed but the
     // video never buffers. Show the pane as an effectively transparent layered
@@ -1290,13 +1412,20 @@ void performOpen(const Request& request, int version) {
                                   : playbackDetail);
     }
     if (superseded(version)) return;
-    if (playlistStarted) saveLastPlaylist(request.playlist.id);
+    if (playlistStarted) {
+        saveLastPlaylist(request.playlist.id);
+        std::lock_guard<std::mutex> lock(queueGate);
+        if (version == queueVersion) playbackStartedFlag = true;
+    }
     // The player exists once a list has started. Settle the volume again here,
     // so a document that was still loading before the press cannot play its
     // first track silently.
     settlePlayerVolume();
-    trace(L"switch.hide");
-    warmGuard.finish();
+    if (playlistStarted && request.fromLocal) warmGuard.active = false;
+    else {
+        trace(L"switch.hide");
+        warmGuard.finish();
+    }
     trace(L"switch.end");
 }
 
@@ -1321,14 +1450,17 @@ void queueWorker(void (*open)(const Request&, int)) {
 
 } // namespace
 
-void playPlaylistAsync(const Playlist& playlist, bool mute) {
+void playPlaylistAsync(const Playlist& playlist, bool mute, bool fromLocal) {
     {
         std::lock_guard<std::mutex> lock(queueGate);
         if (queueStop) return;
         rememberPlaybackError({});
+        playbackStartedFlag = false;
+        prerollActive = false;
         playbackPendingFlag = true;
         pending.playlist = playlist;
         pending.mute = mute;
+        pending.fromLocal = fromLocal;
         pendingValid = true;
         ++queueVersion;
         if (!playlistWorker.joinable()) playlistWorker = std::thread(queueWorker, performOpen);

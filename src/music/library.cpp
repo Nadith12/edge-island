@@ -60,21 +60,28 @@ std::wstring widen(const std::string& value) { return fromUtf8(value); }
 const wchar_t* extractScript = LR"JS((async () => {
     const wanted = location.origin + location.pathname;
     const findRoot = () => document.querySelector('ytmusic-browse-response:not([hidden]), ytd-browse[page-subtype="playlists"]:not([hidden]), ytd-browse:not([hidden])');
-    let root = findRoot();
-    for (let i = 0; !root && i < 12 && wanted === location.origin + location.pathname; ++i) {
-        await new Promise(resolve => setTimeout(resolve, 250));
-        root = findRoot();
-    }
-    if (!root) return '';
+    let root, scroller;
     const rows = new Map();
     const deadline = Date.now() + 20000;
     const countLabel = t => /^[0-9.,]+\s*(videos?|lessons?|episodes?|items?|shorts?|songs?|tracks?)$/i.test(t);
-    let scroller = root;
-    while (scroller.parentElement && !(scroller.scrollHeight > scroller.clientHeight &&
-           /auto|scroll/.test(getComputedStyle(scroller).overflowY))) scroller = scroller.parentElement;
-    if (!scroller.parentElement) scroller = document.scrollingElement;
     let previous = '', stable = 0;
-    while (Date.now() < deadline && wanted === location.origin + location.pathname && root.isConnected) {
+    while (Date.now() < deadline && wanted === location.origin + location.pathname) {
+        // Sign-in can be confirmed before the grid mounts. YouTube can also
+        // replace its initial grid while rendering a signed-in library.
+        if (!root?.isConnected || root.hidden) {
+            root = findRoot();
+            if (!root) {
+                await new Promise(resolve => setTimeout(resolve, 250));
+                continue;
+            }
+            rows.clear();
+            previous = '';
+            stable = 0;
+            scroller = root;
+            while (scroller.parentElement && !(scroller.scrollHeight > scroller.clientHeight &&
+                   /auto|scroll/.test(getComputedStyle(scroller).overflowY))) scroller = scroller.parentElement;
+            if (!scroller.parentElement) scroller = document.scrollingElement;
+        }
         for (const a of root.querySelectorAll('a[href*="list="], a[href*="/browse/VL"]')) {
             const url = new URL(a.href, location.href);
             if (url.origin !== location.origin) continue;
@@ -172,7 +179,8 @@ struct Scrape {
 // A windowless Brave page may never get a compositor frame. Give the library's
 // layout callbacks a timer fallback, cancelling whichever delivery loses.
 const wchar_t* libraryFrames = LR"JS((() => {
-    if (window !== top || !['https://www.youtube.com/feed/playlists',
+    if (window !== top || !['https://www.youtube.com/playlist','https://music.youtube.com/playlist',
+        'https://www.youtube.com/feed/playlists',
         'https://music.youtube.com/library/playlists'].includes(location.origin + location.pathname)) return;
     const request = window.requestAnimationFrame.bind(window);
     const cancel = window.cancelAnimationFrame.bind(window);
@@ -197,8 +205,8 @@ const wchar_t* libraryFrames = LR"JS((() => {
     };
 })())JS";
 
-bool openScrape(cdp::Session& session, Scrape& scrape, std::wstring& error) {
-    if (!session.newTarget(L"about:blank", scrape.targetId, error, true)) return false;
+bool openScrape(cdp::Session& session, Scrape& scrape, std::wstring& error, bool hidden=true) {
+    if (!session.newTarget(L"about:blank", scrape.targetId, error, hidden)) return false;
     if (!session.attach(scrape.targetId, scrape.sessionId, error)) {
         session.closeTarget(scrape.targetId);
         return false;
@@ -296,6 +304,128 @@ bool readOrigin(cdp::Session& session, const Scrape& scrape, const Page& page, O
 } // namespace
 
 Store& store() { return state; }
+
+// Read only the rendered playlist shelf. Never follow recommendations, export
+// browser state or pass anything except public watch IDs to the media worker.
+bool readPlaylistRows(const Playlist& list, bool allowLaunch, const std::function<bool()>& cancelled,
+                      std::string& json, std::wstring& error) {
+    if (cancelled() || (!allowLaunch && !runtime::paneAlivePublished())) return false;
+    cdp::Session session;
+    // The newer YouTube card layout loads the next page only when Brave
+    // renders its bottom marker. A windowless page can stall after 100 rows.
+    bool hidden = list.id!=L"LL";
+    Scrape scrape;
+    auto connect=[&] {
+        return runtime::openLibrarySession(session,false,error) && openScrape(session,scrape,error,hidden);
+    };
+    if (!connect()) {
+        if (cancelled() || !runtime::paneAlivePublished()) return false;
+        session.close();
+        scrape={};
+        Sleep(400);
+        if (cancelled() || !connect()) return false;
+    }
+    struct Close {
+        cdp::Session& session;
+        Scrape& page;
+        ~Close() { if (!page.targetId.empty()) session.closeTarget(page.targetId); }
+    } close{session,scrape};
+    const bool musicFirst = list.id==L"LM" || list.id==L"SS" || (list.origin==L"music" && !list.both);
+    std::string partial;
+    for (bool music : {musicFirst,!musicFirst}) {
+        if (cancelled()) return false;
+        // These automatic lists are site-specific. Never substitute Liked
+        // Videos for Liked Music, even when their contents overlap.
+        if ((!music && list.id==L"LM") || (music && (list.id==L"WL" || list.id==L"LL"))) continue;
+        const auto url = std::wstring(music ? L"https://music.youtube.com" : L"https://www.youtube.com") +
+                         L"/playlist?list=" + list.id;
+        const auto quoted = widen(cdp::jsonString(url));
+        const auto navigate=[&] {
+            return session.callIn(scrape.sessionId,L"Page.navigate",L"{\"url\":"+quoted+L"}",error,8000);
+        };
+        if (!navigate()) continue;
+        const auto script = LR"JS((wanted=>{
+            const url=new URL(wanted), id=url.searchParams.get('list');
+            if(location.origin!==url.origin || location.pathname!='/playlist' ||
+               new URL(location.href).searchParams.get('list')!==id) return '';
+            const music=location.hostname==='music.youtube.com';
+            const shelf=document.querySelector(music ?
+                'ytmusic-playlist-shelf-renderer' : 'ytd-playlist-video-list-renderer');
+            // Liked videos and some newer playlists use YouTube's card list.
+            // Restrict those links to the requested list in the main column.
+            const root=shelf || (!music && document.querySelector('ytd-browse:not([hidden]) #primary yt-section-list-renderer'));
+            if(!root) return document.querySelector('ytd-alert-renderer,ytmusic-message-renderer,ytmusic-error-screen') ? 'absent' : '';
+            const rows=[...root.querySelectorAll(!shelf ? 'yt-lockup-view-model' :
+                music ? 'ytmusic-responsive-list-item-renderer' : 'ytd-playlist-video-renderer')];
+            if(!rows.length) return '';
+            const scroller=document.scrollingElement;
+            const top=scroller.scrollTop;
+            const next=root.querySelector('ytd-continuation-item-renderer,yt-continuation-item-renderer,ytmusic-continuation-item-renderer,yt-continuation-item-view-model');
+            rows[rows.length-1].scrollIntoView({block:'center'});
+            if(scroller.scrollTop!==top) {
+                document.dispatchEvent(new Event('scroll',{bubbles:true}));
+                window.dispatchEvent(new Event('resize'));
+            }
+            const signature=rows.length+'|'+root.scrollHeight;
+            if(window.__eiRowCount!==signature) {
+                window.__eiRowCount=signature; window.__eiStable=Date.now(); return 'loading';
+            }
+            const loading=next?.getClientRects().length || root.querySelector('[aria-busy="true"]')?.getClientRects().length;
+            if(loading && Date.now()-window.__eiStable>=3500 && Date.now()-window.__eiStable<10000) return 'render';
+            if(Date.now()-window.__eiStable<(loading?10000:1400)) return '';
+            const header=document.querySelector(music ? 'ytmusic-responsive-header-renderer,ytmusic-detail-header-renderer'
+                : 'ytd-playlist-header-renderer,yt-page-header-renderer');
+            const count=header?.innerText.match(/\b(\d{1,3}(?:,\d{3})*|\d+)\s+(?:videos?|songs?|tracks?)\b/i);
+            const total=count ? Number(count[1].replaceAll(',','')) : rows.length;
+            if(total>rows.length && Date.now()-window.__eiStable<4500) return '';
+            const entries=[];
+            for(const row of rows) {
+                const link=row.querySelector('a.ytLockupMetadataViewModelTitle') ||
+                    row.querySelector('a#video-title[href],.title a[href*="watch?"],a[href*="/watch?"],a[href*="/shorts/"]');
+                if(!link) continue;
+                const watch=new URL(link.href,location.href);
+                if(!shelf && watch.searchParams.get('list')!==id) continue;
+                if(!['www.youtube.com','music.youtube.com'].includes(watch.hostname)) return 'incomplete';
+                const video=watch.pathname==='/watch' ? watch.searchParams.get('v') :
+                    watch.pathname.match(/^\/shorts\/([\w-]+)/)?.[1];
+                if(!video || !/^[\w-]{11}$/.test(video)) return 'incomplete';
+                const title=row.querySelector('#video-title,.title')?.textContent.trim() || link.textContent.trim();
+                const artist=row.querySelector('ytd-channel-name a,.secondary-flex-columns a,a[href^="/@"],a[href^="/channel/"]')?.textContent.trim();
+                entries.push({id:video,title:title||video,artist:artist||''});
+            }
+            if(!entries.length) return 'incomplete';
+            const unlisted=Math.max(total,rows.length)-entries.length;
+            return (unlisted?'partial:':'')+JSON.stringify({id,playlist_count:entries.length,unlisted,entries});
+        })()JS" + quoted + L")";
+        auto deadline=GetTickCount64()+18000;
+        const auto limit=GetTickCount64()+180000;
+        while (!cancelled() && GetTickCount64()<deadline) {
+            std::wstring value;
+            if (session.evaluateIn(scrape.sessionId,script,&value,error,3000) && !value.empty()) {
+                if (value.front()==L'{') { json=toUtf8(value); return true; }
+                if (value==L"loading") deadline=std::min(limit,GetTickCount64()+18000);
+                else if (value==L"render") {
+                    if (hidden) {
+                        session.closeTarget(scrape.targetId);
+                        scrape={};
+                        hidden=false;
+                        if (!openScrape(session,scrape,error,false) || !navigate()) return false;
+                        deadline=std::min(limit,GetTickCount64()+18000);
+                    }
+                }
+                else {
+                    if (value.starts_with(L"partial:") && partial.empty()) partial=toUtf8(value.substr(8));
+                    break;
+                }
+            }
+            if (!session.isOpen()) return false;
+            Sleep(300);
+        }
+    }
+    if (!partial.empty() && !cancelled()) { json=std::move(partial); return true; }
+    error=L"Playlist missing or incomplete. Check sign-in in Brave.";
+    return false;
+}
 
 Store snapshot() {
     std::lock_guard<std::mutex> lock(gate);
@@ -453,6 +583,10 @@ bool syncFromPane(cdp::Session& session, std::wstring& detail) {
     else state.auth = AuthState::Unknown;
     if (ok && state.auth == AuthState::SignedOut) {
         state.status = L"YouTube Music is signed out.";
+    } else if (!ok && state.everSynced && !state.lists().empty()) {
+        // A failed second origin must not shrink the visible library to the
+        // first origin alone. Keep the last complete snapshot until retry.
+        state.status = L"Sync incomplete. Showing the last saved library.";
     } else if (musicRead && musicRead->ok && state.auth == AuthState::SignedIn) {
         state.setLists(std::move(merged));
         state.everSynced = true;

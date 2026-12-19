@@ -369,12 +369,12 @@ std::vector<Path> pickFiles(HWND owner,bool multiple){
     if(FAILED(dlg->Show(owner)))return files;ComPtr<IShellItemArray> arr;if(FAILED(dlg->GetResults(&arr)))return files;
     DWORD n{};arr->GetCount(&n);for(DWORD i=0;i<n;++i){ComPtr<IShellItem> item;PWSTR p{};if(SUCCEEDED(arr->GetItemAt(i,&item)) && SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH,&p))){files.emplace_back(p);CoTaskMemFree(p);}}return files;
 }
-Path pickFolder(HWND owner,const Path& current){
+Path pickFolder(HWND owner,const Path& current,const wchar_t* title){
     ComPtr<IFileOpenDialog> dlg;
     if(FAILED(CoCreateInstance(CLSID_FileOpenDialog,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&dlg))))return {};
     FILEOPENDIALOGOPTIONS opts{};dlg->GetOptions(&opts);
     dlg->SetOptions(opts|FOS_PICKFOLDERS|FOS_FORCEFILESYSTEM|FOS_PATHMUSTEXIST);
-    dlg->SetTitle(L"Choose a capture folder");
+    dlg->SetTitle(title);
     if(!current.empty()){
         ComPtr<IShellItem> start;
         if(SUCCEEDED(SHCreateItemFromParsingName(current.c_str(),nullptr,IID_PPV_ARGS(&start))))dlg->SetFolder(start.Get());

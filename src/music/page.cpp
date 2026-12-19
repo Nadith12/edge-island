@@ -1,6 +1,8 @@
 #include "page.h"
+#include "local-player.h"
 
 #include <objbase.h>
+#include <netlistmgr.h>
 #include <shellapi.h>
 
 #include <algorithm>
@@ -8,10 +10,88 @@
 #include <condition_variable>
 #include <deque>
 #include <functional>
+#include <filesystem>
+#include <fstream>
+#include <unordered_map>
+#include <unordered_set>
 #include <mutex>
 #include <thread>
 
 namespace music::ui {
+// Independent of the remote library cache. Keep absent IDs in the saved
+// order so an offline launch or a partial sync cannot forget their places.
+struct PlaylistOrder {
+    using Id = std::wstring;
+    std::vector<Id> normal, pins;
+    std::unordered_set<Id> archived;
+
+    static std::filesystem::path path() {
+        return std::filesystem::path(appDataDir()) / L"playlist-order.tsv";
+    }
+    static bool valid(const Id& id) {
+        return !id.empty() && id.size()<=128 &&
+            id.find_first_not_of(L"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")==id.npos;
+    }
+    void load() {
+        std::ifstream input(path());
+        std::unordered_set<Id> seen, pinned;
+        for (std::string line; std::getline(input,line);) {
+            if (line.size()<3 || line[1]!='\t') continue;
+            Id id(line.begin()+2,line.end());
+            if (!valid(id)) continue;
+            if (line[0]=='P' && pinned.insert(id).second) pins.push_back(id);
+            if (line[0]=='A') archived.insert(id);
+            if ((line[0]=='A'||line[0]=='N') && seen.insert(id).second) normal.push_back(id);
+        }
+    }
+    bool save() const {
+        const auto file=path();
+        const auto temp=file.wstring()+L".tmp."+std::to_wstring(GetCurrentProcessId());
+        std::ofstream output{std::filesystem::path(temp)};
+        if (!output) return false;
+        auto write=[&](char kind,const Id& id) {
+            if (!valid(id)) return;
+            output<<kind<<'\t';
+            for (auto ch:id) output.put(static_cast<char>(ch));
+            output<<'\n';
+        };
+        for (const auto& id:pins) write('P',id);
+        for (const auto& id:normal) write(archived.contains(id)?'A':'N',id);
+        output.close();
+        if (output && MoveFileExW(temp.c_str(),file.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)) return true;
+        DeleteFileW(temp.c_str());
+        return false;
+    }
+    void remember(const std::vector<Playlist>& rows) {
+        std::unordered_set<Id> seen(normal.begin(),normal.end());
+        for (const auto& row:rows) if (seen.insert(row.id).second) normal.push_back(row.id);
+    }
+    bool change(const Id& id, PlaylistEdit edit, const Id& destination) {
+        if (!valid(id)) return false;
+        const bool pinned=std::find(pins.begin(),pins.end(),id)!=pins.end();
+        switch (edit) {
+        case PlaylistEdit::Pin:
+            if (pinned || archived.contains(id)) return false;
+            pins.insert(pins.begin(),id); return true;
+        case PlaylistEdit::Unpin: return std::erase(pins,id)>0;
+        case PlaylistEdit::Archive:
+            std::erase(pins,id); return archived.insert(id).second;
+        case PlaylistEdit::Restore: return archived.erase(id)>0;
+        case PlaylistEdit::Move: {
+            if (archived.contains(id) || archived.contains(destination) || id==destination ||
+                pinned!=(std::find(pins.begin(),pins.end(),destination)!=pins.end())) return false;
+            auto& ids=pinned?pins:normal;
+            auto from=std::find(ids.begin(),ids.end(),id), to=std::find(ids.begin(),ids.end(),destination);
+            if (from==ids.end() || to==ids.end()) return false;
+            if (from<to) std::rotate(from,from+1,to+1);
+            else std::rotate(to,from,from+1);
+            return true;
+        }
+        }
+        return false;
+    }
+};
+
 namespace {
 
 State current;
@@ -40,6 +120,9 @@ unsigned long long volumeRevision{};
 int pendingVolume{-1};
 std::atomic<unsigned long long> modeRevision{};
 std::atomic<bool> closingBrowser{};
+std::atomic<unsigned long long> selection{};
+std::atomic<bool> resolving{};
+std::mutex selectionGate;
 std::atomic<unsigned long long> seekRevision{};
 std::thread pollThread;
 std::atomic<bool> pollQuit{};
@@ -377,9 +460,18 @@ void libraryWorker() {
         }
         std::wstring detail;
         cdp::Session scrape;
-        const bool ok = runtime::openLibrarySession(scrape, mutedByEnvironment(), detail) &&
+        const bool localAtStart = local::state().active;
+        const auto version = selection.load();
+        const bool ok = runtime::openLibrarySession(scrape, localAtStart || mutedByEnvironment(), detail) &&
                         library::syncFromPane(scrape, detail);
-        if (ok && library::snapshot().auth == library::AuthState::SignedIn) library::save();
+        if (ok && library::snapshot().auth == library::AuthState::SignedIn) {
+            library::save();
+            downloads::checkUpdates();
+        }
+        if (localAtStart && !quitting) enqueueAction([version] {
+            if (version == selection && local::state().active && !signingIn)
+                runtime::closePlaybackPane();
+        });
         if (!detail.empty()) setNotice(detail);
         syncing = false;
         syncStartedAt = 0;
@@ -511,7 +603,46 @@ SignInSignal signInSignal(bool attempting, bool paneSeen, bool paneAlive, const 
 }
 
 void State::refreshLibrary(library::Store next) {
+    if (copies && !copies->empty()) {
+        auto merged = next.lists();
+        std::unordered_set<std::wstring> ids;
+        for (const auto& row : merged) ids.insert(row.id);
+        for (const auto& item : *copies)
+            if (ids.insert(item.playlist.id).second) merged.push_back(item.playlist);
+        if (merged.size() != next.lists().size()) next.setLists(std::move(merged));
+    }
+    sourceRows=next.playlists;
     library = std::move(next);
+    applyOrder();
+}
+
+void State::applyOrder() {
+    if (!sourceRows) sourceRows=library.playlists;
+    pinnedCount=archivedCount=0;
+    if (order && !order->normal.empty()) {
+        std::unordered_map<std::wstring,const Playlist*> byId;
+        for (const auto& row:*sourceRows) {
+            byId.emplace(row.id,&row);
+            if (order->archived.contains(row.id)) ++archivedCount;
+        }
+        if (showingArchive && !archivedCount) {
+            showingArchive=false;
+            selectedId=mainSelection;
+        }
+        std::vector<Playlist> visible;
+        visible.reserve(sourceRows->size());
+        auto append=[&](const std::wstring& id) {
+            auto found=byId.find(id);
+            if (found==byId.end() || order->archived.contains(id)!=showingArchive) return;
+            visible.push_back(*found->second);
+            byId.erase(found);
+        };
+        if (!showingArchive) for (const auto& id:order->pins) append(id);
+        pinnedCount=int(visible.size());
+        for (const auto& id:order->normal) append(id);
+        for (const auto& row:*sourceRows) append(row.id);
+        library.setLists(std::move(visible));
+    } else library.playlists=sourceRows;
     const auto& rows = library.lists();
     if (rows.empty()) { selected = 0; return; }
     selected = std::clamp(selected, 0, int(rows.size()) - 1);
@@ -519,6 +650,63 @@ void State::refreshLibrary(library::Store next) {
     const auto found = std::find_if(rows.begin(), rows.end(), [&](const Playlist& row) { return row.id == selectedId; });
     if (found != rows.end()) selected = int(found - rows.begin());
     selectedId = rows[selected].id;
+}
+
+bool editPlaylist(const std::wstring& id, PlaylistEdit edit, const std::wstring& destination) {
+    std::unique_lock lock(stateGate);
+    State* page=&current;
+    bool persist=true;
+#ifdef EDGE_ISLAND_TEST_HOOKS
+    if (testMode) { page=&testState; persist=false; }
+#endif
+    const auto& rows=page->library.lists();
+    auto visible=[&](const auto& key) {
+        return std::any_of(rows.begin(),rows.end(),[&](const Playlist& p){return p.id==key;});
+    };
+    if (!visible(id) || (edit==PlaylistEdit::Move && !visible(destination))) return false;
+    auto order=page->order ? std::make_shared<PlaylistOrder>(*page->order) : std::make_shared<PlaylistOrder>();
+    order->remember(page->sourceRows ? *page->sourceRows : rows);
+    if (!order->change(id,edit,destination)) return false;
+    if (persist && !order->save()) {
+        lock.unlock();
+        message(L"Couldn’t save playlist order.");
+        return false;
+    }
+    page->order=std::move(order);
+    if (edit==PlaylistEdit::Restore) page->mainSelection=id;
+    else if (edit!=PlaylistEdit::Archive) page->selectedId=id;
+    page->applyOrder();
+    return true;
+}
+
+void toggleArchive() {
+    std::lock_guard lock(stateGate);
+    State* page=&current;
+#ifdef EDGE_ISLAND_TEST_HOOKS
+    if (testMode) page=&testState;
+#endif
+    if (!page->archivedCount) return;
+    if (!page->showingArchive) {
+        page->mainSelection=page->selectedId;
+        page->selectedId.clear();
+        page->selected=0;
+    } else page->selectedId=page->mainSelection;
+    page->showingArchive=!page->showingArchive;
+    page->applyOrder();
+}
+
+void refreshDownloads() {
+    auto copies = std::make_shared<const std::vector<downloads::Status>>(downloads::snapshot());
+    const bool chosen = !downloads::root().empty();
+    std::lock_guard<std::mutex> lock(stateGate);
+    current.copies = std::move(copies);
+    current.folderChosen = chosen;
+    current.refreshLibrary(library::snapshot());
+}
+
+void message(std::wstring text) {
+    setNotice(std::move(text));
+    postChanged();
 }
 
 void initialize(HWND island) {
@@ -531,6 +719,12 @@ void initialize(HWND island) {
     // messages cannot run on the pane's worker threads.
     runtime::pane().prepareStrip(island);
     library::load();
+    auto order=std::make_shared<PlaylistOrder>();
+    order->load();
+    current.order=std::move(order);
+    local::initialize(island);
+    downloads::initialize(island);
+    refreshDownloads();
     runtime::refreshFilters();
     {
         std::lock_guard<std::mutex> lock(stateGate);
@@ -545,6 +739,7 @@ void initialize(HWND island) {
 
 void shutdown() {
     quitting = true;
+    ++selection;
     pollQuit = true;
     actionQuit = true;
     {
@@ -557,9 +752,22 @@ void shutdown() {
     signingIn = false;
     signInStartedAt = 0;
     runtime::stopPlaylistWorker();
-    if (pollThread.joinable()) pollThread.join();
-    if (actionThread.joinable()) actionThread.join();
-    if (libraryThread.joinable()) libraryThread.join();
+    // Browser show/hide and shutdown may synchronously message the strip
+    // owned by this thread. Drain sent messages while waiting for workers.
+    auto joinWorker = [](std::thread& worker) {
+        if (!worker.joinable()) return;
+        HANDLE thread = worker.native_handle();
+        while (MsgWaitForMultipleObjects(1,&thread,FALSE,INFINITE,QS_SENDMESSAGE)==WAIT_OBJECT_0+1) {
+            MSG msg{};
+            PeekMessageW(&msg,nullptr,WM_NULL,WM_NULL,PM_NOREMOVE);
+        }
+        worker.join();
+    };
+    joinWorker(pollThread);
+    joinWorker(actionThread);
+    joinWorker(libraryThread);
+    local::shutdown();
+    downloads::shutdown();
     // Closing the island must not navigate the pane: its page keeps playing,
     // and the next island attaches to the same browser. Drop only the DevTools
     // socket; the pane lifecycle patch detaches the process group without
@@ -584,7 +792,8 @@ void open() {
         // First visit: start the pane hidden and prove the session by reading
         // the page's own state before showing cached lists. The sync also fills
         // the playlists when the account is signed in.
-        if (runtime::install().found() && library::snapshot().auth == library::AuthState::Unknown)
+        if (downloads::root().empty() && runtime::install().found() &&
+            library::snapshot().auth == library::AuthState::Unknown)
             beginSync();
     }
     tick();
@@ -594,18 +803,18 @@ bool checkTimedOut(bool active, ULONGLONG started, ULONGLONG now) {
     return active && (started == 0 || now - started >= CheckTimeoutMs);
 }
 
-void tick() {
+void tick(bool keepPolling) {
 #ifdef EDGE_ISLAND_TEST_HOOKS
     if (testMode) return;
 #endif
     if (!initialized || quitting) return;
-    pollActiveUntil = GetTickCount64() + 3000;
+    if (keepPolling) pollActiveUntil = GetTickCount64() + 3000;
     std::lock_guard<std::mutex> lock(stateGate);
     // Published snapshots only: the timer that calls this runs on the island's
     // UI thread and must never wait for, or call into, the browser.
     current.paneAlive = runtime::paneAlivePublished();
     current.paneVisible = runtime::paneVisiblePublished();
-    current.starting = starting.load() || runtime::playbackPending();
+    current.starting = starting.load() || resolving || runtime::playbackPending();
     current.syncing = syncing.load();
     current.refreshLibrary(library::snapshot());
     const ULONGLONG now = GetTickCount64();
@@ -632,7 +841,7 @@ void tick() {
         noticeUntil = now + 8000;
     }
     current.signingIn = signingIn.load();
-    current.starting = starting.load() || runtime::playbackPending();
+    current.starting = starting.load() || resolving || runtime::playbackPending();
     // A proven signed-in session has live rows; keep a signed-out cached view
     // open instead of dropping the person back to an empty sign-in card.
     if (current.library.auth == library::AuthState::SignedIn && !current.syncTimedOut && current.library.everSynced) current.showCached = false;
@@ -652,7 +861,7 @@ void tick() {
     }
     // The switch is done: do not leave "Starting player..." on a page that has
     // already started. A real error was installed above and is left alone.
-    if (!runtime::playbackPending() && playbackError.empty() &&
+    if (!resolving && !runtime::playbackPending() && playbackError.empty() &&
         (current.notice == L"Starting player…" || current.notice.rfind(L"Opening ", 0) == 0))
         current.notice.clear();
     if (!current.notice.empty() && GetTickCount64() >= noticeUntil) current.notice.clear();
@@ -703,6 +912,124 @@ void showCached() {
     postChanged();
 }
 
+namespace {
+bool internetAvailable() {
+    // If NLM is unavailable, still let the normal browser attempt play.
+    HRESULT apartment = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    INetworkListManager* manager{};
+    VARIANT_BOOL connected = VARIANT_TRUE;
+    if (SUCCEEDED(CoCreateInstance(__uuidof(NetworkListManager), nullptr, CLSCTX_ALL,
+                                   IID_PPV_ARGS(&manager)))) {
+        if (FAILED(manager->get_IsConnectedToInternet(&connected))) connected = VARIANT_TRUE;
+        manager->Release();
+    }
+    if (SUCCEEDED(apartment)) CoUninitialize();
+    return connected != VARIANT_FALSE;
+}
+
+void routePlaylist(Playlist chosen, bool onlineOnly) {
+    unsigned long long version;
+    {
+        std::lock_guard<std::mutex> lock(selectionGate);
+        version = ++selection;
+        resolving = true;
+        runtime::cancelPlaylistSwitches();
+    }
+    enqueueAction([chosen = std::move(chosen), version, onlineOnly] {
+        auto stale = [version] { return quitting || version != selection || closingBrowser; };
+        auto finish = [version](std::wstring note) {
+            std::lock_guard<std::mutex> lock(selectionGate);
+            if (version != selection) return;
+            resolving = false;
+            if (!note.empty()) setNotice(std::move(note));
+        };
+        if (stale()) return;
+        runtime::trace(L"selection.resolve");
+        bool complete = false;
+        const auto items = onlineOnly ? std::vector<downloads::Item>{} : downloads::resolve(chosen.id, complete);
+        if (stale()) return;
+        auto startSaved = [&]() {
+            runtime::trace(L"selection.prepare");
+            const auto settings = loadSettings();
+            std::wstring error;
+            const int volume = mutedByEnvironment() ? 0 : settings.volume < 0 ? 80 : settings.volume;
+            if (!local::prepare(chosen, items, volume, settings.shuffle, settings.loop, error)) {
+                finish(error.empty() ? L"Couldn’t open this copy. Try Repair." : error);
+                return;
+            }
+            if (stale()) { local::cancelPrepare(); return; }
+            runtime::trace(L"selection.prepared");
+            const bool show = runtime::paneVisiblePublished() || local::state().visible;
+            if (!runtime::closePlaybackPane()) {
+                local::cancelPrepare();
+                finish(L"Brave is still playing. Try again.");
+                return;
+            }
+            if (stale()) { local::cancelPrepare(); return; }
+            runtime::trace(L"selection.commit");
+            if (!local::play()) {
+                finish(L"Playback failed. Check the saved files.");
+                return;
+            }
+            if (stale()) return;
+            auto active = local::state();
+            if (show && active.video && !active.visible) local::showVideo(islandWindow);
+            saveLastPlaylist(chosen.id);
+            finish(complete ? L"" : items.size() == 1 ? L"Playing 1 saved track"
+                                                       : L"Playing " + std::to_wstring(items.size()) + L" saved tracks");
+        };
+        if (complete && !items.empty()) { startSaved(); return; }
+        runtime::trace(L"selection.check-online");
+        if (!internetAvailable() || !runtime::install().found()) {
+            if (stale()) return;
+            if (!items.empty()) { startSaved(); return; }
+            const auto root = downloads::root();
+            std::error_code ec;
+            if (!root.empty() && !std::filesystem::is_directory(root, ec)) finish(L"Connect your download folder.");
+            else if (!runtime::install().found()) finish(L"Install Brave to play online.");
+            else finish(onlineOnly ? L"You’re offline." : L"This playlist hasn’t been saved yet.");
+            return;
+        }
+        if (stale()) return;
+        const auto previous = local::state();
+        {
+            std::lock_guard<std::mutex> lock(selectionGate);
+            if (!stale()) runtime::playPlaylistAsync(chosen, mutedByEnvironment(), previous.active);
+        }
+        // Leave ordinary Brave switches to the existing coalescing worker.
+        if (!previous.active && items.empty()) { finish({}); return; }
+        while (!stale() && runtime::playbackPending()) Sleep(35);
+        bool started = !stale() && runtime::playbackStarted();
+        if (started && previous.active) {
+            local::pause();
+            started = !stale() && runtime::releasePlaybackAudio();
+            runtime::trace(started ? L"selection.released" : L"selection.rollback");
+        }
+        if (started && !stale()) {
+            if (previous.active) local::stop();
+            if (previous.visible) runtime::showPane();
+            finish({});
+            return;
+        }
+        if (closingBrowser) return;
+        if (previous.active) {
+            if (!runtime::closePlaybackPane()) {
+                finish(L"Brave is still open. Close it and retry.");
+                return;
+            }
+            if (!quitting) local::resumeAfterHandoff();
+        }
+        if (stale()) return;
+        if (!items.empty()) { startSaved(); return; }
+        finish(L"Brave couldn’t start this playlist.");
+    });
+}
+} // namespace
+
+void playOnlineOnce(const Playlist& playlist) {
+    if (!closingBrowser) routePlaylist(playlist, true);
+}
+
 void playIndex(int index) {
 #ifdef EDGE_ISLAND_TEST_HOOKS
     if (testMode) {
@@ -727,7 +1054,7 @@ void playIndex(int index) {
                                                         : L"Starting player…";
         noticeUntil = GetTickCount64() + 30000;
     }
-    runtime::playPlaylistAsync(chosen, mutedByEnvironment());
+    routePlaylist(std::move(chosen), false);
 }
 
 void transport(Transport command) {
@@ -737,12 +1064,14 @@ void transport(Transport command) {
         return;
     }
 #endif
+    if (local::state().active) { if (!resolving) local::transport(command); return; }
     doTransport(command);
 }
 
 void seek(double fraction) {
     if (closingBrowser) return;
     fraction = std::clamp(fraction, 0.0, 1.0);
+    if (local::state().active) { if (!resolving) local::seek(fraction); return; }
 #ifdef EDGE_ISLAND_TEST_HOOKS
     if (testMode) {
         lastSeekFraction = fraction;
@@ -776,10 +1105,12 @@ void seek(double fraction) {
 }
 
 void toggleShuffle() {
+    if (local::state().active) { if (!resolving) local::toggleShuffle(); return; }
     queueMode(true);
 }
 
 void cycleLoop() {
+    if (local::state().active) { if (!resolving) local::cycleLoop(); return; }
     queueMode(false);
 }
 
@@ -904,8 +1235,15 @@ void quitBrowser() {
         return;
     }
 #endif
-    if ((!runtime::paneAlivePublished() && !runtime::playbackPending()) || closingBrowser.exchange(true)) return;
-    runtime::cancelPlaylistSwitches();
+    const bool saved = local::state().active;
+    if ((!saved && !resolving && !runtime::paneAlivePublished() && !runtime::playbackPending()) ||
+        closingBrowser.exchange(true)) return;
+    {
+        std::lock_guard<std::mutex> lock(selectionGate);
+        ++selection;
+        resolving = false;
+        runtime::cancelPlaylistSwitches();
+    }
     {
         std::lock_guard<std::mutex> lock(actionGate);
         actionQueue.clear();
@@ -916,22 +1254,24 @@ void quitBrowser() {
         ++modeRevision;
         pendingVolume = -1;
         current.shufflePending = current.repeatPending = false;
-        current.notice = L"Closing Brave…";
+        current.notice = saved ? L"Stopping playback…" : L"Closing Brave…";
         noticeUntil = GetTickCount64() + 30000;
     }
     postChanged();
     signingIn = false;
     signInPaneSeen = false;
     signInStartedAt = 0;
-    enqueueAction([] {
-        std::wstring how;
-        runtime::stopPane(&how);
+    enqueueAction([saved] {
+        local::stop();
+        runtime::closePlaybackPane();
         {
             std::lock_guard<std::mutex> lock(stateGate);
             current.paneAlive = false;
             current.paneVisible = false;
             current.signingIn = false;
-            current.notice = L"Browser closed; the next playlist starts it again.";
+            current.track = {};
+            current.flags = {};
+            current.notice = saved ? L"Playback stopped." : L"Browser closed. Select a playlist to start again.";
             noticeUntil = GetTickCount64() + 8000;
         }
         closingBrowser = false;
@@ -968,6 +1308,7 @@ void openBrave() {
 void setVolume(int percent) {
     if (closingBrowser) return;
     percent = std::clamp(percent, 0, 100);
+    if (local::state().active) { if (!resolving) local::setVolume(percent); return; }
     const auto request = requestVolume(percent);
 #ifdef EDGE_ISLAND_TEST_HOOKS
     if (testMode) {
@@ -1006,6 +1347,21 @@ State state() {
     if (testMode) snapshot = testState;
 #endif
     if (pendingVolume >= 0) snapshot.flags.volume = pendingVolume;
+    const auto saved = local::state();
+    if (saved.active) {
+        snapshot.track = saved.track;
+        snapshot.localPlayback = true;
+        snapshot.localVideo = saved.video;
+        snapshot.paneVisible = saved.visible;
+        snapshot.localArt = saved.art;
+        snapshot.flags = saved.flags;
+        snapshot.shufflePending = snapshot.repeatPending = false;
+        snapshot.starting = resolving || closingBrowser;
+    }
+    if (runtime::waitingForPreroll() && (snapshot.notice.empty() || snapshot.notice == L"Starting player…" ||
+                                        snapshot.notice.starts_with(L"Opening ")))
+        snapshot.notice = L"Waiting for YouTube ads to finish…";
+    if (!saved.error.empty() && snapshot.notice.empty()) snapshot.notice = saved.error;
     return snapshot;
 }
 
