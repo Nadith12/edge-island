@@ -15,8 +15,8 @@ using Windows.Management.Deployment;
 [assembly: AssemblyTitle("Edge Island Setup")]
 [assembly: AssemblyDescription("Edge Island Setup")]
 [assembly: AssemblyProduct("Edge Island")]
-[assembly: AssemblyInformationalVersion("1.5.8")]
-[assembly: AssemblyFileVersion("1.5.8.0")]
+[assembly: AssemblyInformationalVersion("1.5.9")]
+[assembly: AssemblyFileVersion("1.5.9.0")]
 
 internal static class DesktopSetup
 {

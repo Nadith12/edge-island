@@ -16,7 +16,7 @@ Edge Island is a Windows shell replacement that turns the taskbar into a rounded
 
 ## Install
 
-1. Download **`EdgeIsland-1.5.8-win64.zip`** from the release.
+1. Download **`EdgeIsland-1.5.9-win64.zip`** from the release.
 2. Extract **`EdgeIslandSetup.exe`** anywhere and run it.
 3. Edge Island opens on the taskbar. That is the whole install.
 
@@ -124,7 +124,9 @@ The standalone `EdgeIslandMusic.exe` is retired. Setup stops and removes it (and
 
 ## Taskbar shortcuts
 
-Right-click the Windows logo to open the native Windows power user menu above Start. Edge Island follows the logo as the dock changes width and keeps the menu inside the current display's work area.
+Edge Island uses dark context menus for the taskbar, Start search, notifications, music and playlists. The search field's **More text options…** command opens Windows' built-in editing menu.
+
+Right-click the Windows logo to open Edge Island's shortcut menu directly above Start. It uses a Windows popup with English labels, including system tools, Terminal, and power commands. If the Windows Terminal alias is unavailable, the Terminal commands open Windows PowerShell. Win+X still opens Explorer's own menu.
 
 Right-click an app in **Hidden icons** to use its menu. The drawer and dock stay visible while you choose a command or navigate a submenu.
 
@@ -185,11 +187,11 @@ The allow list stores exact AUMIDs under `[Notifications]` in `settings.ini`; it
 
 | File | Contents |
 | --- | --- |
-| `EdgeIsland-1.5.8-win64.zip` | **`EdgeIslandSetup.exe`** only. This is the complete per-user installer. |
-| `EdgeIsland-1.5.8-source.zip` | Source, tests, package assets, build scripts, LICENSE and this README. |
+| `EdgeIsland-1.5.9-win64.zip` | **`EdgeIslandSetup.exe`** only. This is the complete per-user installer. |
+| `EdgeIsland-1.5.9-source.zip` | Source, tests, package assets, build scripts, LICENSE and this README. |
 | `SHA256SUMS.txt` | SHA-256 of both release archives. |
 
-The app reports its version in **Island settings** (next to the title) and in the tray icon tooltip: **Edge Island 1.5.8**. Setup and the app executable report **1.5.8** in their Windows file properties.
+The app reports its version in **Island settings** (next to the title) and in the tray icon tooltip: **Edge Island 1.5.9**. Setup and the app executable report **1.5.9** in their Windows file properties.
 
 ## Build from source
 

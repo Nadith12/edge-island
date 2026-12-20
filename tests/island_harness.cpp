@@ -39,6 +39,42 @@ void check(bool condition, const char* name) {
     else { ++failed; std::printf("FAIL: %s\n", name); }
 }
 
+void menuPreview(HWND w,const wchar_t* path){
+    if(!GetEnvironmentVariableW(L"EDGEISLAND_MENU_PREVIEW",nullptr,0))return;
+    RECT rect{};GetWindowRect(w,&rect);
+    Bitmap shot(rect.right-rect.left,rect.bottom-rect.top,PixelFormat32bppRGB);
+    {
+        Graphics g(&shot);
+        HDC dc=g.GetHDC();
+        SendMessageW(w,WM_PRINT,WPARAM(dc),PRF_CLIENT|PRF_NONCLIENT|PRF_ERASEBKGND);
+        g.ReleaseHDC(dc);
+    }
+    CLSID png{};
+    CLSIDFromString(L"{557cf406-1a04-11d3-9a73-0000f81ef32e}",&png);
+    shot.Save(path,&png);
+}
+
+template<class Open> bool probeMenu(const wchar_t* path,Open open){
+    static const wchar_t* preview;
+    static bool styled;
+    preview=path;
+    styled=false;
+    UINT_PTR timer=SetTimer(nullptr,0,65,[](HWND,UINT,UINT_PTR id,DWORD){
+        KillTimer(nullptr,id);
+        for(HWND w=nullptr;(w=FindWindowExW(nullptr,w,L"#32768",nullptr));){
+            if(!IsWindowVisible(w) || GetWindowThreadProcessId(w,nullptr)!=GetCurrentThreadId())continue;
+            styled=!popup::active.empty();
+            menuPreview(w,preview);
+            break;
+        }
+        EndMenu();
+    });
+    if(!timer)return false;
+    open();
+    KillTimer(nullptr,timer);
+    return styled && popup::active.empty();
+}
+
 std::wstring tempIni() {
     wchar_t tempPath[MAX_PATH]{};
     GetTempPathW(MAX_PATH, tempPath);
@@ -850,59 +886,97 @@ int main(int argc,char** argv) {
         replacement=true;
         auto& bar=extraDockView;
         ShowWindow(extraDockWindow,SW_SHOWNOACTIVATE);
-        POINT startPoint{LONG(32*bar.scale),LONG(32*bar.scale)};
-        ClientToScreen(extraDockWindow,&startPoint);
-        SendMessageW(extraDockWindow,WM_CONTEXTMENU,WPARAM(extraDockWindow),MAKELPARAM(startPoint.x,startPoint.y));
-        check(sentModifier==VK_LWIN && sentKey=='X',"right-click Start dispatches Win+X on a secondary dock");
-        stopPowerMenuWatch();
-        {
-            View sample(Surface::Dock);
-            for(auto area:{RECT{0,0,1920,1080},RECT{1920,3,3840,1203},RECT{-1920,0,0,1080}}){
-                sample.screen.rcWork=area;
-                for(float scale:{1.f,1.25f,1.5f}){
-                    sample.scale=scale;
-                    for(int length:{480,840}){
-                        LONG width=LONG(length*scale), center=(area.left+area.right)/2;
-                        sample.frame={center-width/2,area.bottom-LONG(56*scale),center+width/2,area.bottom};
-                        POINT pos=powerMenuPosition(sample,204,586);
-                        check(pos.x+102==sample.frame.left+std::lround(35*scale) &&
-                              pos.y+586==sample.frame.top-std::lround(5*scale),
-                              "the native menu follows the Start glyph across widths, displays and DPI");
+        HMENU shortcuts=buildPowerMenu();
+        check(shortcuts && GetMenuItemCount(shortcuts)==20 &&
+              GetMenuItemCount(GetSubMenu(shortcuts,18))==4,
+              "Start has all shortcut groups and the four power commands");
+        popup::begin(shortcuts,1.f);
+        HMENU shutdownMenu=GetSubMenu(shortcuts,18);
+        popup::begin(shutdownMenu,1.f);
+        auto keyChoice=popup::handle(WM_MENUCHAR,MAKEWPARAM('T',MF_POPUP),LPARAM(shortcuts),1.f);
+        check(keyChoice && HIWORD(*keyChoice)==MNC_EXECUTE && LOWORD(*keyChoice)==12,
+              "dark Start menu retains its Task Manager mnemonic with a submenu open");
+        popup::end(shutdownMenu);
+        popup::end(shortcuts);
+        check(GetMenuItemID(shortcuts,12)==UINT(PowerItem::Tasks) && GetSubMenu(shortcuts,18)==shutdownMenu,
+              "restoring menu presentation keeps command ids and submenu handles");
+        DestroyMenu(shortcuts);
+        // Exercise the actual WM_CONTEXTMENU path. Observe the OS-created
+        // popup before cancelling it, without launching a single command.
+        static RECT observed{},afterMove{};
+        auto previousApps=apps;
+        const int previousLimit=bar.limit;
+        auto previousScreen=bar.screen;
+        std::vector<MONITORINFOEXW> displays;
+        EnumDisplayMonitors(nullptr,nullptr,[](HMONITOR display,HDC,LPRECT,LPARAM data)->BOOL{
+            MONITORINFOEXW info{sizeof(info)};
+            if(GetMonitorInfoW(display,&info))reinterpret_cast<std::vector<MONITORINFOEXW>*>(data)->push_back(info);
+            return TRUE;
+        },LPARAM(&displays));
+        for(auto& screen:displays)for(float scale:{1.f,1.25f,1.5f})for(int count:{1,9}){
+            bar.screen=screen;bar.scale=scale;bar.limit=10;apps.resize(count);
+            bar.progress=bar.goal=1;bar.started=0;bar.pointer=35;bar.tracking=true;
+            render(bar);
+            observed=afterMove={};
+            POINT startPoint{LONG(std::lround(35*bar.scale)),LONG(32*bar.scale)};
+            ClientToScreen(extraDockWindow,&startPoint);
+            UINT_PTR probe=SetTimer(nullptr,0,65,[](HWND,UINT,UINT_PTR id,DWORD){
+                for(HWND w=nullptr;(w=FindWindowExW(nullptr,w,L"#32768",nullptr));){
+                    if(IsWindowVisible(w) && GetWindowThreadProcessId(w,nullptr)==GetCurrentThreadId()){
+                        if(IsRectEmpty(&observed)){
+                            GetWindowRect(w,&observed);
+                            check(!popup::active.empty(),"the live Start popup uses the dark menu renderer");
+                            menuPreview(w,L"work\\start-menu-dark.png");
+                            SendMessageW(powerMenuOwner,WM_MOUSEMOVE,0,MAKELPARAM(66,26));
+                            SendMessageW(powerMenuOwner,WM_MOUSELEAVE,0,0);
+                            SendMessageW(powerMenuOwner,WM_TIMER,DockAutoHide,0);
+                            return;
+                        }
+                        GetWindowRect(w,&afterMove);
+                        break;
                     }
                 }
-            }
-            sample.frame={-1920,300,-1100,390};
-            auto corner=powerMenuPosition(sample,204,586);
-            check(corner.x==-1920 && corner.y==0,"a constrained Start menu stays inside its own work area");
+                KillTimer(nullptr,id);
+                EndMenu();
+            });
+            if(probe)SendMessageW(extraDockWindow,WM_CONTEXTMENU,WPARAM(extraDockWindow),MAKELPARAM(startPoint.x,startPoint.y));
+            if(probe)KillTimer(nullptr,probe);
+            LONG center=(observed.left+observed.right)/2;
+            std::printf("Start popup: scale %.2f apps %d logo %ld menu %ld gap %ld\n",
+                        scale,count,startPoint.x,center,bar.frame.top-observed.bottom);
+            check(!IsRectEmpty(&observed) && std::abs(center-startPoint.x)<=2 &&
+                  observed.bottom<=bar.frame.top && bar.frame.top-observed.bottom<=12,
+                  "actual Start popup opens centered above the rendered icon");
+            check(EqualRect(&observed,&afterMove) && bar.slideGoal && IsWindowVisible(extraDockWindow),
+                  "moving off Start and polling auto-hide leave the menu and dock in place");
+            check(!powerMenuOwner && !sentKey && !sentModifier,"dismissal releases the dock without sending any shell shortcut");
+            check(popup::active.empty(),"closing Start releases all menu styling resources");
         }
-        // On the isolated desktop the test process stands in for Explorer.
-        // TrackPopupMenu creates a real system popup with its own menu loop.
-        powerMenu.source=extraDockWindow;
-        powerMenu.shell=GetCurrentProcessId();
-        powerMenu.deadline=GetTickCount64()+1500;
-        static bool moved=false;
-        HMENU native=CreatePopupMenu();
-        for(int i=1;i<=18;++i)AppendMenuW(native,MF_STRING,i,L"Menu item");
-        SetForegroundWindow(extraDockWindow);
-        UINT_PTR probe=SetTimer(nullptr,0,80,[](HWND,UINT,UINT_PTR id,DWORD){
-            KillTimer(nullptr,id);
-            auto* source=reinterpret_cast<View*>(GetWindowLongPtrW(powerMenu.source,GWLP_USERDATA));
-            if(source){
-                updatePowerMenu(*source);
-                RECT popup{};
-                if(powerMenu.popup && GetWindowRect(powerMenu.popup,&popup)){
-                    POINT target=powerMenuPosition(*source,popup.right-popup.left,popup.bottom-popup.top);
-                    moved=popup.left==target.x && popup.top==target.y;
-                }
-            }
-            EndMenu();
-        });
-        if(probe)TrackPopupMenu(native,TPM_RETURNCMD|TPM_NONOTIFY,100,100,0,extraDockWindow,nullptr);
-        DestroyMenu(native);
-        check(moved,"a live Windows popup moves from a different location to above Start");
-        updatePowerMenu(bar);
-        check(!powerMenu.source,"closing the native menu releases the dock");
-        stopPowerMenuWatch();
+        apps=previousApps;bar.screen=previousScreen;bar.scale=1.25f;bar.limit=previousLimit;
+        View player(Surface::Island);
+        player.hwnd=extraDockWindow;
+        for(int action:{PlayerPrevious,PlayerPlay,PlayerNext,PlayerVolume,PlayerSeek})
+            player.hit(action,0,0,10,10);
+        check(probeMenu(L"work\\player-menu-dark.png",[&]{playerContextMenu(player,{200,200});}),
+              "top island music commands open and release a styled menu");
+        HMENU notices=buildNotificationMenu();
+        EnableMenuItem(notices,Options,MF_BYCOMMAND|MF_GRAYED);
+        CheckMenuItem(notices,Music,MF_BYCOMMAND|MF_CHECKED);
+        check(probeMenu(L"work\\notice-menu-dark.png",[&]{
+            TrackPopupMenu(notices,TPM_RETURNCMD,200,200,0,extraDockWindow,nullptr);
+        }),"notification menu supports checked and disabled rows");
+        check((GetMenuState(notices,Music,MF_BYCOMMAND)&MF_CHECKED) &&
+              (GetMenuState(notices,Options,MF_BYCOMMAND)&MF_GRAYED),"menu styling preserves command state");
+        DestroyMenu(notices);
+        showLauncher(extraDockWindow,{400,100},true,{});
+        HWND search=FindWindowExW(FindWindowW(L"EdgeIsland.Launcher",nullptr),nullptr,L"EDIT",nullptr);
+        check(search && probeMenu(L"work\\search-menu-dark.png",[&]{
+            SendMessageW(search,WM_CONTEXTMENU,WPARAM(search),MAKELPARAM(300,150));
+        }),"Start search opens and releases a styled editing menu");
+        closeLauncher();
+        disposeLauncher();
+        resetDockInteraction(bar);
+        render(bar);
         showDock(bar,false);
         const double began=bar.phaseAt;
         advanceDock(bar,began+50);

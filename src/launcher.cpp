@@ -1,6 +1,7 @@
 #include "launcher.h"
 #include "content.h"
 #include "paint.h"
+#include "popup.h"
 #include "system.h"
 #include "os.h"
 #include <shlobj.h>
@@ -203,7 +204,42 @@ bool key(WPARAM code){
     if(selected/Columns>=firstRow+rows())firstRow=selected/Columns-rows()+1;
     InvalidateRect(window,nullptr,FALSE);return true;
 }
+// The built-in EDIT popup suppresses WM_INITMENUPOPUP. Route the common
+// commands through the launcher, leaving IME and Unicode options to Windows.
+LRESULT searchMenu(HWND w,WPARAM wp,LPARAM lp){
+    HMENU menu=CreatePopupMenu();
+    if(!menu)return DefSubclassProc(w,WM_CONTEXTMENU,wp,lp);
+    DWORD first{},last{};
+    SendMessageW(w,EM_GETSEL,WPARAM(&first),LPARAM(&last));
+    const bool selection=first!=last;
+    auto add=[&](UINT id,const wchar_t* label,bool enabled){
+        AppendMenuW(menu,MF_STRING|(enabled?MF_ENABLED:MF_GRAYED),id,label);
+    };
+    add(WM_UNDO,L"&Undo",SendMessageW(w,EM_CANUNDO,0,0)!=0);
+    AppendMenuW(menu,MF_SEPARATOR,0,nullptr);
+    add(WM_CUT,L"Cu&t",selection);
+    add(WM_COPY,L"&Copy",selection);
+    add(WM_PASTE,L"&Paste",IsClipboardFormatAvailable(CF_UNICODETEXT)!=FALSE);
+    add(WM_CLEAR,L"&Delete",selection);
+    add(EM_SETSEL,L"Select &all",last-first<DWORD(GetWindowTextLengthW(w)));
+    AppendMenuW(menu,MF_SEPARATOR,0,nullptr);
+    constexpr UINT more=1;
+    add(more,L"&More text options…",true);
+    POINT point{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)};
+    if(lp==-1){
+        GetCaretPos(&point);
+        RECT bounds{};GetClientRect(w,&bounds);
+        point.y=bounds.bottom;
+        ClientToScreen(w,&point);
+    }
+    const UINT command=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_RIGHTBUTTON,point.x,point.y,0,window,nullptr);
+    DestroyMenu(menu);
+    if(command==more)return DefSubclassProc(w,WM_CONTEXTMENU,wp,lp);
+    if(command)SendMessageW(w,command,0,command==EM_SETSEL?-1:0);
+    return 0;
+}
 LRESULT CALLBACK editProc(HWND w,UINT msg,WPARAM wp,LPARAM lp,UINT_PTR,DWORD_PTR){
+    if(msg==WM_CONTEXTMENU)return searchMenu(w,wp,lp);
     if(msg==WM_PAINT && GetWindowTextLengthW(w)==0){
         auto result=DefSubclassProc(w,msg,wp,lp);
         HDC dc=GetDC(w);
@@ -221,6 +257,7 @@ LRESULT CALLBACK editProc(HWND w,UINT msg,WPARAM wp,LPARAM lp,UINT_PTR,DWORD_PTR
     return DefSubclassProc(w,msg,wp,lp);
 }
 LRESULT CALLBACK procedure(HWND w,UINT msg,WPARAM wp,LPARAM lp){
+    if(auto result=popup::handle(msg,wp,lp,scale))return *result;
     float x=GET_X_LPARAM(lp)/scale,y=GET_Y_LPARAM(lp)/scale;
     switch(msg){
     case WM_ERASEBKGND:return 1;

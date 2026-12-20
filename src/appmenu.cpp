@@ -20,7 +20,7 @@ namespace appmenu {
 namespace {
 constexpr UINT MenuKey = WM_APP + 62;
 constexpr UINT_PTR Watch = 1;
-constexpr float PadX = 10.f, HeaderH = 47.f, SectionH = 20.f, RowH = 30.f, CloseRowH = 32.f, BottomPad = 8.f;
+constexpr float PadX = 10.f, HeaderH = 47.f, SectionH = 20.f, RowH = menu::rowHeight, CloseRowH = menu::rowHeight, BottomPad = 8.f;
 constexpr int MaxRecent = 6, MaxWindowRows = 8;
 
 struct Recent {
@@ -211,10 +211,10 @@ void paintSurface(HDC dc, int px, int py) {
         g.SetPixelOffsetMode(PixelOffsetModeHalf);
         g.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
         Canvas c{g};
-        c.box(0, 0, width, height, 18.f, shellBackground);
+        c.box(0, 0, width, height, 10.f, menu::background);
         GraphicsPath border;
-        roundPath(border, .5f, .5f, width - 1.f, height - 1.f, 18.f);
-        Pen pen(Color(line), 1.f);
+        roundPath(border, .5f, .5f, width - 1.f, height - 1.f, 10.f);
+        Pen pen(Color(menu::border), 1.f);
         c.g.DrawPath(&pen, &border);
         for (auto& elem : elems) {
             float y = elem.y;
@@ -222,11 +222,11 @@ void paintSurface(HDC dc, int px, int py) {
             case Elem::Kind::Header:
                 if (icon) c.g.DrawImage(icon.get(), PadX + 4, 11.f, 30.f, 30.f);
                 else { c.box(PadX + 4, 11, 30, 30, 8, tile); c.glyph(0xe737, PadX + 4, 11, 30, 30, 15); }
-                c.text(title, 52.f, 7.f, width - 62.f, 21.f, 14.5f, white, true);
-                if (!subtitle.empty()) c.text(subtitle, 52.f, 27.f, width - 62.f, 15.f, 10.2f, muted);
+                c.text(title, 52.f, 7.f, width - 62.f, 21.f, 14.5f, menu::foreground, true);
+                if (!subtitle.empty()) c.text(subtitle, 52.f, 27.f, width - 62.f, 15.f, 10.2f, menu::secondary);
                 break;
             case Elem::Kind::Section:
-                c.text(elem.text, PadX + 4, y + 4.f, width - PadX * 2 - 8, 16.f, 9.2f, 0xff8e8e93, true);
+                c.text(elem.text, PadX + 4, y + 4.f, width - PadX * 2 - 8, 16.f, 9.2f, menu::secondary, true);
                 break;
             case Elem::Kind::RecentRow:
             case Elem::Kind::WindowRow:
@@ -234,13 +234,13 @@ void paintSurface(HDC dc, int px, int py) {
             case Elem::Kind::CloseRow: {
                 auto& row = rows[size_t(elem.row)];
                 bool selected = hot == elem.row;
-                if (selected) c.box(PadX - 2, y + 1.f, width - (PadX - 2) * 2, elem.h - 2.f, 9.f, 0xff232326);
+                if (selected) c.box(4.f, y + 1.f, width - 8.f, elem.h - 2.f, menu::radius, menu::highlight);
                 wchar_t glyph = row.kind == Row::Kind::CloseAll ? 0xe711 : row.kind == Row::Kind::Window ? 0xe737 : row.kind == Row::Kind::Pin ? (pinTarget.pinned ? 0xe77a : 0xe718) : 0xe8a5;
                 if (row.kind == Row::Kind::Recent && row.link) glyph = 0xe774;
                 c.glyph(glyph, PadX + 5, y + 1, 22.f, elem.h - 2.f, 12.5f, row.kind == Row::Kind::CloseAll ? 0xffe8b4b4 : muted);
                 float right = row.kind == Row::Kind::Window ? 30.f : 0.f;
-                auto label = text::truncate(row.label, width - 46.f - right, 12.4f);
-                c.text(label, PadX + 31, y + 1, width - 46.f - right, elem.h - 2.f, 12.4f, white);
+                auto label = text::truncate(row.label, width - 46.f - right, menu::fontSize);
+                c.text(label, PadX + 31, y + 1, width - 46.f - right, elem.h - 2.f, menu::fontSize, menu::foreground);
                 if (row.kind == Row::Kind::Window) c.glyph(0xe711, width - PadX - 24, y + 1, 20.f, elem.h - 2.f, 10.f, muted);
                 break;
             }

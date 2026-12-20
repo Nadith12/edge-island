@@ -2,6 +2,7 @@
 #include "appmenu.h"
 #include "system.h"
 #include "paint.h"
+#include "popup.h"
 #include "docklayout.h"
 #include "launcher.h"
 #include "content.h"
@@ -1302,78 +1303,116 @@ POINT dockAppMenuAnchor(const View& source,size_t appIndex){
     return {source.frame.left+LONG(std::lround((77.f+44.f*float(appIndex))*source.scale)),source.frame.top};
 }
 
-// Win+X lets Explorer build and operate the native, localized menu. Explorer
-// positions it at its own Start button, so follow only the popup we requested.
-constexpr UINT_PTR PowerMenuWatch=38;
-struct PowerMenu {
-    HWND source{}, popup{};
-    DWORD shell{};
-    ULONGLONG deadline{};
-    HWINEVENTHOOK hook{};
-    std::vector<HWND> existing;
-} powerMenu;
+// Explorer locates Win+X from the stock taskbar. Give Windows the painted
+// Start position when creating our own popup, before the first frame.
+enum class PowerItem : UINT {
+    Apps=1, Mobility, Options, Events, System, Devices, Network, Disks, Management,
+    Terminal, Admin, Tasks, Settings, Explorer, Search, Run, SignOut, Sleep,
+    Shutdown, Restart, Desktop
+};
 
-POINT powerMenuPosition(const View& v,LONG width,LONG height){
-    const RECT& area=v.screen.rcWork;
-    const LONG center=v.frame.left+LONG(std::lround(StartIconX*v.scale));
-    const LONG bottom=v.frame.top-LONG(std::lround(5*v.scale));
-    return {std::clamp(center-width/2,area.left,std::max(area.left,area.right-width)),
-            std::clamp(bottom-height,area.top,std::max(area.top,area.bottom-height))};
+POINT powerMenuAnchor(const View& v){
+    return {v.frame.left+LONG(std::lround(StartIconX*v.scale)),
+            v.frame.top-LONG(std::lround(5*v.scale))};
 }
-void stopPowerMenuWatch(){
-    if(powerMenu.source)KillTimer(powerMenu.source,PowerMenuWatch);
-    if(powerMenu.hook)UnhookWinEvent(powerMenu.hook);
-    powerMenu={};
-}
-bool alignPowerMenu(const View& v,HWND popup){
-    DWORD pid{};
-    GetWindowThreadProcessId(popup,&pid);
-    RECT rect{};
-    if(!pid || pid!=powerMenu.shell || !IsWindowVisible(popup) || !GetWindowRect(popup,&rect))return false;
-    const LONG width=rect.right-rect.left,height=rect.bottom-rect.top;
-    if(width<=0 || height<=0)return false;
-    if(!powerMenu.popup){
-        if(height<=width || std::find(powerMenu.existing.begin(),powerMenu.existing.end(),popup)!=powerMenu.existing.end())
-            return false;
-        powerMenu.popup=popup;
-        SetTimer(v.hwnd,PowerMenuWatch,60,nullptr);
+
+HMENU buildPowerMenu(){
+    using I=PowerItem;
+    HMENU menu=CreatePopupMenu(), power=CreatePopupMenu();
+    if(!menu || !power){
+        if(menu)DestroyMenu(menu);
+        if(power)DestroyMenu(power);
+        return nullptr;
     }
-    const POINT target=powerMenuPosition(v,width,height);
-    if(rect.left!=target.x || rect.top!=target.y)
-        SetWindowPos(popup,nullptr,target.x,target.y,0,0,
-                     SWP_ASYNCWINDOWPOS|SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE);
-    return true;
+    auto add=[&](I id,const wchar_t* title){AppendMenuW(menu,MF_STRING,UINT(id),title);};
+    add(I::Apps,L"Installed apps");
+    add(I::Mobility,L"Mo&bility Center");
+    add(I::Options,L"Power &Options");
+    add(I::Events,L"Event &Viewer");
+    add(I::System,L"S&ystem");
+    add(I::Devices,L"Device &Manager");
+    add(I::Network,L"Net&work Connections");
+    add(I::Disks,L"Dis&k Management");
+    add(I::Management,L"Computer Mana&gement");
+    add(I::Terminal,L"Term&inal");
+    add(I::Admin,L"Terminal (&Admin)");
+    AppendMenuW(menu,MF_SEPARATOR,0,nullptr);
+    add(I::Tasks,L"&Task Manager");
+    add(I::Settings,L"Setti&ngs");
+    add(I::Explorer,L"File &Explorer");
+    add(I::Search,L"&Search");
+    add(I::Run,L"&Run");
+    AppendMenuW(menu,MF_SEPARATOR,0,nullptr);
+    AppendMenuW(power,MF_STRING,UINT(I::SignOut),L"Sign &out");
+    AppendMenuW(power,MF_STRING,UINT(I::Sleep),L"&Sleep");
+    AppendMenuW(power,MF_STRING,UINT(I::Shutdown),L"Sh&ut down");
+    AppendMenuW(power,MF_STRING,UINT(I::Restart),L"&Restart");
+    AppendMenuW(menu,MF_POPUP,reinterpret_cast<UINT_PTR>(power),L"Sh&ut down or sign out");
+    add(I::Desktop,L"&Desktop");
+    return menu;
 }
-void updatePowerMenu(const View& v){
-    if(!powerMenu.source || powerMenu.source!=v.hwnd)return;
-    if(powerMenu.popup){
-        // Never switch to the shutdown submenu or another Explorer menu.
-        if(!alignPowerMenu(v,powerMenu.popup))stopPowerMenuWatch();
-        return;
+
+bool runPowerItem(PowerItem id){
+    using I=PowerItem;
+    auto tool=[](const wchar_t* name,bool admin=false){
+        wchar_t dir[MAX_PATH]{};
+        UINT size=GetSystemDirectoryW(dir,MAX_PATH);
+        if(!size || size>=MAX_PATH)return false;
+        auto path=std::filesystem::path(dir)/name;
+        return INT_PTR(ShellExecuteW(nullptr,admin?L"runas":L"open",path.c_str(),nullptr,nullptr,SW_SHOWNORMAL))>32;
+    };
+    switch(id){
+    case I::Apps:return openUri(L"ms-settings:appsfeatures");
+    case I::Mobility:return tool(L"mblctr.exe");
+    case I::Options:return openUri(L"ms-settings:powersleep");
+    case I::Events:return tool(L"eventvwr.msc");
+    case I::System:return openUri(L"ms-settings:about");
+    case I::Devices:return tool(L"devmgmt.msc");
+    case I::Network:return openUri(L"ms-settings:network-status");
+    case I::Disks:return tool(L"diskmgmt.msc");
+    case I::Management:return tool(L"compmgmt.msc");
+    case I::Terminal:case I::Admin:{
+        const bool admin=id==I::Admin;
+        PWSTR local{};
+        if(FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData,0,nullptr,&local)))return false;
+        auto terminal=std::filesystem::path(local)/L"Microsoft\\WindowsApps\\wt.exe";
+        CoTaskMemFree(local);
+        if(GetFileAttributesW(terminal.c_str())==INVALID_FILE_ATTRIBUTES)
+            return tool(L"WindowsPowerShell\\v1.0\\powershell.exe",admin);
+        auto result=INT_PTR(ShellExecuteW(nullptr,admin?L"runas":L"open",terminal.c_str(),nullptr,nullptr,SW_SHOWNORMAL));
+        return result>32 || GetLastError()==ERROR_CANCELLED;
     }
-    if(GetTickCount64()>=powerMenu.deadline){stopPowerMenuWatch();return;}
-    for(HWND w=nullptr;(w=FindWindowExW(nullptr,w,L"#32768",nullptr));)
-        if(alignPowerMenu(v,w))break;
+    case I::Tasks:return tool(L"taskmgr.exe");
+    case I::Settings:return openUri(L"ms-settings:");
+    case I::Explorer:shellKeys(VK_LWIN,'E');return true;
+    case I::Search:shellKeys(VK_LWIN,'S');return true;
+    case I::Run:shellKeys(VK_LWIN,'R');return true;
+    case I::Desktop:shellKeys(VK_LWIN,'D');return true;
+    case I::SignOut:return ExitWindowsEx(EWX_LOGOFF,0)!=FALSE;
+    case I::Sleep:return systemPower(PowerAction::Sleep);
+    case I::Shutdown:return systemPower(PowerAction::Shutdown);
+    case I::Restart:return systemPower(PowerAction::Restart);
+    }
+    return false;
 }
-void CALLBACK powerMenuOpened(HWINEVENTHOOK hook,DWORD,HWND,LONG,LONG,DWORD,DWORD){
-    if(hook!=powerMenu.hook || !powerMenu.source || powerMenu.popup)return;
-    auto* v=reinterpret_cast<View*>(GetWindowLongPtrW(powerMenu.source,GWLP_USERDATA));
-    if(v)updatePowerMenu(*v);
-}
+
+HWND powerMenuOwner{};
 void openPowerMenu(const View& v){
-    stopPowerMenuWatch();
-    DWORD shell{};
-    GetWindowThreadProcessId(GetShellWindow(),&shell);
-    if(shell && SetTimer(v.hwnd,PowerMenuWatch,15,nullptr)){
-        powerMenu.source=v.hwnd;
-        powerMenu.shell=shell;
-        powerMenu.deadline=GetTickCount64()+1500;
-        for(HWND w=nullptr;(w=FindWindowExW(nullptr,w,L"#32768",nullptr));)
-            if(IsWindowVisible(w))powerMenu.existing.push_back(w);
-        powerMenu.hook=SetWinEventHook(EVENT_SYSTEM_MENUPOPUPSTART,EVENT_SYSTEM_MENUPOPUPSTART,
-            nullptr,powerMenuOpened,shell,0,WINEVENT_OUTOFCONTEXT);
-    }
-    shellKeys(VK_LWIN,'X');
+    HMENU menu=buildPowerMenu();
+    if(!menu)return;
+    HWND owner=v.hwnd;
+    HWND previous=GetForegroundWindow();
+    POINT anchor=powerMenuAnchor(v);
+    powerMenuOwner=owner;
+    SetForegroundWindow(owner);
+    UINT id=TrackPopupMenu(menu,TPM_CENTERALIGN|TPM_BOTTOMALIGN|TPM_RETURNCMD|TPM_RIGHTBUTTON,
+                           anchor.x,anchor.y,0,owner,nullptr);
+    DestroyMenu(menu);
+    powerMenuOwner=nullptr;
+    if(previous && previous!=owner && GetForegroundWindow()==owner && IsWindow(previous))
+        SetForegroundWindow(previous);
+    if(id && !runPowerItem(PowerItem(id)))
+        content::notice(L"Start menu",L"Windows couldn't complete that command.");
 }
 
 void trayMenuApps(View& source){
@@ -1639,7 +1678,7 @@ void setDockAutoHide(View& v,bool on){
     if(v.autoHidden)return;
     v.autoHidden=true;
     POINT pt{};GetCursorPos(&pt);
-    bool keep=(startDock==&v)||powerMenu.source==v.hwnd||trayOverflowActive(v.hwnd)||(!v.fullscreen && overDockForKeep(v,pt));
+    bool keep=(startDock==&v)||powerMenuOwner==v.hwnd||trayOverflowActive(v.hwnd)||(!v.fullscreen && overDockForKeep(v,pt));
     showDock(v,keep);
     v.freeSince=GetTickCount64();
     if(&v==&dock)SetTimer(v.hwnd,DockAutoHide,50,nullptr);
@@ -1750,7 +1789,7 @@ void runMessageLoop(){
 }
 void autoHideDock(View& v){
     if(&v!=&dock && !replacement){hideDockNow(v);return;}
-    if(powerMenu.source==v.hwnd || trayOverflowActive(v.hwnd)){
+    if(powerMenuOwner==v.hwnd || trayOverflowActive(v.hwnd)){
         v.freeSince=GetTickCount64();
         if(!v.slideGoal)showDock(v,true);
         return;
@@ -2348,6 +2387,7 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
         SetWindowLongPtrW(hwnd,GWLP_USERDATA,reinterpret_cast<LONG_PTR>(v)); v->hwnd=hwnd;
     }
     if(!v) return DefWindowProcW(hwnd,msg,wp,lp);
+    if(auto result=popup::handle(msg,wp,lp,v->scale))return *result;
     if(shellMessage && msg==shellMessage){
         if(wp==HSHELL_WINDOWCREATED || wp==HSHELL_WINDOWDESTROYED || wp==HSHELL_WINDOWREPLACED)
             SetTimer(hwnd,AppsChanged,200,nullptr);
@@ -2700,7 +2740,7 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
         return 0;
     case WM_TIMER:
         switch(wp){
-        case PowerMenuWatch:updatePowerMenu(*v);break;
+
         case PlaylistScrollTimer:previewPlaylistMove(*v,v->moveY,true);break;
         case CardPulse:pulseCard();break;
         case FocusEnd:KillTimer(hwnd,FocusEnd);deadline=0;content::notice(breakTime?L"Break complete":L"Focus session complete",breakTime?L"Ready for another session":L"Time for a five-minute break");breakTime=!breakTime;timerSeconds=(breakTime?5:minutes)*60;MessageBeep(MB_OK);renderIslands();break;
@@ -2792,7 +2832,6 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
     case TrayMessage:if(lp==WM_RBUTTONUP || lp==WM_LBUTTONUP) showNotificationMenu(dock);return 0;
     case WM_DISPLAYCHANGE:
         if(v==&dock && island.hwnd){
-            stopPowerMenuWatch();
             refreshTaskbarGuard();
             preview::dismiss();
             closeTrayOverflow();
@@ -2816,9 +2855,6 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
             stopStartKeyHook();startStartKeyHook();
         }
         if(panel.visible) sendCommand(Command::Controls);return TRUE;
-    case WM_NCDESTROY:
-        if(powerMenu.source==hwnd)stopPowerMenuWatch();
-        break;
     case WM_CLOSE:
         if(v==&panel)dismiss();
         else if(v->kind==Surface::Dock || v->kind==Surface::Island)PostQuitMessage(0);
@@ -2947,7 +2983,6 @@ int WINAPI wWinMain(HINSTANCE h,HINSTANCE,PWSTR arguments,int){
     syncIslands();renderDocks();renderIslands();startSystem(dock.hwnd); armMinute(); refreshFront();SetTimer(island.hwnd,EdgeWatch,50,nullptr);SetTimer(dock.hwnd,DockWatch,100,nullptr);instruments::connectNotices(island.hwnd,true);
     if(!earlyStart && earlyStartEnabled())configureEarlyStart(true);
     runMessageLoop();
-    stopPowerMenuWatch();
     // Stop the crash supervisor before any cleanup that can fail. Otherwise a crash
     // while exiting could look like an app crash and relaunch what the user closed.
     restoreTaskbars();guarding=false;
