@@ -69,14 +69,11 @@ bool notificationHost(const wchar_t* process) {
            !_wcsicmp(file.c_str(),L"ShellHost.exe");
 }
 
-std::shared_ptr<Gdiplus::Bitmap> iconFor(std::wstring const& path,HWND window,std::wstring const& shortcut) {
-    // Request a shell image at hover size on a high-DPI display. Preserve its premultiplied alpha.
-    const auto& target=shortcut.empty()?path:shortcut;
-    ComPtr<IShellItemImageFactory> factory;HBITMAP shellBitmap{};
-    if(SUCCEEDED(SHCreateItemFromParsingName(target.c_str(),nullptr,IID_PPV_ARGS(&factory))) &&
-       SUCCEEDED(factory->GetImage({128,128},SIIGBF_ICONONLY,&shellBitmap))){
+std::shared_ptr<Gdiplus::Bitmap> shellImage(IShellItemImageFactory* factory,int pixels) {
+    HBITMAP shellBitmap{};
+    if(SUCCEEDED(factory->GetImage({pixels,pixels},SIIGBF_ICONONLY,&shellBitmap))){
         BITMAP info{};GetObjectW(shellBitmap,sizeof(info),&info);
-        if(info.bmBits && info.bmBitsPixel==32 && info.bmWidth>0 && info.bmHeight>0){
+        if(info.bmBitsPixel==32 && info.bmWidth>0 && info.bmHeight>0){
             auto image=std::make_shared<Gdiplus::Bitmap>(info.bmWidth,info.bmHeight,PixelFormat32bppPARGB);
             Gdiplus::Rect rect(0,0,info.bmWidth,info.bmHeight);Gdiplus::BitmapData data{};
             if(image->LockBits(&rect,Gdiplus::ImageLockModeWrite,PixelFormat32bppPARGB,&data)==Gdiplus::Ok){
@@ -89,6 +86,27 @@ std::shared_ptr<Gdiplus::Bitmap> iconFor(std::wstring const& path,HWND window,st
         }
         DeleteObject(shellBitmap);
     }
+    return {};
+}
+}
+std::shared_ptr<Gdiplus::Bitmap> launcherIcon(const std::vector<BYTE>& item,int pixels) {
+    ComPtr<IShellItemImageFactory> factory;
+    if(!item.empty() && SUCCEEDED(SHCreateItemFromIDList(reinterpret_cast<PCIDLIST_ABSOLUTE>(item.data()),
+                                                        IID_PPV_ARGS(&factory))))
+        if(auto icon=shellImage(factory.Get(),pixels))return icon;
+    SHFILEINFOW info{};
+    if(item.empty() || !SHGetFileInfoW(reinterpret_cast<LPCWSTR>(item.data()),0,&info,sizeof(info),
+                                      SHGFI_PIDL|SHGFI_ICON|SHGFI_LARGEICON))return {};
+    auto icon=copyAppIcon(info.hIcon);
+    DestroyIcon(info.hIcon);
+    return icon;
+}
+namespace {
+std::shared_ptr<Gdiplus::Bitmap> iconFor(std::wstring const& path,HWND window,std::wstring const& shortcut) {
+    const auto& target=shortcut.empty()?path:shortcut;
+    ComPtr<IShellItemImageFactory> factory;
+    if(SUCCEEDED(SHCreateItemFromParsingName(target.c_str(),nullptr,IID_PPV_ARGS(&factory))))
+        if(auto image=shellImage(factory.Get(),128))return image;
     HICON icon{};
     HICON extracted{};
     if(!shortcut.empty()){

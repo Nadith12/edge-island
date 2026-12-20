@@ -20,6 +20,7 @@ std::vector<DockApp> listApps(const std::vector<DockApp>& previous, const std::v
 bool openApp(DockApp const& app, HWND active);
 void shellKeys(WORD modifier, WORD key);
 std::shared_ptr<Gdiplus::Bitmap> copyAppIcon(HICON icon);
+std::shared_ptr<Gdiplus::Bitmap> launcherIcon(const std::vector<BYTE>& item,int pixels);
 
 // Windows' own notification centre. Win+A (Windows 10) or Win+N (Windows 11)
 // is tried first; ms-actioncenter: is the graceful fallback when refused.

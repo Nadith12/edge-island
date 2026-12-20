@@ -238,6 +238,156 @@ void testSourceVolume(View& view) {
     focusIsland(view);
 }
 
+void testSystemIndicators(){
+    using namespace statusIcons;
+    check(speaker(0,false)==0xe992 && speaker(1,false)==0xe993 && speaker(33,false)==0xe993 &&
+          speaker(34,false)==0xe994 && speaker(66,false)==0xe994 && speaker(67,false)==0xe995 &&
+          speaker(100,false)==0xe995,"the dock speaker has zero, one, two or three waves at the Windows volume thresholds");
+    check(speaker(90,true)==0xe74f && speaker(-1,false)==0xe74f,"mute and missing audio override the speaker waves");
+    Indicators desktop{};
+    desktop.battery={1,128,255,0,0,0};
+    check(noBattery(desktop.battery) && statusIcons::percent(desktop.battery)==-1 &&
+          !charging(desktop.battery),"a desktop without a battery reports AC power without a percentage");
+    Indicators unknown;
+    check(!noBattery(unknown.battery) && !charging(unknown.battery) && statusIcons::percent(unknown.battery)==-1,
+          "unknown power flags cannot be misread as charging or a missing battery");
+    Indicators laptop;
+    laptop.battery={1,9,82,0,0,0};
+    check(charging(laptop.battery) && statusIcons::percent(laptop.battery)==82,
+          "battery percentage and charging status are independent");
+    laptop.battery.BatteryFlag=1;
+    check(!charging(laptop.battery) && !wcscmp(powerLabel(laptop.battery),L"Plugged in"),
+          "plugged in at a charge limit is distinct from charging");
+    auto previous=laptop;
+    previous.battery.BatteryLifeTime=55;
+    check(laptop==previous,"an unrelated battery runtime estimate does not redraw the dock");
+    previous.battery.BatteryLifePercent--;
+    check(laptop!=previous,"a one percent change invalidates the battery");
+    auto paintIndicator=[](Indicators value){
+        std::vector<Ink> frame(128*44);
+        Bitmap bitmap(128,44,128*4,PixelFormat32bppPARGB,reinterpret_cast<BYTE*>(frame.data()));
+        {
+            Graphics graphics(&bitmap);graphics.ScaleTransform(2,2);
+            graphics.SetSmoothingMode(SmoothingModeAntiAlias);
+            Canvas c{graphics};
+            network(c,value,10,11,white);
+            c.glyph(speaker(value.volume,value.muted),22,0,20,22,14,white);
+            battery(c,value.battery,54,11,white,shellBackground);
+        }
+        return frame;
+    };
+    laptop.battery={0,2,12,0,0,0};
+    auto low=paintIndicator(laptop);
+    laptop.battery.BatteryLifePercent=91;
+    check(low!=paintIndicator(laptop) && paintIndicator(desktop)!=paintIndicator(unknown),
+          "low, high, unknown and battery-free displays draw distinct indicators");
+    laptop.connection=ConnectionKind::Wifi;
+    laptop.signalBars=1;
+    auto weak=paintIndicator(laptop);
+    laptop.signalBars=5;
+    auto strong=paintIndicator(laptop);
+    laptop.connection=ConnectionKind::Ethernet;
+    auto wired=paintIndicator(laptop);
+    laptop.connection=ConnectionKind::Offline;
+    check(weak!=strong && strong!=wired && wired!=paintIndicator(laptop),
+          "Wi-Fi signal, Ethernet and offline graphics follow the connected network");
+}
+
+void testIslandMotion(View& v) {
+    constexpr float cardBottom=music::ui::CardY+music::ui::CardH+1;
+    for(int hz:{60,90,120,144,240}){
+        islandMotion::Transition m;
+        m.begin({}, {islandOpenWidth,music::ui::PageHeight,0},false,true,false,cardBottom,1000);
+        bool contained=true,monotone=true,separate=false,gradual=false;
+        for(int i=0;m.t<1 && i<hz;++i){
+            const auto previous=m.pose;
+            const float prior=m.incoming(80);
+            m.advance(1000+i*1000./hz);
+            const float card=m.incoming(80);
+            if(card>0)contained &= m.pose.w>=396 && m.pose.h-m.pose.bow>=cardBottom+9;
+            contained &= card==m.incoming(music::ui::CardY) && card==m.incoming(cardBottom-1);
+            monotone &= m.pose.w+.001f>=previous.w && m.pose.h+.001f>=previous.h && card>=prior;
+            separate |= m.tabs()>.95f && card==0;
+            gradual |= card>.2f && card<.9f && m.incoming(310)<card;
+        }
+        check(contained && separate && gradual,"the player enters as one card after its shell, ahead of the playlist");
+        check(monotone && m.t==1 && m.pose.w==islandOpenWidth && m.pose.h==music::ui::PageHeight &&
+              m.pose.bow==0 && m.incoming(350)==1,"island opening settles exactly at every tested refresh rate");
+    }
+    closeIslandView(v);
+    focusIsland(v);
+    v.hint=true;
+    render(v);
+    auto moveTo=[&](Page destination){
+        const bool changed=v.pageIndex!=int(destination);
+        v.pageIndex=int(destination);
+        v.controlsPage=destination==Page::Controls;
+        focusIsland(v);
+        animate(v,1,changed);
+        render(v);
+    };
+    auto step=[&](double fraction){
+        const auto& m=v.frames.motion;
+        return tickIsland(v,m.began+fraction*m.duration+.01);
+    };
+    auto actionable=[&](int action){
+        return std::any_of(v.hits.begin(),v.hits.end(),[&](const Hit& hit){return hit.action==action;});
+    };
+    moveTo(Page::Network);
+    check(v.started && v.width==islandHintWidth && v.height==islandHintHeight && v.hits.empty(),
+          "opening begins on the handle with no invisible controls");
+    step(.32);
+    check(v.frameReady && v.height<cardBottom && actionable(TabFirst) && !actionable(PlayerPlay),
+          "tabs become usable before the player");
+    step(.55);
+    SIZE size{LONG(std::ceil(v.width*v.scale)),LONG(std::ceil(v.height*v.scale))};
+    std::vector<Ink> pixels(size_t(size.cx)*size.cy);
+    paintIslandFrame(v,size,reinterpret_cast<BYTE*>(pixels.data()));
+    check((pixels[(size.cy-1)*size.cx]>>24)==0 && (pixels[40*size.cx+size.cx/2]>>24)==255 &&
+          !actionable(PlayerPlay),"the mid-reveal outline clips the artwork and guards partially visible actions");
+    const auto time=v.frames.motion.began;
+    render(v);
+    check(v.frames.dirty && v.frames.motion.began==time,"media refreshes coalesce without restarting the reveal");
+    check(step(1)==0 && !v.started && !v.frames.dirty && actionable(PlayerPlay) &&
+          v.at(islandOpenWidth/2,music::ui::TransportY)==PlayerPlay,"the resting player has live, aligned controls and no frame timer");
+    moveTo(Page::Music);
+    step(.43);
+    const float halfway=v.height;
+    const auto previous=v.frames.blend.pixels;
+    moveTo(Page::Network);
+    check(halfway>166 && halfway<music::ui::PageHeight && v.height==halfway && v.frames.blend.pixels==previous,
+          "a quick tab reversal starts on the displayed frame");
+    step(.59);
+    animate(v,0);
+    render(v);
+    step(.36);
+    const auto closing=v.frames.blend.pixels;
+    const float width=v.width,height=v.height;
+    moveTo(Page::Network);
+    check(v.width==width && v.height==height && v.frames.blend.pixels==closing && !actionable(PlayerPlay),
+          "reopening during a close preserves the current image and geometry");
+    step(1);
+    for(Page next:{Page::Notices,Page::Shelf,Page::Clips,Page::Widgets,Page::Controls,
+                   Page::Capture,Page::Calls,Page::Settings,Page::Music,Page::Network}){
+        const float from=v.height;
+        moveTo(next);
+        const float target=fullHeight();
+        step(.5);
+        check(v.frameReady && v.started && v.height>std::min(from,target) && v.height<std::max(from,target) &&
+              actionable(TabFirst+int(next)),"each island tab animates through intermediate sizes with working tabs");
+        check(step(1)==0 && v.frameReady && v.height==target && v.frames.motion.pose.tab==islandMotion::tabX(int(next)) &&
+              v.hits.size()==v.frames.hits.size(),"all tabs settle on their measured content and restore hit testing");
+    }
+    SendMessageW(v.hwnd,WM_KEYDOWN,VK_ESCAPE,0);
+    check(!v.goal && v.waitForEdgeLeave,"Escape closes the player without allowing the edge to reopen it immediately");
+    render(v);
+    check(step(1)==0 && !v.started && !IsWindowVisible(v.hwnd) && v.hits.empty() &&
+          v.frames.page.pixels.empty() && v.frames.blend.pixels.empty(),"closing releases the cached pages and stops the animation");
+    v.waitForEdgeLeave=false;
+    v.progress=v.goal=1;
+    focusIsland(v);
+}
+
 int main(int argc,char** argv) {
     if(argc==3 && std::string(argv[1])=="--video-surface"){
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -319,6 +469,7 @@ int main(int argc,char** argv) {
     GdiplusStartupInput gdiInput;
     ULONG_PTR gdiToken{};
     if (GdiplusStartup(&gdiToken, &gdiInput, nullptr) != Ok) return 2;
+    testSystemIndicators();
     instance = GetModuleHandleW(nullptr);
     WNDCLASSW cls{};
     cls.lpfnWndProc = proc;
@@ -327,6 +478,20 @@ int main(int argc,char** argv) {
     check(RegisterClassW(&cls) != 0, "registered the real EdgeIsland window class");
     geometry();
     std::printf("geometry, primary refresh %.2f Hz\n",1000./dock.frameMs);
+    {
+        View hd(Surface::Island),uhd(Surface::Island);
+        MONITORINFOEXW first{sizeof(first)},second{sizeof(second)};
+        first.rcMonitor=first.rcWork={-1920,0,0,1080};
+        second.rcMonitor=second.rcWork={0,0,3840,2160};
+        assignDisplay(hd,nullptr,first,1.f,displayMetrics::interval({60000,1001},60));
+        assignDisplay(uhd,nullptr,second,2.f,displayMetrics::interval({144,1},60));
+        check(centerX(hd)==-960 && centerX(uhd)==1920 && hd.scale==1 && uhd.scale==2,
+              "1080p and 4K views have independent size and origin");
+        check(std::abs(hd.frameMs-1001./60)<.00001 && std::abs(uhd.frameMs-1000./144)<.00001,
+              "59.94 and 144 Hz displays use their own animation clocks");
+        check(displayMetrics::interval({},120)==1000./120 && displayMetrics::interval({},0)==1000./60,
+              "an unavailable fractional refresh uses the current mode then a safe fallback");
+    }
 
     {
         StartKeyState keys;
@@ -973,6 +1138,26 @@ int main(int argc,char** argv) {
         check(search && probeMenu(L"work\\search-menu-dark.png",[&]{
             SendMessageW(search,WM_CONTEXTMENU,WPARAM(search),MAKELPARAM(300,150));
         }),"Start search opens and releases a styled editing menu");
+        if(search){
+            SetWindowTextW(search,L"sample search");
+            SendMessageW(search,EM_SETSEL,3,5);
+            // Only this private test desktop's UI thread receives the chord.
+            BYTE original[256]{},keys[256]{};
+            const bool saved=GetKeyboardState(original)!=FALSE;
+            keys[VK_CONTROL]=keys[VK_LCONTROL]=0x80;
+            if(saved && SetKeyboardState(keys)){
+                SendMessageW(search,WM_KEYDOWN,'A',1);
+                SendMessageW(search,WM_CHAR,1,1);
+                SetKeyboardState(original);
+            }
+            DWORD first{},last{};
+            SendMessageW(search,EM_GETSEL,WPARAM(&first),LPARAM(&last));
+            check(first==0 && last==13,"Ctrl+A highlights the entire Start search query");
+            SendMessageW(search,WM_CHAR,'a',1);
+            wchar_t queryText[32]{};
+            GetWindowTextW(search,queryText,ARRAYSIZE(queryText));
+            check(!wcscmp(queryText,L"a"),"the next character replaces the entire search selection");
+        }
         closeLauncher();
         disposeLauncher();
         resetDockInteraction(bar);
@@ -1808,6 +1993,7 @@ int main(int argc,char** argv) {
             check(playerWindow != nullptr, "created a layered player for the hover check");
             if (playerWindow) {
                 testSourceVolume(playerView);
+                testIslandMotion(playerView);
                 render(playerView);
                 const int playerLeft = int((playerView.width - music::ui::PageWidth) / 2.f);
                 const int transportY = int(music::ui::TransportY);

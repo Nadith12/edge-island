@@ -1,4 +1,5 @@
 #include "launcher.h"
+#include "display-metrics.h"
 #include "content.h"
 #include "paint.h"
 #include "popup.h"
@@ -21,6 +22,7 @@ struct Item {
     std::wstring name,shortcut;
     std::vector<BYTE> id;
     std::shared_ptr<Bitmap> icon;
+    int iconPixels{};
 };
 HWND window{},edit{},ownerWindow{};
 HFONT font{};
@@ -34,6 +36,7 @@ bool all{},ready{},loading{};
 float scale=1,width=590,height=640;
 int selected=-1,firstRow{},hot=-1,powerSelected=-1;
 bool powerMenu{};
+bool placing{},opensBelow{};
 constexpr int Columns=6;
 const std::vector<Item>& items(){return all || !query.empty()?catalog:pins;}
 int rows(){return std::max(1,int((height-205)/94));}
@@ -128,6 +131,7 @@ void runPower(int action){
 void paintWindow(HDC dc,int px,int py){
     Bitmap back(px,py,PixelFormat32bppPARGB);
     Graphics g(&back);g.ScaleTransform(scale,scale);g.SetSmoothingMode(SmoothingModeAntiAlias);
+    g.SetInterpolationMode(InterpolationModeHighQualityBicubic);
     g.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);g.Clear(Color(shellBackground));Canvas c{g};
     c.box(22,22,width-38,36,19,tile);c.glyph(0xe721,28,22,34,36,15);
 
@@ -142,11 +146,10 @@ void paintWindow(HDC dc,int px,int py){
     for(int slot=0;slot<rows()*Columns;++slot){
         int idx=firstRow*Columns+slot;if(size_t(idx)>=matches.size())break;
         auto& item=list[matches[idx]];
-        if(!item.icon && !item.id.empty()){
-            SHFILEINFOW info{};
-            if(SHGetFileInfoW(reinterpret_cast<LPCWSTR>(item.id.data()),0,&info,sizeof(info),SHGFI_PIDL|SHGFI_ICON|SHGFI_LARGEICON)){
-                item.icon=copyAppIcon(info.hIcon);DestroyIcon(info.hIcon);
-            }
+        const int pixels=int(std::ceil(32*scale));
+        if(!item.id.empty() && item.iconPixels<pixels){
+            if(auto icon=launcherIcon(item.id,pixels))item.icon=std::move(icon);
+            item.iconPixels=pixels;
         }
         float x=18+(slot%Columns)*cellW(),y=112.f+(slot/Columns)*94;
         if(hot==idx || selected==idx)c.box(x+2,y,cellW()-4,83,8,tile);
@@ -240,6 +243,12 @@ LRESULT searchMenu(HWND w,WPARAM wp,LPARAM lp){
 }
 LRESULT CALLBACK editProc(HWND w,UINT msg,WPARAM wp,LPARAM lp,UINT_PTR,DWORD_PTR){
     if(msg==WM_CONTEXTMENU)return searchMenu(w,wp,lp);
+    if(msg==WM_KEYDOWN && wp=='A' && GetKeyState(VK_CONTROL)<0 && GetKeyState(VK_MENU)>=0){
+        SendMessageW(w,EM_SETSEL,0,-1);
+        return 0;
+    }
+    // TranslateMessage also posts the Ctrl+A control character.
+    if(msg==WM_CHAR && wp==1)return 0;
     if(msg==WM_PAINT && GetWindowTextLengthW(w)==0){
         auto result=DefSubclassProc(w,msg,wp,lp);
         HDC dc=GetDC(w);
@@ -256,10 +265,35 @@ LRESULT CALLBACK editProc(HWND w,UINT msg,WPARAM wp,LPARAM lp,UINT_PTR,DWORD_PTR
     if(msg==WM_CHAR && (wp==VK_RETURN || wp==VK_ESCAPE))return 0;
     return DefSubclassProc(w,msg,wp,lp);
 }
+void placeLauncher(POINT anchor,bool below,bool opening){
+    HMONITOR target=MonitorFromPoint(anchor,MONITOR_DEFAULTTONEAREST);
+    MONITORINFO info{sizeof(info)};
+    if(placing || !GetMonitorInfoW(target,&info))return;
+    placing=true;opensBelow=below;
+    RECT room=info.rcMonitor;
+    if(below)room.top=anchor.y;else room.bottom=anchor.y;
+    scale=displayMetrics::fit(displayMetrics::scale(target),room,410,310);
+    width=std::min(590.f,(room.right-room.left)/scale-8);
+    height=std::min(640.f,(room.bottom-room.top)/scale-8);
+    const int px=int(std::lround(width*scale)),py=int(std::lround(height*scale));
+    const int left=std::clamp(int(anchor.x-px/2),int(room.left),int(room.right-px));
+    SetWindowPos(window,HWND_TOPMOST,left,below?anchor.y:anchor.y-py,px,py,SWP_NOACTIVATE);
+    if(font){SendMessageW(edit,WM_SETFONT,0,FALSE);DeleteObject(font);}
+    font=CreateFontW(-int(std::lround(14*scale)),0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,0,0,CLEARTYPE_QUALITY,0,L"Segoe UI");
+    SendMessageW(edit,WM_SETFONT,reinterpret_cast<WPARAM>(font),TRUE);
+    SetWindowPos(edit,nullptr,int(67*scale),int(31*scale),int((width-100)*scale),int(22*scale),SWP_NOZORDER|SWP_NOACTIVATE);
+    applyWindowShape(window,px,py);
+    if(opening)ShowWindow(window,SW_SHOW);
+    InvalidateRect(window,nullptr,FALSE);
+    placing=false;
+}
 LRESULT CALLBACK procedure(HWND w,UINT msg,WPARAM wp,LPARAM lp){
     if(auto result=popup::handle(msg,wp,lp,scale))return *result;
     float x=GET_X_LPARAM(lp)/scale,y=GET_Y_LPARAM(lp)/scale;
     switch(msg){
+    case WM_DPICHANGED:
+    case WM_DISPLAYCHANGE:
+        refreshLauncherLayout();return 0;
     case WM_ERASEBKGND:return 1;
     case WM_PAINT:{PAINTSTRUCT ps;HDC dc=BeginPaint(w,&ps);RECT r;GetClientRect(w,&r);
         if(r.right && r.bottom)paintWindow(dc,r.right,r.bottom);EndPaint(w,&ps);return 0;}
@@ -319,13 +353,15 @@ void closeLauncher(){
     if(wasOpen && ownerWindow)PostMessageW(ownerWindow,LauncherClosed,0,0);
 }
 bool launcherOpen(){return window && IsWindowVisible(window);}
+void refreshLauncherLayout(){
+    RECT owner{};
+    if(placing || !launcherOpen() || !GetWindowRect(ownerWindow,&owner))return;
+    const int gap=MulDiv(opensBelow?4:8,GetDpiForWindow(ownerWindow),96);
+    placeLauncher({(owner.left+owner.right)/2,opensBelow?owner.bottom+gap:owner.top-gap},opensBelow,false);
+}
 void showLauncher(HWND owner,POINT anchor,bool below,const std::vector<DockApp>& apps){
     ownerWindow=owner;
     if(window && IsWindowVisible(window)){closeLauncher();return;}
-    scale=GetDpiForWindow(owner)/96.f;
-    MONITORINFO mi{sizeof(mi)};GetMonitorInfoW(MonitorFromPoint(anchor,MONITOR_DEFAULTTONEAREST),&mi);
-    auto r=mi.rcMonitor;
-    width=std::min(590.f,(r.right-r.left)/scale-8);height=std::min(640.f,(below?r.bottom-anchor.y:anchor.y-r.top)/scale-8);
     if(!window){
         WNDCLASSW cls{};cls.hInstance=GetModuleHandleW(nullptr);cls.lpfnWndProc=procedure;cls.lpszClassName=L"EdgeIsland.Launcher";
         cls.hCursor=LoadCursor(nullptr,IDC_ARROW);RegisterClassW(&cls);
@@ -335,16 +371,9 @@ void showLauncher(HWND owner,POINT anchor,bool below,const std::vector<DockApp>&
         SetWindowSubclass(edit,editProc,1,0);
         wchar_t username[256]{};DWORD n=ARRAYSIZE(username);GetUserNameW(username,&n);account=username;
     }
-    if(font){SendMessageW(edit,WM_SETFONT,0,FALSE);DeleteObject(font);}
-    font=CreateFontW(-int(14*scale),0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,0,0,CLEARTYPE_QUALITY,0,L"Segoe UI");
-    SendMessageW(edit,WM_SETFONT,reinterpret_cast<WPARAM>(font),TRUE);
-    SetWindowPos(edit,nullptr,int(67*scale),int(31*scale),int((width-100)*scale),int(22*scale),SWP_NOZORDER);
     pins.clear();for(auto& app:apps)if(!app.shortcut.empty())pins.push_back({app.label,app.shortcut,{},app.icon});
     query.clear();all=false;hot=-1;powerMenu=false;powerSelected=-1;SetWindowTextW(edit,L"");filter();
-    int px=int(width*scale),py=int(height*scale);
-    int left=std::clamp(int(anchor.x-px/2),int(r.left),int(r.right-px));
-    SetWindowPos(window,HWND_TOPMOST,left,below?anchor.y:anchor.y-py,px,py,SWP_SHOWWINDOW);
-    applyWindowShape(window,px,py);
+    placeLauncher(anchor,below,true);
     SetForegroundWindow(window);
     if(GetForegroundWindow()!=window){
         // A background process can be refused activation; share the foreground queue briefly to take it.

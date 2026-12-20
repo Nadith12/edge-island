@@ -1,4 +1,5 @@
 #include "editor.h"
+#include "display-metrics.h"
 #include "content.h"
 #include <windows.h>
 #include <windowsx.h>
@@ -339,6 +340,17 @@ void DoAction(int id){
 }
 LRESULT CALLBACK Proc(HWND hwnd,UINT message,WPARAM wParam,LPARAM lParam){
     switch(message){
+    case WM_DPICHANGED:case WM_DISPLAYCHANGE:{
+        if(!window)break;
+        const auto display=MonitorFromWindow(hwnd,MONITOR_DEFAULTTONEAREST);
+        MONITORINFO info{sizeof(info)};
+        if(GetMonitorInfoW(display,&info)){
+            dpiScale=displayMetrics::scale(display);
+            const auto& r=info.rcMonitor;
+            SetWindowPos(hwnd,nullptr,r.left,r.top,r.right-r.left,r.bottom-r.top,SWP_NOZORDER|SWP_NOACTIVATE);
+            baseSource.reset();BuildHits();InvalidateRect(hwnd,nullptr,FALSE);
+        }
+        return 0;}
     case WM_PAINT:Paint();return 0;
     case WM_ERASEBKGND:return 1;
     case WM_MOUSEMOVE:{
@@ -408,7 +420,7 @@ LRESULT CALLBACK Proc(HWND hwnd,UINT message,WPARAM wParam,LPARAM lParam){
     return DefWindowProcW(hwnd,message,wParam,lParam);
 }
 }
-void openShot(std::shared_ptr<Bitmap> image){
+void openShot(std::shared_ptr<Bitmap> image,HMONITOR monitor){
     if(!image)return;
     close();
     source=std::move(image);
@@ -421,8 +433,7 @@ void openShot(std::shared_ptr<Bitmap> image){
         cls.hCursor=LoadCursor(nullptr,IDC_ARROW);cls.lpszClassName=L"EdgeIsland.ShotEditor";
         RegisterClassW(&cls);
     }
-    POINT origin{};
-    HMONITOR monitor=MonitorFromPoint(origin,MONITOR_DEFAULTTOPRIMARY);
+    if(!monitor){POINT p{};GetCursorPos(&p);monitor=MonitorFromPoint(p,MONITOR_DEFAULTTONEAREST);}
     MONITORINFO info{sizeof(info)};
     if(!GetMonitorInfoW(monitor,&info)){info.rcMonitor={0,0,GetSystemMetrics(SM_CXSCREEN),GetSystemMetrics(SM_CYSCREEN)};}
     window=CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_TOPMOST,L"EdgeIsland.ShotEditor",L"Edge Island Screenshot",

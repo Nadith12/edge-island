@@ -24,8 +24,8 @@ std::wstring normalizeDeviceId(std::wstring value) {
     if (value.rfind(L"\\\\?\\", 0) == 0) value.erase(0, 4);
     std::replace(value.begin(), value.end(), L'#', L'\\');
     if (auto brace = value.find(L'{'); brace != std::wstring::npos) value.erase(brace);
-    if (value.size() > 2 && value.compare(value.size() - 2, 2, L"_0") == 0) value.erase(value.size() - 2);
     while (!value.empty() && value.back() == L'\\') value.pop_back();
+    if (value.size() > 2 && value.compare(value.size() - 2, 2, L"_0") == 0) value.erase(value.size() - 2);
     return value;
 }
 
@@ -53,10 +53,12 @@ bool internalTechnology(UINT32 technology) {
            technology == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EMBEDDED;
 }
 
+HMONITOR liveMonitor(const std::wstring& source);
 Identity identify(const std::wstring& source) {
     auto cached = identities.find(source);
     if (cached != identities.end()) return cached->second;
     Identity identity;
+    if(!liveMonitor(source))return identity;
 
     // EnumDisplayDevices gives the display's PnP id, which uses the same
     // DISPLAY\vendor\UID spelling as the root\WMI monitor instances.
@@ -108,9 +110,8 @@ Identity identify(const std::wstring& source) {
     if (!identity.found) {
         // A source can be enumerated before its DisplayConfig target is active.
         // Keep it addressable, but do not claim it is internal.
-        identity.found = !identity.ids.empty() ||
-            _wcsnicmp(source.c_str(), L"\\\\?\\DISPLAY", 8) != 0;
-        identity.name = L"External display";
+        identity.found = true;
+        identity.name = L"Display";
     }
     identities[source] = identity;
     return identity;
@@ -323,6 +324,12 @@ BOOL CALLBACK matchMonitor(HMONITOR handle, HDC, LPRECT, LPARAM data) {
     return TRUE;
 }
 
+HMONITOR liveMonitor(const std::wstring& source){
+    FindMonitor find{source.c_str()};
+    EnumDisplayMonitors(nullptr,nullptr,matchMonitor,reinterpret_cast<LPARAM>(&find));
+    return find.handle;
+}
+
 struct Physical {
     std::vector<PHYSICAL_MONITOR> monitors;
     ~Physical() {
@@ -462,13 +469,16 @@ struct Cache {
 
 std::map<std::wstring, Cache> cache;
 std::mutex brightnessGate;
+std::map<std::wstring,HWND> dimmers;
 
 bool chooseBackend(const std::wstring& source, const Identity& identity, Cache& entry) {
-    if (identity.internal) {
+    // Some PC firmware identifies an internal panel as an external output.
+    // In that case readWmi requires an exact device match.
+    {
         WmiReading reading;
-        for (int attempt = 0; attempt < 2 && !reading.available; ++attempt) {
+        for (int attempt = 0; attempt < (identity.internal?2:1) && !reading.available; ++attempt) {
             reading = readWmi(identity);
-            if (!reading.available) Sleep(60);
+            if (!reading.available && identity.internal) Sleep(60);
         }
         if (reading.available) {
             entry.backend = backendFor(true, true);
@@ -476,14 +486,6 @@ bool chooseBackend(const std::wstring& source, const Identity& identity, Cache& 
             entry.percent = reading.percent;
             return true;
         }
-        if (int gamma = readGamma(source); gamma >= 0) {
-            entry.backend = backendFor(true, false);
-            entry.percent = gamma;
-            entry.dim = true;
-            entry.nativeRetryAt = GetTickCount64() + 30000;
-            return true;
-        }
-        return false;
     }
     if (int ddc; readDdc(source, ddc)) {
         entry.backend = backendFor(false, true);
@@ -497,7 +499,11 @@ bool chooseBackend(const std::wstring& source, const Identity& identity, Cache& 
         entry.nativeRetryAt = GetTickCount64() + 30000;
         return true;
     }
-    return false;
+    entry.backend=BrightnessBackend::Overlay;
+    entry.percent=100;
+    entry.dim=true;
+    entry.nativeRetryAt=GetTickCount64()+30000;
+    return true;
 }
 }
 
@@ -512,12 +518,21 @@ BrightnessInfo readBrightness(const std::wstring& source) {
     if (!identity.found) return info;
 
     auto& entry = cache[source];
-    if (entry.backend == BrightnessBackend::None && !chooseBackend(source, identity, entry))
+    auto result=[&]{
+        info.percent=entry.percent;
+        info.dim=entry.dim;
+        info.backend=entry.backend;
+        if(entry.backend==BrightnessBackend::Wmi && !identity.internal)info.name=L"Built-in display";
         return info;
+    };
+    if(entry.backend==BrightnessBackend::None){
+        chooseBackend(source,identity,entry);
+        return result();
+    }
 
     // Gamma is a fallback, not a permanent verdict. Re-check the native path
     // periodically so a provider that was asleep at launch can recover.
-    if (entry.backend == BrightnessBackend::Gamma && GetTickCount64() >= entry.nativeRetryAt) {
+    if (entry.dim && entry.percent==100 && GetTickCount64() >= entry.nativeRetryAt) {
         entry.nativeRetryAt = GetTickCount64() + 30000;
         if (identity.internal) {
             auto native = readWmi(identity);
@@ -555,16 +570,15 @@ BrightnessInfo readBrightness(const std::wstring& source) {
             // Keep the native backend through a transient provider failure; the
             // next Controls refresh will retry it instead of permanently
             // downgrading a working panel to gamma.
-            info.percent = -1;
-            info.backend = entry.backend;
-            return info;
+            return result();
         } else if (int gamma = readGamma(source); gamma >= 0) {
             entry.backend = BrightnessBackend::Gamma;
             entry.percent = gamma;
             entry.dim = true;
             entry.nativeRetryAt = GetTickCount64() + 30000;
         } else {
-            return info;
+            entry.backend=BrightnessBackend::Overlay;entry.dim=true;entry.percent=100;
+            entry.nativeRetryAt=GetTickCount64()+30000;
         }
     } else if (entry.backend == BrightnessBackend::Ddc) {
         int value{};
@@ -572,31 +586,29 @@ BrightnessInfo readBrightness(const std::wstring& source) {
             entry.percent = value;
             entry.nativeFailures = 0;
         } else if (++entry.nativeFailures < 3) {
-            info.percent = -1;
-            info.backend = entry.backend;
-            return info;
+            return result();
         } else if (int gamma = readGamma(source); gamma >= 0) {
             entry.backend = BrightnessBackend::Gamma;
             entry.percent = gamma;
             entry.dim = true;
             entry.nativeRetryAt = GetTickCount64() + 30000;
-        } else return info;
+        } else {
+            entry.backend=BrightnessBackend::Overlay;entry.dim=true;entry.percent=100;
+            entry.nativeRetryAt=GetTickCount64()+30000;
+        }
     } else if (entry.backend == BrightnessBackend::Gamma) {
         entry.percent = readGamma(source);
         entry.dim = true;
     }
 
-    info.percent = entry.percent;
-    info.dim = entry.dim;
-    info.backend = entry.backend;
-    return info;
+    return result();
 }
 
 bool setBrightness(const std::wstring& source, int percent) {
     std::lock_guard lock(brightnessGate);
     percent = std::clamp(percent, 0, 100);
     auto identity = identify(source);
-    if (!identity.found) return false;
+    if (!identity.found || !liveMonitor(source)) return false;
     auto& entry = cache[source];
     if (entry.backend == BrightnessBackend::None && !chooseBackend(source, identity, entry))
         return false;
@@ -611,7 +623,7 @@ bool setBrightness(const std::wstring& source, int percent) {
             entry.backend = BrightnessBackend::Gamma;
             entry.dim = true;
             entry.nativeRetryAt = GetTickCount64() + 30000;
-        } else return false;
+        } else entry.backend=BrightnessBackend::Overlay;
     }
     if (entry.backend == BrightnessBackend::Ddc) {
         if (writeDdc(source, percent)) {
@@ -623,12 +635,21 @@ bool setBrightness(const std::wstring& source, int percent) {
             entry.backend = BrightnessBackend::Gamma;
             entry.dim = true;
             entry.nativeRetryAt = GetTickCount64() + 30000;
-        } else return false;
+        } else entry.backend=BrightnessBackend::Overlay;
     }
     if (entry.backend == BrightnessBackend::Gamma) {
-        if (!applyGamma(source, percent)) return false;
+        if (percent>=30 && applyGamma(source,percent)){
+            entry.percent=percent;
+            entry.dim=true;
+            return true;
+        }
+        restoreGammaSource(source);
+        entry.backend=BrightnessBackend::Overlay;
+    }
+    if(entry.backend==BrightnessBackend::Overlay){
         entry.percent = percent;
         entry.dim = true;
+        entry.nativeRetryAt=GetTickCount64()+30000;
         return true;
     }
     return false;
@@ -637,6 +658,35 @@ bool setBrightness(const std::wstring& source, int percent) {
 BrightnessBackend backendFor(bool internal, bool nativeAvailable) {
     if (!nativeAvailable) return BrightnessBackend::Gamma;
     return internal ? BrightnessBackend::Wmi : BrightnessBackend::Ddc;
+}
+
+bool syncDisplayDimmer(const BrightnessInfo& info){
+    auto current=dimmers.find(info.source);
+    if(info.backend!=BrightnessBackend::Overlay || info.percent<0 || info.percent>=100){
+        if(current!=dimmers.end()){DestroyWindow(current->second);dimmers.erase(current);}
+        return true;
+    }
+    // A detached screen's GDI name may be reused. Reject stale worker snapshots.
+    {
+        std::lock_guard lock(brightnessGate);
+        auto found=cache.find(info.source);
+        if(found==cache.end() || found->second.backend!=BrightnessBackend::Overlay ||
+           found->second.percent!=info.percent)return true;
+    }
+    MONITORINFO display{sizeof(display)};
+    if(!GetMonitorInfoW(liveMonitor(info.source),&display))return false;
+    const RECT& r=display.rcMonitor;
+    auto& window=dimmers[info.source];
+    if(!window)window=CreateWindowExW(WS_EX_LAYERED|WS_EX_TRANSPARENT|WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE,
+        L"STATIC",L"",WS_POPUP|SS_BLACKRECT,r.left,r.top,r.right-r.left,r.bottom-r.top,
+        nullptr,nullptr,GetModuleHandleW(nullptr),nullptr);
+    // Leave enough light to find the controls at the lowest setting.
+    return window && SetLayeredWindowAttributes(window,0,BYTE(MulDiv(100-info.percent,215,100)),LWA_ALPHA) &&
+           SetWindowPos(window,HWND_TOPMOST,r.left,r.top,r.right-r.left,r.bottom-r.top,SWP_SHOWWINDOW|SWP_NOACTIVATE);
+}
+void clearDisplayDimmers(){
+    for(auto& item:dimmers)DestroyWindow(item.second);
+    dimmers.clear();
 }
 
 std::wstring brightnessLabel(int percent, bool dim) {

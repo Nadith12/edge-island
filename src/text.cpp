@@ -624,9 +624,14 @@ void draw(Gdiplus::Graphics& g,const std::wstring& value,float x,float y,float w
         }
         engine.target->SetTransform(D2D1::Matrix3x2F::Identity());
         engine.target->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+        // Only this rectangle is copied to the card. Clearing the entire
+        // shared scratch bitmap for every tab icon stalls the first frame.
+        engine.target->PushAxisAlignedClip(D2D1::RectF(0,0,float(pixelWidth),float(pixelHeight)),
+                                           D2D1_ANTIALIAS_MODE_ALIASED);
         engine.target->Clear(D2D1::ColorF(0,0,0,0));
         engine.target->DrawTextLayout(D2D1::Point2F(0,0),layout.Get(),brush.Get(),
                                       D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+        engine.target->PopAxisAlignedClip();
         HRESULT endResult=engine.target->EndDraw();
         if(FAILED(endResult)){
             fallbackDraw(g,display,x,y,width,height,size,color,bold,centered,family);

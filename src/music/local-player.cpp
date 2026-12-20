@@ -1,5 +1,6 @@
 #include "local-player.h"
 #include "../profile.h"
+#include "../display-metrics.h"
 #include <windowsx.h>
 #include <algorithm>
 #include <cmath>
@@ -62,11 +63,20 @@ struct VideoPane {
     void layout(int x, int y, int width) {
         RECT request{x, y, x + width, y + LONG(std::lround(width / aspect))};
         MONITORINFO monitor{sizeof(monitor)};
-        if (!GetMonitorInfoW(MonitorFromRect(&request, MONITOR_DEFAULTTONEAREST), &monitor)) return;
+        auto target=MonitorFromRect(&request,MONITOR_DEFAULTTONEAREST);
+        if(pressed==Button::Drag)target=MonitorFromPoint({x+origin.x,y+origin.y},MONITOR_DEFAULTTONEAREST);
+        if(!GetMonitorInfoW(target,&monitor))return;
+        const int dpi=int(displayMetrics::dpi(target)),old=int(GetDpiForWindow(frame));
+        if(pressed==Button::Drag && old && old!=dpi){
+            const POINT grab=origin;
+            origin={MulDiv(grab.x,dpi,old),MulDiv(grab.y,dpi,old)};
+            x+=grab.x-origin.x;y+=grab.y-origin.y;
+            width=MulDiv(width,dpi,old);
+        }
         const RECT& work = monitor.rcWork;
-        int limit = std::min({int(work.right - work.left), int((work.bottom - work.top) * aspect), px(960)});
+        int limit = std::min({int(work.right - work.left), int((work.bottom - work.top) * aspect), MulDiv(960,dpi,96)});
         limit = std::max(1, limit);
-        width = std::clamp(width, std::min(limit, px(190)), limit);
+        width = std::clamp(width, std::min(limit, MulDiv(190,dpi,96)), limit);
         int height = std::max(1, int(std::lround(width / aspect)));
         x = std::clamp(x, int(work.left), int(work.right) - width);
         y = std::clamp(y, int(work.top), int(work.bottom) - height);
@@ -88,8 +98,10 @@ struct VideoPane {
                 MONITORINFO monitor{sizeof(monitor)};
                 GetMonitorInfoW(MonitorFromWindow(island, MONITOR_DEFAULTTONEAREST), &monitor);
                 auto work = monitor.rcWork;
-                int w = px(std::clamp(number(L"Width", 480), 190, 960));
-                layout(number(L"X", work.right - w - px(24)), number(L"Y", work.top + px(48)), w);
+                const int dpi=int(displayMetrics::dpi(MonitorFromWindow(island,MONITOR_DEFAULTTONEAREST)));
+                const int logical=std::clamp(number(L"Width",480),190,960);
+                POINT saved{number(L"X",work.right-MulDiv(logical+24,dpi,96)),number(L"Y",work.top+MulDiv(48,dpi,96))};
+                layout(saved.x,saved.y,MulDiv(logical,displayMetrics::dpi(MonitorFromPoint(saved,MONITOR_DEFAULTTONEAREST)),96));
             } else layout(bounds.left, bounds.top, bounds.right - bounds.left);
             ShowWindow(frame, SW_SHOWNOACTIVATE);
             revealControls();

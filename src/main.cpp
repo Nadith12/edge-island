@@ -4,6 +4,9 @@
 #include "paint.h"
 #include "popup.h"
 #include "docklayout.h"
+#include "display-metrics.h"
+#include "status-icons.h"
+#include "island-motion.h"
 #include "launcher.h"
 #include "content.h"
 #include "os.h"
@@ -47,6 +50,22 @@ enum Action { None, Start, OpenIsland, Music, Toggle, Previous, Next, Seek, Tray
 enum class Surface { Dock, Island, Panel };
 enum class DockPhase { Idle, Collapse, Drop, Rise, Expand };
 struct Hit { RectF rect; int action; };
+struct IslandLayer {
+    std::vector<Ink> pixels;
+    int stride{};
+    void resize(int w,int h){stride=w;pixels.resize(size_t(w)*h);}
+    const Ink* row(int y) const {
+        return y>=0 && stride && size_t(y)*stride<pixels.size()?pixels.data()+size_t(y)*stride:nullptr;
+    }
+};
+struct IslandFrames {
+    islandMotion::Transition motion;
+    IslandLayer page,previous,blend;
+    std::vector<Hit> hits;
+    float scale{};
+    int tab=-1;
+    bool pending{},dirty{};
+};
 struct View {
     Surface kind;
     HWND hwnd{};
@@ -56,7 +75,8 @@ struct View {
     int limit{1};
     float width{}, height{}, scale{1}, progress{}, from{}, goal{}, pointer{-1000};
     float slide{1.f}, morph{1.f}, phaseFrom{1.f};
-    ULONGLONG started{}, freeSince{};
+    bool started{};
+    ULONGLONG freeSince{};
     double phaseAt{}, waveAt{}, nextFrame{}, frameMs{1000./60};
     bool pointerDirty{};
     DockPhase phase{DockPhase::Idle};
@@ -64,7 +84,7 @@ struct View {
     bool frameReady{};
     // Screen rectangle the last frame was painted at; the preview anchors to it.
     RECT frame{};
-    bool hint{}, reveal{}, topHoverPending{}, openedFromEdge{}, playerPanePinned{};
+    bool hint{}, reveal{}, topHoverPending{}, openedFromEdge{}, playerPanePinned{}, waitForEdgeLeave{};
     int pressed{}, hot{};
     int playerFocus{}, wheelRemainder{}, playlistCount{}, rollerSlots{};
     music::Playlist downloadPlaylist;
@@ -81,6 +101,7 @@ struct View {
     int pageIndex{};
     bool controlsPage{};
     std::vector<Hit> hits;
+    IslandFrames frames;
     explicit View(Surface k):kind(k){}
     void hit(int action,float x,float y,float w,float h){ hits.push_back({RectF(x,y,w,h),action}); }
     int at(float x,float y) const {
@@ -91,7 +112,7 @@ struct View {
 std::vector<std::unique_ptr<View>> extraDocks,extraIslands;
 View* activeIsland=&island;
 bool syncingDocks{},syncingIslands{};
-constexpr UINT_PTR Animation=1, Collapse=2, Minute=3, AppsChanged=4, Elapsed=5, HoverOpen=6, LayoutChanged=8, TopHover=9;
+constexpr UINT_PTR Collapse=2, Minute=3, AppsChanged=4, Elapsed=5, HoverOpen=6, LayoutChanged=8, TopHover=9;
 constexpr DWORD TopHoverDelay=800;
 
 constexpr UINT ForegroundChanged=WM_APP+3, TrayMessage=WM_APP+4, StartKey=WM_APP+5, StartKeyFailed=WM_APP+6, StartKeyReset=WM_APP+7;
@@ -141,18 +162,12 @@ double frameTime(){
     using namespace std::chrono;
     return duration<double,std::milli>(steady_clock::now().time_since_epoch()).count();
 }
-double dockFrameInterval(const wchar_t* device){
-    DEVMODEW mode{};mode.dmSize=sizeof(mode);
-    return 1000./(EnumDisplaySettingsW(device,ENUM_CURRENT_SETTINGS,&mode) && mode.dmDisplayFrequency>1
-                  ? mode.dmDisplayFrequency : 60);
-}
 float dockSmooth(float t){return t*t*(3.f-2.f*t);}
 bool controlsTab{},replacement=true;
 constexpr float islandControlsY=13.f;
 // Collapsed and fully open island widths; the open span is also the only part of the top edge that opens it.
-constexpr float islandClosedWidth=330.f, islandOpenWidth=416.f;
-constexpr float islandHintWidth=120.f, islandHintHeight=6.f;
-float islandWidthAt(float progress){return islandClosedWidth+(islandOpenWidth-islandClosedWidth)*progress;}
+constexpr float islandOpenWidth=islandMotion::width;
+constexpr float islandHintWidth=islandMotion::handleWidth, islandHintHeight=islandMotion::handleHeight;
 bool hoverOpen=true, wave=true, clock24=false, startWithWindows{}, startupPreference{}, islandOnAllDisplays{};
 bool firstRun{};
 bool silenceWindowsToasts{};
@@ -180,12 +195,7 @@ struct PlayerArtwork {
 PlayerArtwork playerArtwork;
 MONITORINFOEXW monitor{sizeof(MONITORINFOEXW)};
 int centerX(const View& v){return (v.screen.rcWork.left+v.screen.rcWork.right)/2;}
-float monitorScale(HMONITOR handle){
-    UINT x=96,y=96;
-    if(handle && SUCCEEDED(GetDpiForMonitor(handle,MDT_EFFECTIVE_DPI,&x,&y)) && x)
-        return std::max(.75f,float(x)/96.f);
-    return std::max(.75f,float(GetDpiForSystem())/96.f);
-}
+float monitorScale(HMONITOR handle){return displayMetrics::scale(handle);}
 NOTIFYICONDATAW trayIcon{sizeof(NOTIFYICONDATAW)};
 HICON trayIconHandle{};
 bool trayIconOwned{};
@@ -201,7 +211,7 @@ HICON loadTrayIcon(){
     }
     return LoadIconW(nullptr,IDI_APPLICATION);
 }
-void render(View& v);
+void render(View& v,double animationTime=0);
 void hideDockNow(View& v);
 void showDock(View& v,bool show);
 void renderDocks();
@@ -210,7 +220,7 @@ void startStartKeyHook();
 void stopStartKeyHook();
 void refreshFront();
 void showExtraDocks(bool show);
-void animate(View& v,float goal);
+void animate(View& v,float goal,bool changePage=false);
 void showPanel(bool settings,View& source);
 void dismiss();
 void hideIslandHint(View& v);
@@ -402,17 +412,31 @@ int dockLimitFor(const View& v){
     if(int(apps.size())>slots)--slots;
     return std::clamp(slots,0,10);
 }
+void assignDisplay(View& v,HMONITOR handle,const MONITORINFOEXW& info,float scale,double interval){
+    if(v.frameMs!=interval || v.device!=info.szDevice)v.nextFrame=0;
+    v.monitor=handle;v.screen=info;v.device=info.szDevice;v.frameMs=interval;
+    // Each surface uses the chosen screen's own logical scale. Only compact
+    // a layout if its minimum size would run off a small or rotated screen.
+    if(v.kind==Surface::Dock){
+        const float minimum=62.f+docklayout::systemSpan(dockMetrics())+88.f+(wave?18.f:0.f);
+        v.scale=displayMetrics::fit(scale,info.rcWork,minimum,DockHeight);
+        v.limit=dockLimitFor(v);
+    }else if(v.kind==Surface::Island){
+        v.scale=displayMetrics::fit(scale,info.rcWork,islandOpenWidth,550);
+    }else v.scale=displayMetrics::fit(scale,info.rcWork,isSettings?306.f:383.f,isSettings?520.f:245.f);
+}
+void assignDisplay(View& v,HMONITOR handle,const MONITORINFOEXW& info){
+    assignDisplay(v,handle,info,monitorScale(handle),displayMetrics::interval(info.szDevice));
+}
 void geometry(){
     dock.monitor=MonitorFromPoint(POINT{0,0},MONITOR_DEFAULTTOPRIMARY);
     GetMonitorInfoW(dock.monitor,&monitor);
-    dock.screen=monitor;
-    dock.device=monitor.szDevice;
-    dock.frameMs=dockFrameInterval(monitor.szDevice);
     // On a primary-display swap the old HWND may still be on the previous
     // display until UpdateLayeredWindow positions it.
-    dock.scale=island.scale=monitorScale(dock.monitor);
-    island.monitor=dock.monitor;island.screen=monitor;island.device=monitor.szDevice;
-    dock.limit=dockLimitFor(dock);
+    const float scale=monitorScale(dock.monitor);
+    const double interval=displayMetrics::interval(monitor.szDevice);
+    assignDisplay(dock,dock.monitor,monitor,scale,interval);
+    assignDisplay(island,dock.monitor,monitor,scale,interval);
 }
 void drawCover(Canvas& c,float x,float y,float size,float alpha=1.f,Bitmap* image=cover.get()){
     if(alpha<=.004f) return;
@@ -420,7 +444,7 @@ void drawCover(Canvas& c,float x,float y,float size,float alpha=1.f,Bitmap* imag
     c.box(x,y,size,size,std::min(12.f,size*.25f),tone(0xff29292c));
     if(image){
         auto saved=c.g.Save(); GraphicsPath p; roundPath(p,x,y,size,size,std::min(12.f,size*.25f));
-        c.g.SetClip(&p);
+        c.g.SetClip(&p,CombineModeIntersect);
         if(alpha>=.996f)c.g.DrawImage(image,x,y,size,size);
         else{
             ColorMatrix matrix{}; matrix.m[0][0]=matrix.m[1][1]=matrix.m[2][2]=matrix.m[3][3]=alpha; matrix.m[4][4]=1;
@@ -476,10 +500,22 @@ void makeArtwork(Bitmap& original,std::shared_ptr<Bitmap>& resultCover,std::shar
         for(int k=-radius;k<=radius;++k){auto p=pass?a[std::clamp(y+k,0,bh-1)*bw+x]:a[y*bw+std::clamp(x+k,0,bw-1)];
             float weight=weights[k+radius];v.r+=p.r*weight;v.g+=p.g*weight;v.b+=p.b*weight;}
         b[y*bw+x]=v;}a.swap(b);}
-    resultBackdrop=std::make_shared<Bitmap>(bw,bh,PixelFormat32bppPARGB);
+    Bitmap blurred(bw,bh,PixelFormat32bppPARGB);
     for(int y=0;y<bh;++y)for(int x=0;x<bw;++x){auto v=a[y*bw+x];float gain=.70f-.39f*y/(bh-1);
-        resultBackdrop->SetPixel(x,y,Color(255,BYTE(v.r*gain),BYTE(v.g*gain),BYTE(v.b*gain)));}
-
+        blurred.SetPixel(x,y,Color(255,BYTE(v.r*gain),BYTE(v.g*gain),BYTE(v.b*gain)));}
+    // Smooth the small blur once per track, instead of filtering it across
+    // the entire supersampled island on every hover or tab change.
+    resultBackdrop=std::make_shared<Bitmap>(bw*4,bh*4,PixelFormat32bppPARGB);
+    Graphics g(resultBackdrop.get());
+    g.SetInterpolationMode(InterpolationModeBilinear);
+    ImageAttributes reflected;reflected.SetWrapMode(WrapModeTileFlipXY);
+    g.DrawImage(&blurred,Rect(0,0,bw*4,bh*4),0,0,bw,bh,UnitPixel,&reflected);
+}
+void drawBackdrop(Canvas& c,Bitmap* art,RectF bounds){
+    auto saved=c.g.Save();
+    c.g.SetInterpolationMode(InterpolationModeNearestNeighbor);
+    c.g.DrawImage(art,bounds);
+    c.g.Restore(saved);
 }
 void updatePlayerArtwork(const music::Track& track,const std::wstring& file={}){
     // Windows can withdraw or switch its media session on pause. Keep one
@@ -637,9 +673,12 @@ void drawDock(Canvas& c,View& v,float morph){
     v.hit(Tray,system.tray.x,hitY,system.tray.w,hitH);
     for(int i=0;i<3;++i){
         auto icon=system.quickIcons[i];
-        float a=alphaAt(icon.center());
-        c.glyph(i==1 && state.controls.muted?0xe74f:i==1?0xe767:i==0?0xe839:0xe83e,
-                place(icon.x,icon.w),cy-11,icon.w,22.f,i==1?14.f:15.f,tone(white,a));
+        const float a=alphaAt(icon.center()),cx=inward(icon.center());
+        const auto& s=state.controls;
+        if(i==0)statusIcons::network(c,s,cx,cy,tone(white,a));
+        else if(i==1)c.glyph(statusIcons::speaker(s.volume,s.muted),cx-icon.w/2,cy-11,icon.w,22.f,14.f,
+                            tone(s.volume<0?muted:white,a));
+        else statusIcons::battery(c,s.battery,cx,cy,tone(white,a),tone(shellBackground,a));
     }
     v.hit(Quick,system.quick.x,hitY,system.quick.w,hitH);
     {
@@ -703,24 +742,27 @@ void drawControls(Canvas& c,View& v,float dx,float dy){
             // disabled state, not a live control with an empty track.
             c.box(x,y,56,44,12,0xff161616);
             c.glyph(symbol,x+8,y+7,20,22,13,0xff626266);
-            c.text(L"None",x+27,y+7,27,22,9.2f,muted,false,true);
+            c.text(brightnessInfoForView(v)?L"None":L"…",x+27,y+7,27,22,9.2f,muted,false,true);
             return;
         }
         c.box(x,y,56,barH,17,tile);
         float filled=barH*std::max(0,value)/100;
-        auto saved=c.g.Save(); c.g.SetClip(&shape);
+        auto saved=c.g.Save(); c.g.SetClip(&shape,CombineModeIntersect);
         c.box(x,y+barH-filled,56,filled,0,white); c.g.Restore(saved);
         c.text(action==Brightness?brightnessLabel(value,displayDimForView(v)):percent(value),x+2,y+5,52,19,9.8f,filled>107?black:white,true,true);
         c.glyph(symbol,x,y+88,56,29,18,filled>20?black:white); if(value>=0) v.hit(action,x+dx,y+dy,56,barH);
     };
     slider(12,v.pressed==Brightness && v.sliderPreview>=0 && shownBrightness>=0?v.sliderPreview:shownBrightness,0xe706,Brightness);
-    slider(76,v.pressed==Volume && v.sliderPreview>=0 && s.volume>=0?v.sliderPreview:s.volume,s.muted?0xe74f:0xe767,Volume);
+    const int level=v.pressed==Volume && v.sliderPreview>=0 && s.volume>=0?v.sliderPreview:s.volume;
+    slider(76,level,statusIcons::speaker(level,s.muted),Volume);
     const bool panelFeedback=v.kind==Surface::Panel && !feedback.empty() && GetTickCount64()<messageUntil;
     c.text(panelFeedback?feedback:displayNameForView(v),12,127,367,10,8.5f,panelFeedback?0xffcba8ff:muted,false,true);
     auto control=[&](int i,const wchar_t* title,std::wstring sub,wchar_t symbol,bool on,int action,Ink iconBg=0xff373737){
         float x=140.f+(i%3)*82,y=10.f+(i/3)*64;
         c.box(x,y,75,56,16,on?(action==Night?0xff50381e:blue):tile);
-        c.box(x+7,y+6,23,23,12,on?(action==Night?0xffff9b16:accent):iconBg); c.glyph(symbol,x+7,y+6,23,23,13);
+        c.box(x+7,y+6,23,23,12,on?(action==Night?0xffff9b16:accent):iconBg);
+        if(action==Battery)statusIcons::battery(c,s.battery,x+18.5f,y+17.5f,white,iconBg);
+        else c.glyph(symbol,x+7,y+6,23,23,13);
         c.text(title,x+9,y+27,65,15,11.5f,white,true);
         c.text(sub,x+9,y+39,65,15,11.1f,on?0xff97b9da:muted);
         v.hit(action,x+dx,y+dy,75,56);
@@ -730,10 +772,10 @@ void drawControls(Canvas& c,View& v,float dx,float dy){
     control(1,L"Bluetooth",status(s.bluetooth),0xe702,s.bluetooth==1,Bluetooth);
     control(2,L"Night light",warmActive()?L"On":L"Off",0xe708,warmActive(),Night);
     control(3,L"Focus",focusActive()?L"On":L"Off",0xee79,focusActive(),Focus);
-    control(4,L"Mute",s.volume<0?L"Settings":s.muted?L"Muted":L"Sound on",s.muted?0xe74f:0xe767,false,Mute);
-    auto battery=s.battery.BatteryLifePercent;
-    auto label=battery<=100 ? percent(battery) : L"Power";
-    control(5,label.c_str(),s.battery.ACLineStatus==1?L"Plugged in":s.battery.ACLineStatus==0?L"On battery":L"Settings",0xe83e,false,Battery,0xff104321);
+    control(4,L"Mute",s.volume<0?L"Settings":s.muted?L"Muted":L"Sound on",statusIcons::speaker(s.volume,s.muted),false,Mute);
+    const int battery=statusIcons::percent(s.battery);
+    auto label=battery>=0 ? percent(battery) : L"Power";
+    control(5,label.c_str(),statusIcons::powerLabel(s.battery),0,false,Battery,0xff104321);
     c.box(12,138,367,33,12,tile);
     if(os::supportsPowerModes()){
         const wchar_t* modes[]={L"Battery",L"Balanced",L"Performance"};
@@ -772,7 +814,7 @@ struct IslandTab { wchar_t icon; int action; };
 constexpr IslandTab islandTabs[]={{0xe8d6,Music},{0xe774,Network},{0xea8f,Bell},{0xe8b7,Files},{0xe77f,Clipboard},
                                   {0xf0e2,Start},{0xe9e9,ControlsTab},{0xe712,Tray},{0xe7f6,Audio},{0xe713,Options}};
 void drawIsland(Canvas& c){
-    auto& v=*activeIsland; float p=v.progress,w=v.width,h=v.height;
+    auto& v=*activeIsland; float w=v.width,h=v.height;
     if(v.hint){
         c.box(0,0,w,h,std::min(3.f,h*.5f),shellBackground);
         // A six-pixel dark strip is invisible on most wallpapers. Give the
@@ -783,37 +825,26 @@ void drawIsland(Canvas& c){
         v.hit(OpenIsland,0,0,w,h);
         return;
     }
-    GraphicsPath path;
-    float radius=std::min(34.f,h*.44f);
-    path.StartFigure(); path.AddBezier(0.f,0.f,5.f,0.f,8.f,2.f,8.f,8.f);
-    path.AddLine(8.f,8.f,8.f,h-radius); path.AddBezier(8.f,h-radius,8.f,h-radius*.43f,8+radius*.43f,h-1,8+radius,h-1);
-    path.AddLine(8+radius,h-1,w-8-radius,h-1); path.AddBezier(w-8-radius,h-1,w-8-radius*.43f,h-1,w-8,h-radius*.43f,w-8,h-radius);
-    path.AddLine(w-8,h-radius,w-8,8.f); path.AddBezier(w-8,8.f,w-8,2.f,w-5,0.f,w,0.f); path.CloseFigure();
-    SolidBrush b{Color(shellBackground)}; Pen pen(Color(line),1); c.g.FillPath(&b,&path);
-    auto frame=c.g.Save();c.g.SetClip(&path);
-    if(page==Page::Music && backdrop && p>0.01f){
-        ImageAttributes reflected;reflected.SetWrapMode(WrapModeTileFlipXY);
-        c.g.DrawImage(backdrop.get(),RectF(0,0,w,166),0.f,0.f,float(backdrop->GetWidth()),float(backdrop->GetHeight()),UnitPixel,&reflected);
+    // Layout once at rest. The final outline is applied after all children
+    // have painted, including artwork with its own nested clip.
+    c.g.Clear(Color(shellBackground));
+    if(!v.goal){
+        if(bannerShown(v) && !bannerQueue.empty())drawBanner(c,bannerQueue.front(),0);
+        return;
     }
-    c.g.Restore(frame);c.g.DrawPath(&pen,&path);
-    if(v.reveal && p<.55f)return;
-    if(bannerShown(v) && p==0 && !bannerQueue.empty()){
-        drawBanner(c,bannerQueue.front(),0);return;
+    if(page==Page::Music && backdrop){
+        drawBackdrop(c,backdrop.get(),RectF(0,0,w,166));
     }
     for(int i=0;i<int(std::size(islandTabs));++i){
         float x=(w-224)/2+i*22.f+(i==9?4.f:0.f);
         bool active=i==int(page);
         if(i==9)c.stroke(x-3,3,x-3,14,line);
         c.glyph(islandTabs[i].icon,x,0,22,17,13,active?white:0xff8e8e93);
-        if(active)c.box(x+9,16,4,2,1,white);if(i==7 && content::recording())c.box(x+15,1,6,6,3,0xfff34a56);
+        if(i==7 && content::recording())c.box(x+15,1,6,6,3,0xfff34a56);
         v.hit(TabFirst+i,x,0,22,20);
     }
-    if(p<.6f)return;
-    if(controlsTab){
-        auto clip=c.g.Save();c.g.SetClip(&path);
-        drawControls(c,v,(w-383)/2,islandControlsY);c.g.Restore(clip);
-    }
-    else {auto clip=c.g.Save();c.g.SetClip(&path);drawCard(c);c.g.Restore(clip);}
+    if(controlsTab)drawControls(c,v,(w-383)/2,islandControlsY);
+    else drawCard(c);
     if(bannerShown(v) && !bannerQueue.empty())drawBanner(c,bannerQueue.front(),fullHeight()-3);
 }
 void drawPanel(Canvas& c){
@@ -862,6 +893,19 @@ void drawPanel(Canvas& c){
     }
     drawControls(c,v,0,0);
 }
+// The island layer is opaque. Average each 2x2 block directly so that
+// supersampled text stays sharp without a second full GDI+ filter pass.
+void resolveIslandLayer(const Ink* src,Ink* dst,SIZE size){
+    const int stride=size.cx*2;
+    for(int y=0;y<size.cy;++y,src+=stride*2){
+        for(int x=0;x<stride;x+=2){
+            const Ink a=src[x],b=src[x+1],c=src[x+stride],d=src[x+stride+1];
+            constexpr Ink rb=0x00ff00ff,g=0xff00;
+            *dst++=0xff000000 | ((((a&rb)+(b&rb)+(c&rb)+(d&rb)+0x20002)>>2)&rb)
+                              | ((((a&g)+(b&g)+(c&g)+(d&g)+0x200)>>2)&g);
+        }
+    }
+}
 void paintSurface(View& v,SIZE size,BYTE* pixels,float offsetY=0){
     float s=v.scale;
 
@@ -870,17 +914,24 @@ void paintSurface(View& v,SIZE size,BYTE* pixels,float offsetY=0){
         // every transparent pixel of a moving dock costs several ms at 1x.
         const bool movingDock=v.kind==Surface::Dock &&
             (v.phase!=DockPhase::Idle || v.morph==0 || v.progress>0 || v.started);
-        int samples=s<1.75f && !movingDock?2:1;
+        const bool islandPage=v.kind==Surface::Island && !v.hint;
+        // At higher DPIs the card already has enough device pixels for native
+        // antialiasing. Avoid delaying its first frame with a fourfold raster.
+        int samples=s<(islandPage?1.25f:1.75f) && !movingDock?2:1;
         std::unique_ptr<Bitmap> hi;
-        if(samples>1)hi=std::make_unique<Bitmap>(size.cx*samples,size.cy*samples,PixelFormat32bppPARGB);
+        std::vector<Ink> layer;
+        if(samples==2 && islandPage){
+            layer.resize(size_t(size.cx)*size.cy*4);
+            hi=std::make_unique<Bitmap>(size.cx*2,size.cy*2,size.cx*8,PixelFormat32bppPARGB,reinterpret_cast<BYTE*>(layer.data()));
+        }else if(samples>1)hi=std::make_unique<Bitmap>(size.cx*samples,size.cy*samples,PixelFormat32bppPARGB);
         if(hi && hi->GetLastStatus()!=Ok){hi.reset();samples=1;}
         {
         Graphics g(hi?hi.get():&image);g.Clear(Color(0));g.SetPageUnit(UnitPixel);g.ScaleTransform(s*samples,s*samples);
         if(offsetY)g.TranslateTransform(0,offsetY/s);
         g.SetPixelOffsetMode(PixelOffsetModeHalf);
-        g.SetCompositingQuality(CompositingQualityHighQuality);
+        g.SetCompositingQuality(islandPage?CompositingQualityHighSpeed:CompositingQualityHighQuality);
         g.SetSmoothingMode(SmoothingModeAntiAlias);
-        g.SetInterpolationMode(movingDock?InterpolationModeHighQualityBilinear:InterpolationModeHighQualityBicubic);
+        g.SetInterpolationMode(islandPage?InterpolationModeBilinear:movingDock?InterpolationModeHighQualityBilinear:InterpolationModeHighQualityBicubic);
         g.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
         Canvas c{g}; v.hits.clear();
         View* savedActive=activeIsland;
@@ -889,16 +940,24 @@ void paintSurface(View& v,SIZE size,BYTE* pixels,float offsetY=0){
         else if(v.kind==Surface::Island) drawIsland(c); else drawPanel(c);
         activeIsland=savedActive;
         }
-        if(hi){Graphics output(&image);output.SetCompositingMode(CompositingModeSourceCopy);output.SetPixelOffsetMode(PixelOffsetModeHalf);
+        if(hi && islandPage)resolveIslandLayer(layer.data(),reinterpret_cast<Ink*>(pixels),size);
+        else if(hi){Graphics output(&image);output.SetCompositingMode(CompositingModeSourceCopy);output.SetPixelOffsetMode(PixelOffsetModeHalf);
             output.SetInterpolationMode(InterpolationModeHighQualityBicubic);
             output.DrawImage(hi.get(),Rect(0,0,size.cx,size.cy),0,0,size.cx*samples,size.cy*samples,UnitPixel);}
     }
+#include "island-frames.inl"
 void showEdgeOverlay(HWND window){
     // WS_EX_TOPMOST can remain set after an overlay falls below another app.
     // Reassert its z-order on reveal while leaving keyboard focus alone.
     SetWindowPos(window,HWND_TOPMOST,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_SHOWWINDOW);
 }
-void render(View& v){
+LONG settingsPanelTop(const View* owner,LONG height){
+    const auto& work=panel.screen.rcWork;
+    const float anchor=!owner?460.f:owner->frames.pending && owner->frames.tab<0?islandHintHeight:owner->height;
+    const LONG wanted=work.top+LONG(std::ceil(anchor*(owner?owner->scale:panel.scale)))+5;
+    return std::clamp(wanted,work.top+5,std::max(work.top+5,work.bottom-height-5));
+}
+void render(View& v,double animationTime){
     if(!v.hwnd || !v.visible) return;
     if(v.kind==Surface::Island && v.fullscreen) return;
     if(v.kind==Surface::Dock && v.fullscreen && startDock!=&v)return;
@@ -907,24 +966,20 @@ void render(View& v){
     auto restorePage=[&]{page=savedPage;controlsTab=savedControls;};
     if(v.kind==Surface::Dock){ v.width=dockWidth(v); v.height=DockHeight; }
     if(v.kind==Surface::Island){
-        if(v.progress==0 && !bannerShown(v) && !v.hint && !v.reveal){
-            if(IsWindowVisible(v.hwnd))ShowWindow(v.hwnd,SW_HIDE);
-            v.hits.clear();restorePage();return;
-        }
         if(v.hint){
             v.width=islandHintWidth;v.height=islandHintHeight;
-        }else if(v.reveal){
-            float t=std::clamp(v.progress,0.f,1.f);
-            v.width=islandHintWidth+(islandOpenWidth-islandHintWidth)*t;
-            v.height=islandHintHeight+(fullHeight()-islandHintHeight)*t;
-        }else{
-            v.width=bannerShown(v)?islandOpenWidth:islandWidthAt(v.progress);
-            v.height=bannerShown(v)?69+(fullHeight()-9)*v.progress:std::max(2.f,fullHeight()*v.progress);
+        }else if(v.goal || v.started || bannerShown(v)){
+            if(!prepareIslandFrame(v,animationTime)){restorePage();return;}
+        }
+        if(!v.goal && !v.started && !bannerShown(v) && !v.hint){
+            if(IsWindowVisible(v.hwnd))ShowWindow(v.hwnd,SW_HIDE);
+            v.frames={};
+            v.hits.clear();restorePage();return;
         }
     }
     if(v.kind==Surface::Panel){ v.width=isSettings?306.f:383.f; v.height=isSettings?510.f:182.f; }
     auto s=v.scale;
-    SIZE size{LONG(std::ceil(v.width*s)),LONG(std::ceil(v.height*s))};
+    SIZE size{LONG(std::ceil(v.width*s)),std::max(1L,LONG(std::ceil(v.height*s)))};
     auto& screen=v.screen.rcMonitor;
     auto& work=v.screen.rcWork;
     int cx=centerX(v);
@@ -936,13 +991,8 @@ void render(View& v){
     if(v.kind==Surface::Panel){
         auto* ownerIsland=islandForDevice(panel.device);
         if(ownerIsland&&ownerIsland->device!=panel.device)ownerIsland=nullptr;
-        float ownerHeight=ownerIsland&&ownerIsland->height>0.f?ownerIsland->height:(isSettings?460.f:0.f);
         dst.x=isSettings?cx-size.cx/2:std::clamp(int(cx+dock.width*s/2-size.cx),int(work.left),std::max(int(work.left),int(work.right-size.cx)));
-        if(isSettings){
-            int wanted=work.top+int(ownerHeight*s)+5;
-            int highest=std::max(int(work.top)+5,int(work.bottom)-int(size.cy)-5);
-            dst.y=std::clamp(wanted,int(work.top)+5,highest);
-        }else dst.y=bottom-int(49*s)-size.cy-6;
+        dst.y=isSettings?settingsPanelTop(ownerIsland,size.cy):bottom-int(49*s)-size.cy-6;
     }
     float offsetY=0;
     if(v.kind==Surface::Dock && v.slide<1){
@@ -958,7 +1008,8 @@ void render(View& v){
     void* pixels{}; HBITMAP dib=CreateDIBSection(dc,&bi,DIB_RGB_COLORS,&pixels,nullptr,0);
     if(!pixels){ v.frameReady=false;DeleteDC(dc); restorePage(); return; }
     auto old=SelectObject(dc,dib);
-    paintSurface(v,size,static_cast<BYTE*>(pixels),offsetY);
+    if(v.kind==Surface::Island && !v.hint)paintIslandFrame(v,size,static_cast<BYTE*>(pixels));
+    else paintSurface(v,size,static_cast<BYTE*>(pixels),offsetY);
     POINT src{}; BLENDFUNCTION blend{AC_SRC_OVER,0,255,AC_SRC_ALPHA};
     v.frame={dst.x,dst.y,dst.x+size.cx,dst.y+size.cy};
     v.frameReady=UpdateLayeredWindow(v.hwnd,nullptr,&dst,&size,dc,&src,0,&blend,ULW_ALPHA)!=FALSE;
@@ -985,7 +1036,7 @@ void showExtraDocks(bool show){
             if(!d->fullscreen && !IsWindowVisible(d->hwnd))showEdgeOverlay(d->hwnd);
             SetTimer(d->hwnd,DockWatch,50,nullptr);
         }else{
-            KillTimer(d->hwnd,DockAutoHide);KillTimer(d->hwnd,DockWatch);KillTimer(d->hwnd,Animation);
+            KillTimer(d->hwnd,DockAutoHide);KillTimer(d->hwnd,DockWatch);
             d->autoHidden=false;d->slide=0;d->morph=0;d->slideGoal=false;d->phase=DockPhase::Idle;
             d->progress=0;d->goal=0;d->started=0;
             if(IsWindowVisible(d->hwnd))ShowWindow(d->hwnd,SW_HIDE);
@@ -1018,10 +1069,7 @@ void syncDocks(){
             continue;
         }
         auto& d=**it;
-        d.monitor=found->handle;d.screen=found->info;
-        d.frameMs=dockFrameInterval(d.device.c_str());
-        d.scale=monitorScale(found->handle);
-        d.limit=dockLimitFor(d);
+        assignDisplay(d,found->handle,found->info);
         ++it;
     }
     for(auto& m:monitors){
@@ -1029,10 +1077,7 @@ void syncDocks(){
         bool exists=std::any_of(extraDocks.begin(),extraDocks.end(),[&](auto& d){return d->device==m.info.szDevice;});
         if(exists)continue;
         auto d=std::make_unique<View>(Surface::Dock);
-        d->monitor=m.handle;d->screen=m.info;d->device=m.info.szDevice;
-        d->frameMs=dockFrameInterval(m.info.szDevice);
-        d->scale=monitorScale(m.handle);
-        d->limit=dockLimitFor(*d);
+        assignDisplay(*d,m.handle,m.info);
         d->visible=true;d->progress=0.f;d->goal=0.f;
         DWORD ex=WS_EX_LAYERED|WS_EX_TOOLWINDOW|WS_EX_TOPMOST|WS_EX_NOACTIVATE;
         if(!CreateWindowExW(ex,L"EdgeIsland.Native",L"Edge Island Taskbar",WS_POPUP,0,0,1,1,nullptr,nullptr,instance,d.get()))continue;
@@ -1096,8 +1141,7 @@ void syncIslands(){
             continue;
         }
         auto& view=**it;
-        view.monitor=found->handle;view.screen=found->info;view.device=found->info.szDevice;
-        view.scale=monitorScale(found->handle);
+        assignDisplay(view,found->handle,found->info);
         ++it;
     }
     if(panel.visible && !panel.device.empty()){
@@ -1106,8 +1150,7 @@ void syncIslands(){
         });
         if(target==monitors.end())dismiss();
         else{
-            panel.monitor=target->handle;panel.screen=target->info;
-            panel.scale=monitorScale(target->handle);
+            assignDisplay(panel,target->handle,target->info);
         }
     }
     if(islandOnAllDisplays){
@@ -1116,8 +1159,8 @@ void syncIslands(){
             bool exists=std::any_of(extraIslands.begin(),extraIslands.end(),[&](auto& i){return i->device==m.info.szDevice;});
             if(exists)continue;
             auto view=std::make_unique<View>(Surface::Island);
-            view->monitor=m.handle;view->screen=m.info;view->device=m.info.szDevice;
-            view->scale=monitorScale(m.handle);view->visible=true;view->progress=0;view->goal=0;
+            assignDisplay(*view,m.handle,m.info);
+            view->visible=true;view->progress=0;view->goal=0;
             // Activation is decided by WM_MOUSEACTIVATE for the Music page, not
             // by a permanent no-activate style on secondary islands.
             DWORD ex=WS_EX_LAYERED|WS_EX_TOOLWINDOW|WS_EX_TOPMOST;
@@ -1129,16 +1172,20 @@ void syncIslands(){
     renderIslands();
     refreshFront();
 }
-void animate(View& v,float goal){
-    if(v.goal==goal && (v.progress==goal || v.started)) return;
+void animate(View& v,float goal,bool changePage){
+    if(!changePage && v.goal==goal && (v.progress==goal || v.started)) return;
     if(v.kind==Surface::Island && goal==0){
         if(v.playerPanePinned)music::ui::hidePaneForIsland(v.hwnd);
         v.playerPanePinned=false;
         v.openedFromEdge=false;
     }
-    v.from=v.progress; v.goal=goal; v.started=GetTickCount64();
+    v.from=v.progress; v.goal=goal; v.started=1;
     if(v.kind==Surface::Dock)v.waveAt=frameTime();
-    else SetTimer(v.hwnd,Animation,15,nullptr);
+    else{
+        v.frames.pending=true;
+        v.nextFrame=0;
+        v.hint=false;
+    }
 }
 void dismiss(){
     if(!panel.visible) return;
@@ -1155,9 +1202,10 @@ void showPanel(bool settings,View& source){
     if(settings) reconcileStartup();
     View* ownerIsland=islandForDevice(source.device);
     if(ownerIsland&&ownerIsland->device!=source.device)ownerIsland=nullptr;
-    panel.monitor=source.monitor;panel.screen=source.screen;panel.device=source.device;panel.scale=source.scale;
+    isSettings=settings;
+    assignDisplay(panel,source.monitor,source.screen,monitorScale(source.monitor),source.frameMs);
     panel.brightness=-1;panel.pressed=0;panel.sliderPreview=-1;panel.pointer=-1000;panel.hot=0;
-    isSettings=settings; panel.visible=true;
+    panel.visible=true;
     // The settings panel owns brightness for its display too, not just Quick controls.
     setBrightnessTarget(panel.device);sendCommand(Command::Controls);
     if(settings&&ownerIsland) animate(*ownerIsland,1);
@@ -1491,7 +1539,7 @@ void invoke(View& v,int action,float x,float y){
         if(v.kind==Surface::Island)focusIsland(v);
         selectPage(Page::Controls);break;
     case OpenIsland:
-        if(v.kind==Surface::Island){hideIslandHints();v.reveal=true;v.openedFromEdge=false;selectPage(Page(v.pageIndex));}
+        if(v.kind==Surface::Island){v.reveal=true;v.openedFromEdge=false;selectPage(Page(v.pageIndex));}
         break;
     case Toggle:
         if(state.media.active){
@@ -1599,7 +1647,7 @@ bool overDockForKeep(const View& v,POINT pt){
 void resetDockInteraction(View& v){
     v.tracking=false;v.pressed=0;v.hot=0;v.pointer=-1000;
     v.pointerDirty=false;
-    if(v.progress || v.started){v.progress=v.goal=0;v.started=0;KillTimer(v.hwnd,Animation);}
+    if(v.progress || v.started){v.progress=v.goal=0;v.started=0;}
 }
 void finishDockHide(View& v){
     if(GetCapture()==v.hwnd)ReleaseCapture();
@@ -1748,8 +1796,7 @@ void advanceDock(View& v,double now){
 double tickDock(View& v,double now){
     if(!v.hwnd || (!v.started && !v.pointerDirty && v.phase==DockPhase::Idle))return 0;
     if(now<v.nextFrame)return v.nextFrame;
-    if(v.nextFrame<=0)v.nextFrame=now;
-    v.nextFrame+=(1+std::floor((now-v.nextFrame)/v.frameMs))*v.frameMs;
+    v.nextFrame=displayMetrics::nextFrame(v.nextFrame,now,v.frameMs);
     v.pointerDirty=false;
     if(v.started){
         float t=std::clamp(float((now-v.waveAt)/185.),0.f,1.f);
@@ -1761,16 +1808,32 @@ double tickDock(View& v,double now){
     return (v.started || v.phase!=DockPhase::Idle) ? v.nextFrame : 0;
 }
 
+double tickIsland(View& v,double now){
+    if(!v.started || !v.hwnd || !v.visible || v.fullscreen)return 0;
+    if(now<v.nextFrame)return v.nextFrame;
+    v.nextFrame=displayMetrics::nextFrame(v.nextFrame,now,v.frameMs);
+    render(v,now);
+    if(panel.visible && isSettings && panel.device==v.device && panel.frameReady){
+        // Only the anchor changed. Keep the panel's existing layered bitmap.
+        const LONG top=settingsPanelTop(&v,panel.frame.bottom-panel.frame.top);
+        if(top!=panel.frame.top && SetWindowPos(panel.hwnd,nullptr,panel.frame.left,top,0,0,
+                SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE))
+            OffsetRect(&panel.frame,0,top-panel.frame.top);
+    }
+    return v.started?v.nextFrame:0;
+}
 void runMessageLoop(){
     HANDLE timer=CreateWaitableTimerExW(nullptr,nullptr,CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
                                         TIMER_MODIFY_STATE|SYNCHRONIZE);
     MSG msg{};
     for(;;){
         double now=frameTime(), due=tickDock(dock,now);
-        for(auto& d:extraDocks){
-            double next=tickDock(*d,now);
+        auto schedule=[&](double next){
             if(next && (!due || next<due))due=next;
-        }
+        };
+        for(auto& d:extraDocks)schedule(tickDock(*d,now));
+        schedule(tickIsland(island,now));
+        for(auto& i:extraIslands)schedule(tickIsland(*i,now));
         if(!due){
             if(GetMessageW(&msg,nullptr,0,0)<=0)break;
         }else if(!PeekMessageW(&msg,nullptr,0,0,PM_REMOVE)){
@@ -1859,9 +1922,9 @@ void closeIslandView(View& v){
     v.tracking=false;v.pressed=0;v.hot=0;v.pointer=-1000;v.sliderPreview=-1;
     if(v.topHoverPending){v.topHoverPending=false;KillTimer(v.hwnd,TopHover);}
     if(v.playerPanePinned)music::ui::hidePaneForIsland(v.hwnd);
-    v.hint=false;v.reveal=false;v.openedFromEdge=false;v.playerPanePinned=false;
+    v.hint=false;v.reveal=false;v.openedFromEdge=false;v.playerPanePinned=false;v.waitForEdgeLeave=false;
     v.started=0;v.goal=v.progress=0;
-    KillTimer(v.hwnd,Animation);
+    v.frames={};
     v.hits.clear();
     if(v.kind==Surface::Island && IsWindowVisible(v.hwnd))ShowWindow(v.hwnd,SW_HIDE);
 }
@@ -2158,13 +2221,18 @@ void checkTopEdge(POINT pt){
             if(v.goal && !v.tracking)SetTimer(v.hwnd,Collapse,200,nullptr);
         }
         bool onThisDisplay=target==&v;
+        if(v.waitForEdgeLeave){
+            if(onThisDisplay && topHoverTarget(v,pt))return;
+            v.waitForEdgeLeave=false;
+        }
         if(!onThisDisplay){hideIslandHint(v);return;}
         // A notice owns its display's strip until its banner finishes.
         if(bannerShown(v) && !v.goal)return;
         // A hidden island must not keep stale open/hint state; recover it when
         // the pointer next visits its display.
-        if(!IsWindowVisible(v.hwnd) && (v.goal || v.hint || v.topHoverPending)){
+        if(!v.started && !IsWindowVisible(v.hwnd) && (v.goal || v.hint || v.topHoverPending)){
             v.started=0;v.goal=v.progress=0;v.hint=v.reveal=false;
+            v.frames={};
         }
         if(!topHoverTarget(v,pt)){
             if(v.topHoverPending){v.topHoverPending=false;KillTimer(v.hwnd,TopHover);}
@@ -2173,8 +2241,12 @@ void checkTopEdge(POINT pt){
                 RECT bounds{};GetWindowRect(v.hwnd,&bounds);
                 // Do not cancel while the reveal animation is still growing the
                 // window out from under the pointer; only close a fully opened island.
-                if(v.openedFromEdge && v.progress>=.99f && !PtInRect(&bounds,pt)){v.openedFromEdge=false;animate(v,0);}
+                if(v.openedFromEdge && !v.started && v.progress>=.99f && !PtInRect(&bounds,pt)){v.openedFromEdge=false;animate(v,0);}
             }
+            return;
+        }
+        if(v.started && !v.goal){
+            if(hoverOpen){animate(v,1);v.openedFromEdge=true;}
             return;
         }
         if(!hoverOpen){
@@ -2732,7 +2804,11 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
             if(musicDrag!=MusicDrag::None){cancelMusicDrag();return 0;}
             if(capturePick!=CapturePick::None){capturePick=CapturePick::None;renderIslands();return 0;}
             if(v->pressed){v->pressed=0;v->sliderPreview=-1;if(GetCapture()==hwnd)ReleaseCapture();render(*v);}
-            dismiss();if(v->kind==Surface::Island)animate(*v,0);
+            dismiss();
+            if(v->kind==Surface::Island){
+                v->waitForEdgeLeave=true;
+                animate(*v,0);
+            }
         }else if(v->kind==Surface::Island && page==Page::Network && !controlsTab && v->goal==1){
             if(wp==VK_F10 && (GetKeyState(VK_SHIFT)&0x8000))SendMessageW(hwnd,WM_CONTEXTMENU,WPARAM(hwnd),MAKELPARAM(-1,-1));
             else playerKey(*v,wp);
@@ -2750,12 +2826,6 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
             if(content::clipboardChanged())clipRetries=0;
             else if(++clipRetries<=8)SetTimer(hwnd,ClipCapture,ClipRetryDelay,nullptr);
             break;}
-        case Animation:{
-            float t=std::min(1.f,float(GetTickCount64()-v->started)/185);
-            v->progress=v->from+(v->goal-v->from)*(1-std::pow(1-t,3.f));
-            if(t>=1){v->progress=v->goal;v->started=0;KillTimer(hwnd,Animation);if(v->kind==Surface::Island){syncElapsed();updateCardTimer();v->reveal=false;}}
-            render(*v);if(v->kind==Surface::Island && panel.visible && isSettings && panel.device==v->device) render(panel);break;
-        }
         case HoverOpen:KillTimer(hwnd,HoverOpen);if(v->kind==Surface::Island)focusIsland(*v);if(v->tracking && hoverOpen && v->goal){animate(*v,1);if(controlsTab){setBrightnessTarget(v->device);sendCommand(Command::Controls);}else if(page==Page::Music)sendCommand(Command::Refresh);updateCardTimer();}break;
         case Collapse:
             KillTimer(hwnd,Collapse);
@@ -2811,12 +2881,24 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
             break;
         case Elapsed:sendCommand(Command::Refresh);state.media=getSnapshot().media;renderIslands();break;
 
-        case LayoutChanged:KillTimer(hwnd,LayoutChanged);preview::dismiss();geometry();syncDocks();syncIslands();renderDocks();renderIslands();render(panel);break;
+        case LayoutChanged:KillTimer(hwnd,LayoutChanged);preview::dismiss();geometry();syncDocks();syncIslands();renderDocks();renderIslands();render(panel);refreshLauncherLayout();break;
         case AppsChanged:KillTimer(hwnd,AppsChanged);apps=listApps(apps,dockPins);geometry();syncDocks();syncIslands();renderDocks();break;
         }
         return 0;
+    case IndicatorsChanged:{
+        auto& status=static_cast<Indicators&>(state.controls);
+        const auto latest=getIndicators();
+        if(status==latest)return 0;
+        status=latest;
+        renderDocks();
+        if(panel.visible && !isSettings)render(panel);
+        if(island.goal && island.controlsPage)render(island);
+        for(auto& i:extraIslands)if(i->goal && i->controlsPage)render(*i);
+        return 0;}
     case SystemChanged:{
         auto prev=state.controls.revision;state=getSnapshot();
+        if(prev!=state.controls.revision)for(const auto& item:state.controls.brightnessInfo)
+            if(!syncDisplayDimmer(item.second))cardFeedback(L"Windows could not dim this display.");
         if(prev!=state.controls.revision && !state.controls.message.empty())cardFeedback(state.controls.message);
         auto syncBrightness=[&](View& view){
             // Prefer the display's own published reading. Concurrent Controls
@@ -2837,8 +2919,8 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
             closeTrayOverflow();
             // A source name can be reused by a different panel after a topology
             // change; drop the cached WMI instance/backend before repainting.
-            resetBrightnessCache();
-            geometry();syncDocks();syncIslands();renderDocks();renderIslands();render(panel);
+            clearDisplayDimmers();resetBrightnessCache();
+            geometry();syncDocks();syncIslands();renderDocks();renderIslands();render(panel);refreshLauncherLayout();
             if(panel.visible){setBrightnessTarget(panel.device);sendCommand(Command::Controls);}
             else if(View* controls=controlsIsland()){setBrightnessTarget(controls->device);sendCommand(Command::Controls);}
         }return 0;
@@ -2849,12 +2931,15 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
         return 0;
     case WM_TIMECHANGE:armMinute();renderDocks();renderIslands();return 0;
     case WM_POWERBROADCAST:
+        if(v!=&dock)return TRUE;
+        refreshPowerStatus(wp==PBT_APMRESUMEAUTOMATIC || wp==PBT_APMRESUMESUSPEND);
         if(v==&dock && guarding && (wp==PBT_APMRESUMEAUTOMATIC || wp==PBT_APMRESUMESUSPEND)){
             refreshTaskbarGuard();
             SetTimer(hwnd,LayoutChanged,30,nullptr);
             stopStartKeyHook();startStartKeyHook();
         }
-        if(panel.visible) sendCommand(Command::Controls);return TRUE;
+        if(wp!=PBT_POWERSETTINGCHANGE && panel.visible)sendCommand(Command::Controls);
+        return TRUE;
     case WM_CLOSE:
         if(v==&panel)dismiss();
         else if(v->kind==Surface::Dock || v->kind==Surface::Island)PostQuitMessage(0);
@@ -2983,6 +3068,7 @@ int WINAPI wWinMain(HINSTANCE h,HINSTANCE,PWSTR arguments,int){
     syncIslands();renderDocks();renderIslands();startSystem(dock.hwnd); armMinute(); refreshFront();SetTimer(island.hwnd,EdgeWatch,50,nullptr);SetTimer(dock.hwnd,DockWatch,100,nullptr);instruments::connectNotices(island.hwnd,true);
     if(!earlyStart && earlyStartEnabled())configureEarlyStart(true);
     runMessageLoop();
+    clearDisplayDimmers();
     // Stop the crash supervisor before any cleanup that can fail. Otherwise a crash
     // while exiting could look like an app crash and relaunch what the user closed.
     restoreTaskbars();guarding=false;

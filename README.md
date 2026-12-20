@@ -16,7 +16,7 @@ Edge Island is a Windows shell replacement that turns the taskbar into a rounded
 
 ## Install
 
-1. Download **`EdgeIsland-1.5.9-win64.zip`** from the release.
+1. Download **`EdgeIsland-1.5.10-win64.zip`** from the release.
 2. Extract **`EdgeIslandSetup.exe`** anywhere and run it.
 3. Edge Island opens on the taskbar. That is the whole install.
 
@@ -187,11 +187,11 @@ The allow list stores exact AUMIDs under `[Notifications]` in `settings.ini`; it
 
 | File | Contents |
 | --- | --- |
-| `EdgeIsland-1.5.9-win64.zip` | **`EdgeIslandSetup.exe`** only. This is the complete per-user installer. |
-| `EdgeIsland-1.5.9-source.zip` | Source, tests, package assets, build scripts, LICENSE and this README. |
+| `EdgeIsland-1.5.10-win64.zip` | **`EdgeIslandSetup.exe`** only. This is the complete per-user installer. |
+| `EdgeIsland-1.5.10-source.zip` | Source, tests, package assets, build scripts, LICENSE and this README. |
 | `SHA256SUMS.txt` | SHA-256 of both release archives. |
 
-The app reports its version in **Island settings** (next to the title) and in the tray icon tooltip: **Edge Island 1.5.9**. Setup and the app executable report **1.5.9** in their Windows file properties.
+The app reports its version in **Island settings** (next to the title) and in the tray icon tooltip: **Edge Island 1.5.10**. Setup and the app executable report **1.5.10** in their Windows file properties.
 
 ## Build from source
 

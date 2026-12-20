@@ -124,6 +124,9 @@ bool anyIslandPage(Page wanted){
 }
 void selectPage(Page next){
     focusIsland(*activeIsland);
+    const bool changePage=page!=next;
+    // Leave the handle visible until the first expanded frame replaces it.
+    activeIsland->hint=false;
     hideIslandHints();
     if(next==Page::Settings)reconcileStartup();
     if(page==Page::Calls && next!=page)instruments::clearCamera();
@@ -137,7 +140,7 @@ void selectPage(Page next){
     if(next!=Page::Network)activeIsland->downloadPlaylist={};
     typingCity=false;capturePick=CapturePick::None;page=next;controlsTab=page==Page::Controls;
     activeIsland->pageIndex=int(next);activeIsland->controlsPage=controlsTab;
-    dismiss();animate(*activeIsland,1);feedback.clear();messageUntil=0;
+    dismiss();animate(*activeIsland,1,changePage);feedback.clear();messageUntil=0;
     if(page==Page::Controls){
         activeIsland->brightness=-1;
         setBrightnessTarget(activeIsland->device);
@@ -597,12 +600,10 @@ void drawCard(Canvas& c){
         {
             auto saved=c.g.Save();
             GraphicsPath card; roundPath(card,music::ui::CardX,music::ui::CardY,music::ui::CardW,music::ui::CardH,16);
-            c.g.SetClip(&card);
+            c.g.SetClip(&card,CombineModeIntersect);
             if(artMatches && playerArtwork.backdrop){
                 const auto& art=playerArtwork.backdrop;
-                ImageAttributes reflected; reflected.SetWrapMode(WrapModeTileFlipXY);
-                c.g.DrawImage(art.get(),RectF(music::ui::CardX,music::ui::CardY,music::ui::CardW,music::ui::CardH),
-                              0.f,0.f,float(art->GetWidth()),float(art->GetHeight()),UnitPixel,&reflected);
+                drawBackdrop(c,art.get(),RectF(music::ui::CardX,music::ui::CardY,music::ui::CardW,music::ui::CardH));
                 SolidBrush veil{Color(115,8,8,8)};
                 c.g.FillRectangle(&veil,RectF(music::ui::CardX,music::ui::CardY,music::ui::CardW,music::ui::CardH));
                 LinearGradientBrush side{RectF(music::ui::CardX,music::ui::CardY,music::ui::CardW,music::ui::CardH),
@@ -622,7 +623,7 @@ void drawCard(Canvas& c){
             else{
                 auto saved=c.g.Save();
                 GraphicsPath artTile; roundPath(artTile,music::ui::ArtX,music::ui::ArtY,music::ui::ArtSize,music::ui::ArtSize,12);
-                c.g.SetClip(&artTile);
+                c.g.SetClip(&artTile,CombineModeIntersect);
                 LinearGradientBrush art{RectF(music::ui::ArtX,music::ui::ArtY,music::ui::ArtSize,music::ui::ArtSize),
                                         Color(hover),Color(tile),LinearGradientModeVertical};
                 c.g.FillRectangle(&art,RectF(music::ui::ArtX,music::ui::ArtY,music::ui::ArtSize,music::ui::ArtSize));

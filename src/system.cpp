@@ -9,7 +9,9 @@
 #include <winrt/Windows.Media.Control.h>
 #include <winrt/Windows.Storage.Streams.h>
 #include <winrt/Windows.Devices.Radios.h>
+#include <winrt/Windows.Networking.Connectivity.h>
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <deque>
@@ -24,7 +26,9 @@ using namespace Windows::Devices::Radios;
 namespace {
 using Manager = GlobalSystemMediaTransportControlsSessionManager;
 using Session = GlobalSystemMediaTransportControlsSession;
-enum Dirty { Rebind = 1, Track = 2, Playback = 4 };
+enum Dirty { Rebind = 1, Track = 2, Playback = 4, OutputChanged = 8, Sound = 16, PowerStatus = 32, NetworkStatus = 64 };
+constexpr int MediaChanges = Rebind | Track | Playback;
+constexpr int IndicatorChanges = Sound | PowerStatus | NetworkStatus;
 std::mutex gate;
 std::condition_variable changed;
 std::thread worker;
@@ -35,7 +39,7 @@ std::optional<VolumeRequest> pendingVolume;
 std::wstring brightnessTarget;
 int dirty{};
 bool stopping{};
-HWND target{};
+HWND systemReceiver{};
 Snapshot published;
 
 void signal(int flags) {
@@ -44,15 +48,16 @@ void signal(int flags) {
 }
 
 
-com_ptr<IAudioEndpointVolume> audioEndpoint() {
-    com_ptr<IMMDeviceEnumerator> enumerator;
+com_ptr<IAudioEndpointVolume> audioEndpoint(com_ptr<IMMDeviceEnumerator> enumerator = {}) {
     com_ptr<IMMDevice> device;
     com_ptr<IAudioEndpointVolume> endpoint;
-    if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator),nullptr,CLSCTX_ALL,IID_PPV_ARGS(enumerator.put()))) &&
+    if ((enumerator || SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator),nullptr,CLSCTX_ALL,IID_PPV_ARGS(enumerator.put())))) &&
         SUCCEEDED(enumerator->GetDefaultAudioEndpoint(eRender,eMultimedia,device.put())))
         device->Activate(__uuidof(IAudioEndpointVolume),CLSCTX_ALL,nullptr,endpoint.put_void());
     return endpoint;
 }
+
+#include "system-indicators.inl"
 
 const GUID modes[] = {GUID_POWER_MODE_BEST_EFFICIENCY, GUID_NULL, GUID_POWER_MODE_BEST_PERFORMANCE};
 struct Devices {
@@ -81,12 +86,9 @@ struct Devices {
         c.brightnessSource=source;
         c.brightnessByDisplay=std::move(brightnessByDisplay);
         c.brightnessInfo=std::move(brightnessInfo);
-        if (auto volume = audioEndpoint()) {
-            float value{}; BOOL muted{};
-            if (SUCCEEDED(volume->GetMasterVolumeLevelScalar(&value))) c.volume = int(std::lround(value*100));
-            if (SUCCEEDED(volume->GetMute(&muted))) c.muted = !!muted;
-        }
-        GetSystemPowerStatus(&c.battery);
+        readSound(c,audioEndpoint().get());
+        readPower(c);
+        readConnection(c);
         c.power = power(c.battery.ACLineStatus == 1);
         auto brightness=readBrightness(source);
         c.brightness=brightness.percent;
@@ -215,7 +217,9 @@ struct Player {
 void run() {
     init_apartment(apartment_type::multi_threaded);
     Player player; Devices devices; Snapshot state;
+    IndicatorWatch watch;
     source_volume::Mixer mixer;
+    auto nextCheck=std::chrono::steady_clock::now();
     for (;;) {
         std::deque<Queued> commands;
         std::optional<VolumeRequest> request;
@@ -223,11 +227,21 @@ void run() {
         int flags;
         {
             std::unique_lock lock(gate);
-            changed.wait(lock,[]{return stopping || dirty || !pending.empty() || pendingVolume;});
+            changed.wait_until(lock,nextCheck,[]{return stopping || dirty || !pending.empty() || pendingVolume;});
             if (stopping) break;
             flags = std::exchange(dirty,0); commands.swap(pending); selectedBrightness=brightnessTarget;
             request = std::exchange(pendingVolume, std::nullopt);
         }
+        // Keep this independent of the media session and the expensive monitor
+        // brightness/radio queries. A missed notification heals on the next read.
+        const auto now=std::chrono::steady_clock::now();
+        if(now>=nextCheck){
+            flags|=IndicatorChanges;
+            if(!watch.listening())flags|=OutputChanged;
+            nextCheck=now+std::chrono::seconds(watch.listening()?15:2);
+        }
+        if(flags & (IndicatorChanges|OutputChanged))watch.refresh(state.controls,flags);
+        flags &= MediaChanges;
         bool refreshVolume = request.has_value();
         bool seekFailed=false;
         for (auto const& queued : commands) {
@@ -272,7 +286,7 @@ void run() {
         // The read above can rediscover a seek capability that just refused the
         // write; keep the bar disabled until the next Refresh retries it.
         if(seekFailed){std::lock_guard lock(gate);state.media.canSeek=false;}
-        bool notify;
+        bool notify,indicatorsChanged;
         {
             std::lock_guard lock(gate);
             auto& last=published.media;
@@ -284,16 +298,20 @@ void run() {
                 last.canPrev!=m.canPrev || last.canNext!=m.canNext || last.canSeek!=m.canSeek ||
                 last.duration!=m.duration || last.volume!=m.volume || published.controls.revision!=state.controls.revision ||
                 (!m.playing && last.position!=m.position) || !commands.empty();
+            indicatorsChanged=static_cast<const Indicators&>(published.controls)!=state.controls;
             published = state;
             // An older readback must not undo a newer drag or wheel step.
             if (pendingVolume && pendingVolume->source == m.source && pendingVolume->volume.instance == m.volume.instance)
                 published.media.volume = pendingVolume->volume;
         }
-        if(notify) PostMessage(target,SystemChanged,0,0);
+        if(notify) PostMessage(systemReceiver,SystemChanged,0,0);
+        else if(indicatorsChanged) PostMessage(systemReceiver,IndicatorsChanged,0,0);
     }
 }
 }
-void startSystem(HWND receiver) { target = receiver; dirty = Rebind; worker = std::thread(run); }
+void startSystem(HWND receiver) { systemReceiver = receiver; dirty = Rebind; worker = std::thread(run); }
+void refreshPowerStatus(bool resume) {signal(resume ? IndicatorChanges|OutputChanged : PowerStatus);}
+Indicators getIndicators() {std::lock_guard lock(gate);return published.controls;}
 void stopSystem() { { std::lock_guard lock(gate); stopping = true; } changed.notify_one(); if (worker.joinable()) worker.join(); restoreBrightness(); }
 void setBrightnessTarget(const std::wstring& source) {
     std::lock_guard lock(gate);

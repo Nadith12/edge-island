@@ -1,4 +1,5 @@
 #include "trim.h"
+#include "display-metrics.h"
 #include "content.h"
 #include "recorder.h"
 #include <windows.h>
@@ -120,6 +121,11 @@ void Save(){
 }
 LRESULT CALLBACK Proc(HWND hwnd,UINT message,WPARAM wParam,LPARAM lParam){
     switch(message){
+    case WM_DPICHANGED:{
+        const RECT& r=*reinterpret_cast<const RECT*>(lParam);
+        scale=HIWORD(wParam)/96.f;
+        SetWindowPos(hwnd,nullptr,r.left,r.top,r.right-r.left,r.bottom-r.top,SWP_NOZORDER|SWP_NOACTIVATE);
+        InvalidateRect(hwnd,nullptr,FALSE);return 0;}
     case WM_PAINT:Paint();return 0;
     case WM_ERASEBKGND:return 1;
     case WM_MOUSEMOVE:{
@@ -156,7 +162,7 @@ LRESULT CALLBACK Proc(HWND hwnd,UINT message,WPARAM wParam,LPARAM lParam){
     return DefWindowProcW(hwnd,message,wParam,lParam);
 }
 }
-void open(const std::filesystem::path& source){
+void open(const std::filesystem::path& source,HMONITOR monitor){
     if(source.empty() || busy)return;
     close();
     file=source;total=recorder::duration(source);begin=0;finish=total;dragging=0;status.clear();
@@ -168,11 +174,10 @@ void open(const std::filesystem::path& source){
         cls.hCursor=LoadCursor(nullptr,IDC_ARROW);cls.lpszClassName=L"EdgeIsland.Trim";
         RegisterClassW(&cls);
     }
-    POINT origin{};
-    HMONITOR monitor=MonitorFromPoint(origin,MONITOR_DEFAULTTOPRIMARY);
+    if(!monitor){POINT p{};GetCursorPos(&p);monitor=MonitorFromPoint(p,MONITOR_DEFAULTTONEAREST);}
     MONITORINFO info{sizeof(info)};
     if(!GetMonitorInfoW(monitor,&info))info.rcMonitor={0,0,GetSystemMetrics(SM_CXSCREEN),GetSystemMetrics(SM_CYSCREEN)};
-    float dpi=float(GetDpiForSystem())/96.f;scale=std::max(.8f,dpi);
+    scale=displayMetrics::fit(displayMetrics::scale(monitor),info.rcMonitor,620,300);
     int width=int(S(620)),height=int(S(300));
     int x=info.rcMonitor.left+(info.rcMonitor.right-info.rcMonitor.left-width)/2;
     int y=info.rcMonitor.top+(info.rcMonitor.bottom-info.rcMonitor.top-height)/2;

@@ -1,7 +1,7 @@
 #pragma once
 #include <string>
 
-enum class BrightnessBackend { None, Wmi, Ddc, Gamma };
+enum class BrightnessBackend { None, Wmi, Ddc, Gamma, Overlay };
 
 struct BrightnessInfo {
     std::wstring source;
@@ -35,6 +35,9 @@ void restoreBrightness();
 // Drop cached identities/backends after a display topology change. Gamma ramps
 // are restored first, then the next Controls refresh re-probes the new panels.
 void resetBrightnessCache();
+// The UI thread owns the click-through dimmer windows.
+bool syncDisplayDimmer(const BrightnessInfo& info);
+void clearDisplayDimmers();
 
 #ifdef EDGE_ISLAND_TEST_HOOKS
 // Test-only access to the gamma fallback: proves the saved ramp is applied and

@@ -8,4 +8,5 @@ WindowShape applyWindowShape(HWND window,int shapeWidth,int shapeHeight);
 void showLauncher(HWND owner,POINT anchor,bool below,const std::vector<DockApp>& apps);
 void closeLauncher();
 bool launcherOpen();
+void refreshLauncherLayout();
 void disposeLauncher();

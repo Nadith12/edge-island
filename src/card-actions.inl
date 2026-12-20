@@ -52,7 +52,7 @@ void chooseCaptureFolder(bool screenshots,HWND owner){
     render(panel);renderIslands();
 }
 void captureScreenshot(int display){
-    auto closeForCapture=[&](View& v){v.started=0;v.goal=v.progress=0;KillTimer(v.hwnd,Animation);
+    auto closeForCapture=[&](View& v){v.started=0;v.goal=v.progress=0;v.frames={};
         if(v.topHoverPending){v.topHoverPending=false;KillTimer(v.hwnd,TopHover);}
         v.tracking=false;v.hint=false;v.reveal=false;};
     closeForCapture(island);for(auto& i:extraIslands)closeForCapture(*i);dismiss();
@@ -63,7 +63,7 @@ void captureScreenshot(int display){
     renderIslands();DwmFlush();Sleep(50);
     auto image=content::captureScreen(display);
     if(hideDock)showDock(dock,true);
-    if(image)editor::openShot(std::move(image));
+    if(image)editor::openShot(std::move(image),activeIsland->monitor);
     else cardFeedback(L"Could not capture the screen");
 }
 void startRecording(int display){
@@ -318,10 +318,15 @@ void cardAction(int id){
         if(deadline){deadline=GetTickCount64()+timerSeconds*1000ull;SetTimer(dock.hwnd,FocusEnd,timerSeconds*1000,nullptr);}}minutes=next;break;}
     case WeatherEdit:typingCity=true;draftCity=city;SetWindowLongPtrW(activeIsland->hwnd,GWL_EXSTYLE,GetWindowLongPtrW(activeIsland->hwnd,GWL_EXSTYLE)&~WS_EX_NOACTIVATE);SetForegroundWindow(activeIsland->hwnd);SetFocus(activeIsland->hwnd);break;
     case NightToggle:tint();break;
-    case BatteryInfo:{auto b=state.controls.battery;cardFeedback(b.BatteryLifePercent<=100?percent(b.BatteryLifePercent)+(b.ACLineStatus==1?L" · Plugged in":L" · On battery"):L"Battery information unavailable");break;}
+    case BatteryInfo:{
+        const auto& b=state.controls.battery;
+        const int level=statusIcons::percent(b);
+        cardFeedback(level>=0?percent(level)+L" · "+statusIcons::powerLabel(b):
+                     statusIcons::noBattery(b)?L"AC power · No battery":L"Battery information unavailable");
+        break;}
     case CaptureFull:beginCapture(CapturePick::Screenshot);break;
     case CaptureSnip:
-        activeIsland->started=0;activeIsland->goal=activeIsland->progress=0;KillTimer(activeIsland->hwnd,Animation);
+        activeIsland->started=0;activeIsland->goal=activeIsland->progress=0;activeIsland->frames={};
         if(activeIsland->topHoverPending){activeIsland->topHoverPending=false;KillTimer(activeIsland->hwnd,TopHover);}
         activeIsland->hint=false;activeIsland->reveal=false;
         renderIslands();syncElapsed();updateCardTimer();DwmFlush();
@@ -337,7 +342,7 @@ void cardAction(int id){
         if(content::recording()){cardFeedback(L"Stop the recording before trimming");break;}
         auto last=content::lastRecording();
         if(last.empty()){cardFeedback(L"Record a clip first");break;}
-        trim::open(last);break;}
+        trim::open(last,activeIsland->monitor);break;}
     case ScreenshotFolder:chooseCaptureFolder(true,activeIsland->hwnd);break;
     case VideoFolder:chooseCaptureFolder(false,activeIsland->hwnd);break;
     case SelectMic:case SelectSpeaker:instruments::cycleAudio(id==SelectMic);devices=instruments::calls();break;

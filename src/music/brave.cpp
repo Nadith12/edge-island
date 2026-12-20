@@ -3,6 +3,7 @@
 // executable with its own user-data-dir and reads files Brave already wrote.
 #include "music.h"
 #include "../profile.h"
+#include "../display-metrics.h"
 
 #include <audiopolicy.h>
 #include <dwmapi.h>
@@ -1142,8 +1143,14 @@ void Pane::layoutVideo() {
         : MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST);
     if (!GetMonitorInfoW(screen, &monitor)) return;
     const RECT& work = monitor.rcWork;
-    const int dpi = GetDpiForWindow(strip_);
-    const int bar = videoBar(strip_);
+    const int dpi = int(displayMetrics::dpi(screen));
+    const int bar = MulDiv(26,dpi,96);
+    if(pressed_==StripAction::Drag && stripHeight_>0 && stripHeight_!=bar){
+        const POINT before=dragOffset_;
+        dragOffset_={MulDiv(before.x,bar,stripHeight_),MulDiv(before.y,bar,stripHeight_)};
+        rect.right=rect.left+MulDiv(rect.right-rect.left,bar,stripHeight_);
+        OffsetRect(&rect,before.x-dragOffset_.x,before.y-dragOffset_.y);
+    }
     const int limit = std::max(1,std::min({MulDiv(960,dpi,96),int(work.right-work.left),
                                            int(work.bottom-work.top-bar)*16/9}));
     const int width = std::clamp(int(rect.right-rect.left),std::min(limit,MulDiv(128,dpi,96)),limit);
